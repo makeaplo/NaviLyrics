@@ -80,7 +80,7 @@ NaviLyrics 当前适合以下用户：
 - `AVAudioSession` 分类配置与激活/停用通过后台串行协调器执行，避免阻塞主线程。
 - 恢复后保持暂停，等待媒体准备和定位完成；未知时长不会把已存位置归零，恢复失败也不会覆盖已存位置。
 - 支持播放失败提示和重试。
-- 支持后台音频、锁屏信息、控制中心和耳机媒体控制。
+- 支持后台音频、锁屏信息、控制中心、耳机媒体控制，以及 iPhone 灵动岛与锁屏实时活动（Live Activity，实时展示当前歌词与翻译、系统计时进度条、上一首/播放暂停/下一首 `LiveActivityIntent` 交互控制与 `navilyrics://now-playing` 点击直达播放页）。
 - 处理系统音频中断和耳机/输出设备断开。
 - 提供底部迷你播放器和全屏播放页。
 - 浏览专辑、艺术家和歌单详情时保留底部播放入口；迷你播放器支持播放失败重试。
@@ -206,11 +206,11 @@ build/NaviLyrics-iOS18-LiveContainer.ipa
 
 ## 测试状态
 
-工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 11 个文件、73 个测试方法。覆盖歌词解析/预取、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发、队列排序、播放模式与游标持久化、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败与 OpenSubsonic 歌单排序。
+工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 12 个文件、77 个测试方法。覆盖歌词解析/预取、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发、队列排序、播放模式与游标持久化、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败、OpenSubsonic 歌单排序与灵动岛实时活动状态构建。
 
 截至 2026-12-06：
 
-- Xcode 27.1（27A9275）完成全部 App 与 11 个测试文件的 Debug `build-for-testing`（`TEST BUILD SUCCEEDED`）以及无签名 iOS Release 构建（`BUILD SUCCEEDED`），Swift 6 严格并发零错误、零警告。
+- Xcode 27.1（27A9275）完成主 App、`NaviLyricsWidgets` WidgetKit 扩展与全部 12 个测试文件的 Debug `build-for-testing`（`TEST BUILD SUCCEEDED`）以及无签名 iOS Release 构建（`BUILD SUCCEEDED`），Swift 6 严格并发零错误、零警告。
 - 本机当前 `CoreSimulator` 框架版本（1171.7.0）低于 Xcode 27.1 要求（1174.9.2），模拟器测试运行需在更新 CoreSimulator / Xcode 匹配环境或推送远端 CI 后执行。
 - 历史基线（61 项单测）于 2026-10-10 在 Xcode 27.0 / iOS 27.0 Simulator 全部通过；命令和产物见审计文档第 13 节。
 - 当前没有 UI Test Target 或覆盖率门禁，真实 Navidrome、真机后台播放及弱网性能仍待验收。
