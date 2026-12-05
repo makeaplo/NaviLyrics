@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-struct PlaybackBehaviorSummary: Codable, Hashable, Identifiable {
+nonisolated struct PlaybackBehaviorSummary: Codable, Hashable, Identifiable, Sendable {
     let id: String
     var title: String
     var artist: String

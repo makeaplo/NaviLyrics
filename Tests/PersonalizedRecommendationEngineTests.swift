@@ -152,6 +152,37 @@ final class PersonalizedRecommendationEngineTests: XCTestCase {
     }
 
     @MainActor
+    func testArtistLimitIsNotBypassedToFillRecommendationSlots() {
+        let songs = (0..<10).map {
+            makeSong(id: "\($0)", title: "Song", artist: "Same Artist", album: "Album")
+        }
+        let results = PersonalizedRecommendationEngine.recommend(songs: songs, behavior: [], favorites: [songs[0]], limit: 8)
+        XCTAssertEqual(results.count, 2)
+        XCTAssertEqual(Set(results.map(\.id)).count, 2)
+    }
+
+    @MainActor
+    func testRecommendationCacheExpiresAndRejectsClockRollback() throws {
+        let suite = "Recommendations.expiry.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let cache = PersonalizedRecommendationCache(defaults: defaults)
+        cache.activate(serverURL: "https://music.example")
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        cache.save([], librarySignature: "lib", signalSignature: "signals", now: now)
+        XCTAssertTrue(cache.hasCachedRecommendations)
+        XCTAssertNotNil(cache.cachedRecommendations(librarySignature: "lib", signalSignature: "signals",
+                                                    now: now.addingTimeInterval(60)))
+        XCTAssertNil(cache.cachedRecommendations(librarySignature: "lib", signalSignature: "signals",
+                                                now: now.addingTimeInterval(PersonalizedRecommendationCache.maximumAge)))
+        XCTAssertNil(cache.cachedRecommendations(librarySignature: "lib", signalSignature: "signals",
+                                                now: now.addingTimeInterval(-1)))
+        cache.clearCurrentAccount()
+        XCTAssertFalse(cache.hasCachedRecommendations)
+        XCTAssertNil(cache.cachedRecommendations(librarySignature: "lib", signalSignature: "signals", now: now))
+    }
+
+    @MainActor
     private func makeSong(
         id: String,
         title: String,

@@ -15,6 +15,7 @@ struct ForYouView: View {
     @State private var isLoadingRecommendations = false
     @State private var recommendationErrorMessage: String?
     @State private var recommendationReloadRevision = 0
+    @State private var handledReloadRevision = 0
     @State private var loadRevision = UUID()
     @State private var loadedRecommendationAlbums = 0
     @State private var totalRecommendationAlbums = 0
@@ -179,6 +180,8 @@ struct ForYouView: View {
         using client: SubsonicClient,
         force: Bool = false
     ) async {
+        let reloadRevision = recommendationReloadRevision
+        let force = force || reloadRevision != handledReloadRevision
         let account = session.activeLibraryIdentifier
         guard account == LibraryIdentity.account(
             serverURL: client.baseURL.absoluteString, username: client.username
@@ -199,6 +202,7 @@ struct ForYouView: View {
         let hasPersonalSignal = !favorites.songs.isEmpty
             || behavior.items.contains(where: \.hasPositiveSignal)
         guard hasPersonalSignal else {
+            handledReloadRevision = reloadRevision
             recommendations = []
             recommendationErrorMessage = nil
             isLoadingRecommendations = false
@@ -217,6 +221,8 @@ struct ForYouView: View {
             return
         }
 
+        isLoadingRecommendations = true
+        recommendationErrorMessage = nil
         if recommendationLibrarySongs.isEmpty, !session.albums.isEmpty {
             isLoadingRecommendations = true
             recommendationErrorMessage = nil
@@ -244,12 +250,19 @@ struct ForYouView: View {
             }
         }
 
-        recommendations = PersonalizedRecommendationEngine.recommend(
-            songs: recommendationLibrarySongs,
-            behavior: behavior.items,
-            favorites: favorites.songs,
-            limit: 8
-        )
+        do {
+            let loaded = try await PersonalizedRecommendationEngine.recommendInBackground(
+                songs: recommendationLibrarySongs,
+                behavior: behavior.items,
+                favorites: favorites.songs,
+                limit: 8
+            )
+            guard loadRevision == revision, session.activeLibraryIdentifier == account,
+                  recommendationRequest == request else { return }
+            recommendations = loaded
+        } catch {
+            return
+        }
         recommendationCache.save(
             recommendations,
             librarySignature: librarySignature,
@@ -257,6 +270,7 @@ struct ForYouView: View {
         )
         recommendationErrorMessage = nil
         isLoadingRecommendations = false
+        handledReloadRevision = reloadRevision
     }
 
     private func playRecommendation(

@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-enum RecommendationReason: Hashable {
+nonisolated enum RecommendationReason: Hashable, Sendable {
     case favoriteArtist(String)
     case favoriteAlbum(String)
     case familiarArtist(String)
@@ -24,7 +24,7 @@ enum RecommendationReason: Hashable {
     }
 }
 
-struct PersonalizedRecommendation: Hashable, Identifiable {
+nonisolated struct PersonalizedRecommendation: Hashable, Identifiable, Sendable {
     let song: SubsonicSong
     let reason: RecommendationReason
     let score: Double
@@ -32,7 +32,20 @@ struct PersonalizedRecommendation: Hashable, Identifiable {
     var id: String { song.id }
 }
 
-struct PersonalizedRecommendationEngine {
+nonisolated struct PersonalizedRecommendationEngine {
+    @concurrent
+    static func recommendInBackground(
+        songs: [SubsonicSong],
+        behavior: [PlaybackBehaviorSummary],
+        favorites: [SubsonicSong],
+        limit: Int = 8
+    ) async throws -> [PersonalizedRecommendation] {
+        try Task.checkCancellation()
+        let recommendations = recommend(songs: songs, behavior: behavior, favorites: favorites, limit: limit)
+        try Task.checkCancellation()
+        return recommendations
+    }
+
     static func recommend(
         songs: [SubsonicSong],
         behavior: [PlaybackBehaviorSummary],
@@ -136,22 +149,6 @@ struct PersonalizedRecommendationEngine {
             }
             if selected.count == limit {
                 break
-            }
-        }
-
-        if selected.count < limit {
-            let selectedIDs = Set(selected.map(\.id))
-            for item in pool where !selectedIDs.contains(item.song.id) {
-                selected.append(
-                    PersonalizedRecommendation(
-                        song: item.song,
-                        reason: item.reason,
-                        score: item.score
-                    )
-                )
-                if selected.count == limit {
-                    break
-                }
             }
         }
 
@@ -285,13 +282,13 @@ struct PersonalizedRecommendationEngine {
     }
 }
 
-private struct ScoredSong {
+private nonisolated struct ScoredSong {
     let song: SubsonicSong
     let score: Double
     let reason: RecommendationReason
 }
 
-private struct ArtistSignal {
+private nonisolated struct ArtistSignal {
     var playCount = 0
     var completionCount = 0
     var skipCount = 0
@@ -308,7 +305,7 @@ private struct ArtistSignal {
     }
 }
 
-private struct AlbumSignal {
+private nonisolated struct AlbumSignal {
     var playCount = 0
     var completionCount = 0
 
@@ -321,6 +318,7 @@ private struct AlbumSignal {
 @MainActor
 @Observable
 final class PersonalizedRecommendationCache {
+    static let maximumAge: TimeInterval = 6 * 60 * 60
     private struct PersistedCache: Codable {
         var snapshotsByServer: [String: PersistedSnapshot] = [:]
     }
@@ -448,6 +446,7 @@ final class PersonalizedRecommendationCache {
 
     private(set) var activeServerURL = ""
     private(set) var clearRevision = 0
+    private(set) var hasCachedRecommendations = false
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -457,21 +456,26 @@ final class PersonalizedRecommendationCache {
         let normalizedURL = Self.normalizedServerURL(serverURL)
         guard activeServerURL != normalizedURL else { return }
         activeServerURL = normalizedURL
+        hasCachedRecommendations = persistedCache().snapshotsByServer[normalizedURL] != nil
     }
 
     func deactivate() {
         activeServerURL = ""
+        hasCachedRecommendations = false
     }
 
     func cachedRecommendations(
         librarySignature: String,
-        signalSignature: String
+        signalSignature: String,
+        now: Date = Date()
     ) -> [PersonalizedRecommendation]? {
         guard !activeServerURL.isEmpty,
               let snapshot = persistedCache()
                 .snapshotsByServer[activeServerURL],
               snapshot.librarySignature == librarySignature,
-              snapshot.signalSignature == signalSignature else {
+              snapshot.signalSignature == signalSignature,
+              now.timeIntervalSince(snapshot.updatedAt) >= 0,
+              now.timeIntervalSince(snapshot.updatedAt) < Self.maximumAge else {
             return nil
         }
 
@@ -483,7 +487,8 @@ final class PersonalizedRecommendationCache {
     func save(
         _ recommendations: [PersonalizedRecommendation],
         librarySignature: String,
-        signalSignature: String
+        signalSignature: String,
+        now: Date = Date()
     ) {
         guard !activeServerURL.isEmpty else { return }
 
@@ -492,9 +497,10 @@ final class PersonalizedRecommendationCache {
             librarySignature: librarySignature,
             signalSignature: signalSignature,
             recommendations: recommendations.map(PersistedRecommendation.init),
-            updatedAt: Date()
+            updatedAt: now
         )
         save(cache)
+        hasCachedRecommendations = true
     }
 
     func clearCurrentAccount() {
@@ -503,6 +509,7 @@ final class PersonalizedRecommendationCache {
         cache.snapshotsByServer.removeValue(forKey: activeServerURL)
         clearRevision &+= 1
         save(cache)
+        hasCachedRecommendations = false
     }
 
     private func persistedCache() -> PersistedCache {
