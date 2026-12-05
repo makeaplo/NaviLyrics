@@ -39,6 +39,7 @@ struct RootView: View {
     @Environment(PersonalizedRecommendationCache.self)
     private var recommendationCache
     @Environment(LibrarySongCatalogStore.self) private var catalog
+    @Environment(LiveActivityManager.self) private var liveActivity
     @State private var isPlayerPresented = false
     @State private var navigationPath = NavigationPath()
     @State private var selectedTab: MainTab = .library
@@ -70,8 +71,44 @@ struct RootView: View {
             Text(favorites.errorMessage ?? "请稍后重试。")
         }
         .task {
+            await liveActivity.cleanupOrphanedActivities()
             guard session.status == .checking else { return }
             await session.restore(using: settings)
+        }
+        .onOpenURL { url in
+            guard url.scheme?.lowercased() == "navilyrics",
+                  url.host?.lowercased() == "now-playing",
+                  session.status == .connected,
+                  player.currentSong != nil else {
+                return
+            }
+            withAnimation(playerPresentationAnimation(for: true)) {
+                isPlayerPresented = true
+            }
+        }
+        .onChange(of: player.currentSong?.id) { _, _ in
+            liveActivity.sync(player: player, session: session, settings: settings)
+        }
+        .onChange(of: player.isPlaying) { _, _ in
+            liveActivity.syncUrgent(player: player, session: session, settings: settings)
+        }
+        .onChange(of: player.seekRevision) { _, _ in
+            liveActivity.syncUrgent(player: player, session: session, settings: settings)
+        }
+        .onChange(of: player.progress) { _, _ in
+            liveActivity.sync(player: player, session: session, settings: settings)
+        }
+        .onChange(of: player.duration) { _, _ in
+            liveActivity.syncUrgent(player: player, session: session, settings: settings)
+        }
+        .onChange(of: player.nextSong?.id) { _, _ in
+            liveActivity.sync(player: player, session: session, settings: settings)
+        }
+        .onChange(of: settings.liveActivityEnabled) { _, _ in
+            liveActivity.syncUrgent(player: player, session: session, settings: settings)
+        }
+        .onChange(of: settings.lyricsTranslationEnabled) { _, _ in
+            liveActivity.syncUrgent(player: player, session: session, settings: settings)
         }
         .onChange(of: session.status) { _, status in
             if status == .connected {
@@ -92,6 +129,7 @@ struct RootView: View {
                 }
             } else {
                 player.reset()
+                liveActivity.endActivity()
                 ArtworkImageRepository.shared.removeAll()
                 NaviLyricsStore.clearSharedCache()
                 history.deactivate()

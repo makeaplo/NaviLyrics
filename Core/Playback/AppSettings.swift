@@ -187,6 +187,14 @@ final class AppSettings {
             )
         }
     }
+    var liveActivityEnabled: Bool = true {
+        didSet {
+            defaults.set(
+                liveActivityEnabled,
+                forKey: "liveActivity.enabled"
+            )
+        }
+    }
 
     // MARK: 服务器
 
@@ -366,6 +374,10 @@ final class AppSettings {
         loadBoolean(
             "lyrics.highFrameRate",
             into: &lyricsHighFrameRateEnabled
+        )
+        loadBoolean(
+            "liveActivity.enabled",
+            into: &liveActivityEnabled
         )
         if let rawValue = defaults.string(
             forKey: "lyrics.translationDisplayMode"

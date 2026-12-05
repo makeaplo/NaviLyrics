@@ -156,6 +156,17 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle(
+                        "灵动岛与锁屏实时歌词",
+                        isOn: $settings.liveActivityEnabled
+                    )
+                } header: {
+                    Text("灵动岛与实时活动")
+                } footer: {
+                    Text("播放时在 iPhone 灵动岛与锁屏实时活动卡片显示当前歌词、进度与播放控制。可在系统「设置 → NaviLyrics → 实时活动」中管理权限。")
+                }
+
+                Section {
                     Button("恢复默认歌词设置") {
                         showResetConfirmation = true
                     }

@@ -22,6 +22,7 @@ final class PlayerStore {
     private(set) var isShuffleEnabled = false
     private(set) var qualifiedPlayEvent: PlaybackHistoryEvent?
     @ObservationIgnored var onPlaybackEvent: ((PlaybackHistoryEvent) -> Void)?
+    @ObservationIgnored var onPlaybackStateTick: (() -> Void)?
     /// 当前播放进度（秒），由时间观察器持续更新，歌词视图 onChange 依赖
     private(set) var progress: TimeInterval = 0
 
@@ -629,6 +630,7 @@ final class PlayerStore {
         seekRevision &+= 1
         remoteController.reset(availability: commandAvailability)
         deactivateAudioSession()
+        onPlaybackStateTick?()
     }
 
     func togglePlayPause() {
@@ -1229,6 +1231,7 @@ final class PlayerStore {
             availability: commandAvailability,
             force: force
         )
+        onPlaybackStateTick?()
     }
 
     private static func normalizedServerURL(_ value: String) -> String {
