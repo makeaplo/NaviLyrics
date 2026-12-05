@@ -1,0 +1,188 @@
+import Foundation
+
+/// Persists playback modes, credential-free queue snapshots, and lightweight
+/// background progress cursors scoped by account identity.
+@MainActor
+final class PlaybackPersistenceStore {
+    struct RestoredSnapshot {
+        let queue: [NowPlayingSong]
+        let queueIndex: Int
+        let progress: TimeInterval
+        let queueRevision: String
+    }
+
+    private nonisolated struct PersistedSong: Codable, Sendable {
+        let id: String
+        let title: String
+        let artist: String
+        let album: String
+        let duration: TimeInterval
+        let artworkIdentifier: String?
+
+        init(song: NowPlayingSong, resolvedDuration: TimeInterval? = nil) {
+            id = song.id
+            title = song.title
+            artist = song.artist
+            album = song.album
+            let value = resolvedDuration ?? song.duration
+            duration = value.isFinite ? max(value, 0) : 0
+            artworkIdentifier = song.artworkIdentifier
+        }
+
+        @MainActor
+        func makeNowPlayingSong(
+            using client: SubsonicClient
+        ) -> NowPlayingSong {
+            NowPlayingSong(
+                id: id,
+                title: title,
+                artist: artist,
+                album: album,
+                duration: duration,
+                streamURL: client.streamURL(songID: id),
+                artworkURL: client.coverURL(
+                    coverArt: artworkIdentifier,
+                    size: 900
+                ),
+                artworkIdentifier: artworkIdentifier
+            )
+        }
+    }
+
+    private nonisolated struct PersistedPlaybackState: Codable, Sendable {
+        let serverURL: String
+        let queue: [PersistedSong]
+        let queueIndex: Int
+        let progress: TimeInterval
+        let queueRevision: String?
+    }
+
+    private nonisolated struct PersistedPlaybackCursor: Codable, Sendable {
+        let serverURL: String
+        let queueRevision: String
+        let queueIndex: Int
+        let progress: TimeInterval
+    }
+
+    private nonisolated struct ThreadSafeDefaults: @unchecked Sendable {
+        let value: UserDefaults
+    }
+
+    private static let playbackStateKey = "lastPlaybackState.v3."
+    private static let playbackCursorKey = "lastPlaybackCursor.v1."
+    private static let repeatModeKey = "playback.repeatMode"
+    private static let shuffleEnabledKey = "playback.isShuffleEnabled"
+    private static let cursorPersistenceQueue = DispatchQueue(
+        label: "com.makeapp.NaviLyrics.playback-cursor",
+        qos: .utility
+    )
+
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func loadRepeatMode() -> RepeatMode {
+        guard let raw = defaults.string(forKey: Self.repeatModeKey),
+              let mode = RepeatMode(rawValue: raw) else {
+            return .off
+        }
+        return mode
+    }
+
+    func saveRepeatMode(_ mode: RepeatMode) {
+        defaults.set(mode.rawValue, forKey: Self.repeatModeKey)
+    }
+
+    func loadShuffleEnabled() -> Bool {
+        defaults.bool(forKey: Self.shuffleEnabledKey)
+    }
+
+    func saveShuffleEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Self.shuffleEnabledKey)
+    }
+
+    func loadRestoredState(
+        for normalizedAccount: String,
+        using client: SubsonicClient
+    ) -> RestoredSnapshot? {
+        guard let data = defaults.data(forKey: Self.playbackStateKey + normalizedAccount),
+              let state = try? JSONDecoder().decode(PersistedPlaybackState.self, from: data),
+              state.serverURL == normalizedAccount,
+              state.queue.indices.contains(state.queueIndex) else {
+            return nil
+        }
+
+        var resolvedIndex = state.queueIndex
+        var resolvedProgress = state.progress
+        if let stateRevision = state.queueRevision,
+           let cursorData = defaults.data(forKey: Self.playbackCursorKey + normalizedAccount),
+           let cursor = try? JSONDecoder().decode(PersistedPlaybackCursor.self, from: cursorData),
+           cursor.serverURL == normalizedAccount,
+           cursor.queueRevision == stateRevision,
+           state.queue.indices.contains(cursor.queueIndex) {
+            resolvedIndex = cursor.queueIndex
+            resolvedProgress = cursor.progress
+        }
+
+        let restoredQueue = state.queue.map { $0.makeNowPlayingSong(using: client) }
+        guard restoredQueue.indices.contains(resolvedIndex) else { return nil }
+        return RestoredSnapshot(
+            queue: restoredQueue,
+            queueIndex: resolvedIndex,
+            progress: resolvedProgress.isFinite ? resolvedProgress : 0,
+            queueRevision: state.queueRevision ?? UUID().uuidString
+        )
+    }
+
+    func saveSnapshot(
+        account: String,
+        queue: [NowPlayingSong],
+        queueIndex: Int,
+        resolvedDuration: TimeInterval,
+        progress: TimeInterval,
+        queueRevision: String
+    ) {
+        let state = PersistedPlaybackState(
+            serverURL: account,
+            queue: queue.enumerated().map { index, song in
+                PersistedSong(
+                    song: song,
+                    resolvedDuration: index == queueIndex ? resolvedDuration : nil
+                )
+            },
+            queueIndex: queueIndex,
+            progress: progress,
+            queueRevision: queueRevision
+        )
+        guard let data = try? JSONEncoder().encode(state) else { return }
+        defaults.set(data, forKey: Self.playbackStateKey + account)
+        defaults.removeObject(forKey: Self.playbackCursorKey + account)
+    }
+
+    func saveCursorAsync(
+        account: String,
+        queueRevision: String,
+        queueIndex: Int,
+        progress: TimeInterval
+    ) {
+        let cursor = PersistedPlaybackCursor(
+            serverURL: account,
+            queueRevision: queueRevision,
+            queueIndex: queueIndex,
+            progress: progress
+        )
+        let cursorKey = Self.playbackCursorKey + account
+        let defaultsBox = ThreadSafeDefaults(value: defaults)
+        Self.cursorPersistenceQueue.async {
+            guard let data = try? JSONEncoder().encode(cursor) else { return }
+            defaultsBox.value.set(data, forKey: cursorKey)
+        }
+    }
+
+    func clear(for account: String) {
+        defaults.removeObject(forKey: Self.playbackStateKey + account)
+        defaults.removeObject(forKey: Self.playbackCursorKey + account)
+    }
+}
