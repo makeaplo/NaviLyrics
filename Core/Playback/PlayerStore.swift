@@ -46,7 +46,9 @@ final class PlayerStore {
 
     // MARK: 播放器
 
-    private var player: AVPlayer?
+    private var player: AVQueuePlayer?
+    private var preloadedNextItem: AVPlayerItem?
+    private var preloadedNextSongID: String?
     private var timeObserver: Any?
     private var playbackEndObserver: NSObjectProtocol?
     private var playbackFailureObserver: NSObjectProtocol?
@@ -68,6 +70,10 @@ final class PlayerStore {
     private var shouldResumeAfterInterruption = false
     private var ownsAudioSession = false
     private var playbackGeneration = 0
+    private var playerInstanceGeneration = 0
+
+    /// Exposed for regression testing of gapless next-item prebuffering.
+    var preloadedUpcomingSongID: String? { preloadedNextSongID }
     private var accumulatedPlaybackTime: TimeInterval = 0
     private var lastObservedProgress: TimeInterval?
     private var hasQualifiedCurrentPlay = false
@@ -95,6 +101,7 @@ final class PlayerStore {
         guard repeatMode != mode else { return }
         repeatMode = mode
         persistence.saveRepeatMode(mode)
+        syncPreloadedNextItem()
         updateRemoteCommandAvailability()
     }
 
@@ -137,6 +144,7 @@ final class PlayerStore {
             markQueueSnapshotDirty()
             persistPlaybackState(force: true)
         }
+        syncPreloadedNextItem()
         updateRemoteCommandAvailability()
     }
 
@@ -218,6 +226,7 @@ final class PlayerStore {
         }
         markQueueSnapshotDirty()
         persistPlaybackState(force: true)
+        syncPreloadedNextItem()
         updateRemoteCommandAvailability()
     }
 
@@ -270,15 +279,13 @@ final class PlayerStore {
         }
 
         let item = AVPlayerItem(url: song.streamURL)
-        let newPlayer = AVPlayer(playerItem: item)
+        let newPlayer = AVQueuePlayer(items: [item])
         newPlayer.automaticallyWaitsToMinimizeStalling = true
+        playerInstanceGeneration &+= 1
+        let instanceGeneration = playerInstanceGeneration
         player = newPlayer
-        installTimeObserver(for: newPlayer, generation: generation)
-        installPlaybackObservers(
-            for: newPlayer,
-            item: item,
-            generation: generation
-        )
+        installPlayerObservers(for: newPlayer, instanceGeneration: instanceGeneration)
+        installItemObservers(for: item, generation: generation)
         updateRemoteCommandAvailability()
         updateNowPlayingInfo(force: true)
 
@@ -451,6 +458,17 @@ final class PlayerStore {
             replayCurrentSong()
             return
         }
+        if let player,
+           let preloaded = preloadedNextItem,
+           preloadedNextSongID == queue[nextIndex].id,
+           preloaded.status == .readyToPlay,
+           player.items().contains(preloaded) {
+            player.advanceToNextItem()
+            if player.currentItem === preloaded {
+                adoptPreloadedItem(preloaded, at: nextIndex, autoplay: true)
+                return
+            }
+        }
         self.queueIndex = nextIndex
         loadCurrentSong(queue[nextIndex], autoplay: true)
     }
@@ -481,6 +499,7 @@ final class PlayerStore {
         queueIndex = currentIndex - removedBeforeCurrent
         markQueueSnapshotDirty()
         persistPlaybackState(force: true)
+        syncPreloadedNextItem()
         updateRemoteCommandAvailability()
     }
 
@@ -511,6 +530,7 @@ final class PlayerStore {
         queueIndex = adjustedCurrentIndex
         markQueueSnapshotDirty()
         persistPlaybackState(force: true)
+        syncPreloadedNextItem()
         updateRemoteCommandAvailability()
     }
 
@@ -537,6 +557,7 @@ final class PlayerStore {
         }
         markQueueSnapshotDirty()
         persistPlaybackState(force: true)
+        syncPreloadedNextItem()
         updateRemoteCommandAvailability()
     }
 
@@ -746,35 +767,53 @@ final class PlayerStore {
 
     // MARK: 时间与播放器观察
 
-    private func installTimeObserver(
-        for player: AVPlayer,
-        generation: Int
+    private func installPlayerObservers(
+        for player: AVQueuePlayer,
+        instanceGeneration: Int
     ) {
-        guard timeObserver == nil else { return }
-        timeObserver = player.addPeriodicTimeObserver(
-            forInterval: CMTime(
-                seconds: Self.progressObservationInterval,
-                preferredTimescale: 600
-            ),
-            queue: .main
-        ) { [weak self] time in
-            let seconds = time.seconds
-            guard seconds.isFinite else { return }
+        if timeObserver == nil {
+            timeObserver = player.addPeriodicTimeObserver(
+                forInterval: CMTime(
+                    seconds: Self.progressObservationInterval,
+                    preferredTimescale: 600
+                ),
+                queue: .main
+            ) { [weak self] time in
+                let seconds = time.seconds
+                guard seconds.isFinite else { return }
+                Task { @MainActor [weak self] in
+                    guard let self,
+                          self.playerInstanceGeneration == instanceGeneration else {
+                        return
+                    }
+                    self.recordPlaybackProgress(seconds)
+                }
+            }
+        }
+
+        timeControlStatusObservation?.invalidate()
+        timeControlStatusObservation = player.observe(
+            \.timeControlStatus,
+            options: [.initial, .new]
+        ) { [weak self] player, _ in
+            let status = player.timeControlStatus
             Task { @MainActor [weak self] in
                 guard let self,
-                      self.playbackGeneration == generation else {
+                      self.playerInstanceGeneration == instanceGeneration else {
                     return
                 }
-                self.recordPlaybackProgress(seconds)
+                self.isBuffering =
+                    self.isPlaying
+                    && status == .waitingToPlayAtSpecifiedRate
             }
         }
     }
 
-    private func installPlaybackObservers(
-        for player: AVPlayer,
-        item: AVPlayerItem,
+    private func installItemObservers(
+        for item: AVPlayerItem,
         generation: Int
     ) {
+        clearItemObservers()
         playbackEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
@@ -825,22 +864,114 @@ final class PlayerStore {
                 )
             }
         }
+    }
 
-        timeControlStatusObservation = player.observe(
-            \.timeControlStatus,
-            options: [.initial, .new]
-        ) { [weak self] player, _ in
-            let status = player.timeControlStatus
-            Task { @MainActor [weak self] in
-                guard let self,
-                      self.playbackGeneration == generation else {
-                    return
-                }
-                self.isBuffering =
-                    self.isPlaying
-                    && status == .waitingToPlayAtSpecifiedRate
+    private func clearItemObservers() {
+        if let playbackEndObserver {
+            NotificationCenter.default.removeObserver(playbackEndObserver)
+        }
+        playbackEndObserver = nil
+        if let playbackFailureObserver {
+            NotificationCenter.default.removeObserver(playbackFailureObserver)
+        }
+        playbackFailureObserver = nil
+        itemStatusObservation?.invalidate()
+        itemStatusObservation = nil
+    }
+
+    /// Prebuffers the upcoming song inside `AVQueuePlayer` once the current track is ready
+    /// so natural track transitions are gapless and manual skips start immediately.
+    private func syncPreloadedNextItem() {
+        guard !isDemoPlayback,
+              !isRestoringPlayback,
+              let player,
+              let currentItem = player.currentItem,
+              currentItem.status == .readyToPlay else {
+            return
+        }
+
+        let desiredNext: NowPlayingSong? = {
+            guard let candidate = nextSong,
+                  candidate.id != currentSong?.id,
+                  candidate.streamURL.scheme != "navi-demo" else {
+                return nil
+            }
+            return candidate
+        }()
+
+        if let desiredNext,
+           preloadedNextSongID == desiredNext.id,
+           let existing = preloadedNextItem,
+           player.items().contains(existing) {
+            return
+        }
+
+        for trailingItem in player.items().dropFirst() {
+            player.remove(trailingItem)
+        }
+        preloadedNextItem = nil
+        preloadedNextSongID = nil
+
+        guard let desiredNext else { return }
+        let nextItem = AVPlayerItem(url: desiredNext.streamURL)
+        nextItem.preferredForwardBufferDuration = 5
+        if player.canInsert(nextItem, after: currentItem) {
+            player.insert(nextItem, after: currentItem)
+            preloadedNextItem = nextItem
+            preloadedNextSongID = desiredNext.id
+        }
+    }
+
+    private func adoptPreloadedItem(
+        _ item: AVPlayerItem,
+        at index: Int,
+        autoplay: Bool
+    ) {
+        guard queue.indices.contains(index) else { return }
+        let song = queue[index]
+        isRestoringPlayback = false
+        playsAfterRestore = false
+        restoreTimeoutTask?.cancel()
+        playbackGeneration &+= 1
+        let generation = playbackGeneration
+
+        preloadedNextItem = nil
+        preloadedNextSongID = nil
+        queueIndex = index
+        currentSong = song
+        duration = song.duration
+        progress = 0
+        playbackErrorMessage = nil
+        accumulatedPlaybackTime = 0
+        lastObservedProgress = 0
+        hasQualifiedCurrentPlay = false
+        hasCompletedCurrentPlay = false
+        pendingSeekTarget = nil
+        pendingRestoreProgress = nil
+
+        remoteController.prepareArtwork(
+            for: song,
+            shouldLoadRemote: song.streamURL.scheme != "navi-demo"
+        ) { [weak self] in
+            guard let self,
+                  self.playbackGeneration == generation,
+                  self.currentSong?.id == song.id else {
+                return
+            }
+            self.updateNowPlayingInfo(force: true)
+        }
+
+        installItemObservers(for: item, generation: generation)
+        if autoplay, let player {
+            isPlaying = true
+            isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            if player.rate == 0 {
+                activateAudioSessionAndStart(player: player, generation: generation)
             }
         }
+        updateRemoteCommandAvailability()
+        updateNowPlayingInfo(force: true)
+        persistPlaybackState(force: true)
     }
 
     private func handleItemStatus(
@@ -856,7 +987,8 @@ final class PlayerStore {
                     let resolved = NowPlayingSong(
                         id: song.id, title: song.title, artist: song.artist, album: song.album,
                         duration: itemDuration, streamURL: song.streamURL, artworkURL: song.artworkURL,
-                        artworkIdentifier: song.artworkIdentifier
+                        artworkIdentifier: song.artworkIdentifier,
+                        suffix: song.suffix, bitRate: song.bitRate
                     )
                     currentSong = resolved
                     if let index = queueIndex, queue.indices.contains(index) {
@@ -869,6 +1001,7 @@ final class PlayerStore {
                 }
             }
             restorePositionIfReady()
+            syncPreloadedNextItem()
             playbackErrorMessage = nil
             updateNowPlayingInfo(force: true)
         case .failed:
@@ -960,6 +1093,18 @@ final class PlayerStore {
             replayCurrentSong()
             return
         }
+        if let player,
+           let preloaded = preloadedNextItem,
+           preloadedNextSongID == queue[nextIndex].id {
+            if player.currentItem !== preloaded,
+               player.items().contains(preloaded) {
+                player.advanceToNextItem()
+            }
+            if player.currentItem === preloaded {
+                adoptPreloadedItem(preloaded, at: nextIndex, autoplay: true)
+                return
+            }
+        }
         self.queueIndex = nextIndex
         loadCurrentSong(queue[nextIndex], autoplay: true)
     }
@@ -988,26 +1133,17 @@ final class PlayerStore {
         demoProgressTask?.cancel()
         demoProgressTask = nil
         isDemoPlayback = false
+        preloadedNextItem = nil
+        preloadedNextSongID = nil
         player?.pause()
         if let timeObserver, let player {
             player.removeTimeObserver(timeObserver)
         }
         timeObserver = nil
-        if let playbackEndObserver {
-            NotificationCenter.default.removeObserver(playbackEndObserver)
-        }
-        playbackEndObserver = nil
-        if let playbackFailureObserver {
-            NotificationCenter.default.removeObserver(
-                playbackFailureObserver
-            )
-        }
-        playbackFailureObserver = nil
-        itemStatusObservation?.invalidate()
-        itemStatusObservation = nil
+        clearItemObservers()
         timeControlStatusObservation?.invalidate()
         timeControlStatusObservation = nil
-        player?.replaceCurrentItem(with: nil)
+        player?.removeAllItems()
         player = nil
     }
 
@@ -1021,6 +1157,7 @@ final class PlayerStore {
         pendingSeekTarget = nil
         lastObservedProgress = target
         lastPersistedProgress = target
+        syncPreloadedNextItem()
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
         if playsAfterRestore {
