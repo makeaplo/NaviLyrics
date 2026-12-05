@@ -252,9 +252,9 @@ struct SettingsView: View {
                     .foregroundStyle(.green)
             }
             if !session.isDemoMode,
-               settings.usesInsecureCredentialFallback {
+               let warning = settings.credentialStorageWarning {
                 Label(
-                    "当前安装环境无法使用钥匙串，密码仅保存在本机偏好设置中",
+                    warning,
                     systemImage: "exclamationmark.shield.fill"
                 )
                 .font(.footnote)
@@ -269,7 +269,7 @@ struct SettingsView: View {
             Button("清除本机播放记录", role: .destructive) {
                 showHistoryClearConfirmation = true
             }
-            .disabled(history.items.isEmpty)
+            .disabled(history.items.isEmpty && behavior.items.isEmpty && !recommendationCache.hasCachedRecommendations)
         } header: {
             Text("本机播放记录")
         } footer: {

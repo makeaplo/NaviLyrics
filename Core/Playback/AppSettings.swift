@@ -193,13 +193,17 @@ final class AppSettings {
     var serverURL = ""
     var username = ""
     var password = ""
-    private(set) var usesInsecureCredentialFallback = false
+    private(set) var credentialStorageWarning: String?
 
     // MARK: 持久化
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
+    private let credentialStore: any PasswordCredentialStore
+    private static let securePasswordFlag = "connection.passwordSavedSecurely"
 
-    init() {
+    init(defaults: UserDefaults = .standard, credentialStore: any PasswordCredentialStore = PasswordKeychain()) {
+        self.defaults = defaults
+        self.credentialStore = credentialStore
         load()
         loadLyricsPreferences()
     }
@@ -207,38 +211,34 @@ final class AppSettings {
     func save() {
         defaults.set(serverURL, forKey: "serverURL")
         defaults.set(username, forKey: "username")
-        if PasswordKeychain.save(password) {
-            defaults.removeObject(forKey: "password")
-            usesInsecureCredentialFallback = false
+        let saved = credentialStore.save(password)
+        defaults.set(saved, forKey: Self.securePasswordFlag)
+        defaults.removeObject(forKey: "password")
+        if saved {
+            credentialStorageWarning = nil
         } else {
-            // Unsigned simulator builds can reject Keychain access. Retain a
-            // compatibility fallback so automatic login never loses an
-            // already-saved password.
-            defaults.set(password, forKey: "password")
-            usesInsecureCredentialFallback = true
+            credentialStore.delete()
+            credentialStorageWarning = "系统安全存储暂不可用，密码仅保留到本次运行结束；下次连接需重新输入。"
         }
     }
 
     func load() {
         serverURL = defaults.string(forKey: "serverURL") ?? ""
         username = defaults.string(forKey: "username") ?? ""
-        if let savedPassword = PasswordKeychain.load() {
+        if defaults.object(forKey: Self.securePasswordFlag) as? Bool != false,
+           let savedPassword = credentialStore.load() {
             password = savedPassword
-            usesInsecureCredentialFallback = false
+            defaults.removeObject(forKey: "password")
+            credentialStorageWarning = nil
         } else if let legacyPassword = defaults.string(forKey: "password"),
                   !legacyPassword.isEmpty {
             // Migrate existing installations without asking the user to
             // enter the NAS password again.
             password = legacyPassword
-            if PasswordKeychain.save(legacyPassword) {
-                defaults.removeObject(forKey: "password")
-                usesInsecureCredentialFallback = false
-            } else {
-                usesInsecureCredentialFallback = true
-            }
+            save()
         } else {
             password = ""
-            usesInsecureCredentialFallback = false
+            credentialStorageWarning = nil
         }
     }
 
@@ -263,11 +263,12 @@ final class AppSettings {
         serverURL = ""
         username = ""
         password = ""
-        usesInsecureCredentialFallback = false
+        credentialStorageWarning = nil
         defaults.removeObject(forKey: "serverURL")
         defaults.removeObject(forKey: "username")
         defaults.removeObject(forKey: "password")
-        PasswordKeychain.delete()
+        defaults.removeObject(forKey: Self.securePasswordFlag)
+        credentialStore.delete()
     }
 
     func resetLyricsPreferences() {
@@ -384,12 +385,19 @@ final class AppSettings {
     }
 }
 
-private enum PasswordKeychain {
+@MainActor
+protocol PasswordCredentialStore {
+    func load() -> String?
+    func save(_ password: String) -> Bool
+    func delete()
+}
+
+struct PasswordKeychain: PasswordCredentialStore {
     private static let service = "com.makeapp.NaviLyrics.navidrome"
     private static let account = "saved-password"
 
-    static func load() -> String? {
-        var query = baseQuery
+    func load() -> String? {
+        var query = Self.baseQuery
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
 
@@ -403,35 +411,28 @@ private enum PasswordKeychain {
     }
 
     @discardableResult
-    static func save(_ password: String) -> Bool {
-        #if targetEnvironment(simulator)
-        // Simulator builds may not have a stable Keychain access group,
-        // especially when installed with simctl. Let AppSettings keep its
-        // UserDefaults fallback there; physical devices still use Keychain.
-        return false
-        #else
+    func save(_ password: String) -> Bool {
         guard let data = password.data(using: .utf8) else { return false }
         let attributes = [kSecValueData as String: data]
         let status = SecItemUpdate(
-            baseQuery as CFDictionary,
+            Self.baseQuery as CFDictionary,
             attributes as CFDictionary
         )
         if status == errSecSuccess {
             return true
         }
         if status == errSecItemNotFound {
-            var item = baseQuery
+            var item = Self.baseQuery
             item[kSecValueData as String] = data
             item[kSecAttrAccessible as String] =
                 kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
         }
         return false
-        #endif
     }
 
-    static func delete() {
-        SecItemDelete(baseQuery as CFDictionary)
+    func delete() {
+        SecItemDelete(Self.baseQuery as CFDictionary)
     }
 
     private static var baseQuery: [String: Any] {
