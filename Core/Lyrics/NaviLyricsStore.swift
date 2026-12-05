@@ -260,7 +260,234 @@ final class NaviLyricsStore {
             )
         }
         try Task.checkCancellation()
-        return Array(loadedLyrics.prefix(Self.maximumLyricLineCount))
+        let normalized = extractBilingualTranslations(in: loadedLyrics)
+        return Array(normalized.prefix(Self.maximumLyricLineCount))
+    }
+
+    /// Detects common inline and dual-line bilingual LRC layouts (e.g. English/Japanese/Korean
+    /// original paired with Chinese translation) when no separate translation track was provided,
+    /// splitting the translation into `LyricLine.translation` so it renders in a smaller secondary font.
+    nonisolated static func extractBilingualTranslations(
+        in lines: [LyricLine]
+    ) -> [LyricLine] {
+        guard !lines.isEmpty, !lines.contains(where: \.hasTranslation) else {
+            return lines
+        }
+
+        // 1. Check for same-timestamp bilingual line pairs (classic dual-line LRC).
+        var pairMatchCount = 0
+        var scanIndex = 0
+        while scanIndex + 1 < lines.count {
+            let first = lines[scanIndex]
+            let second = lines[scanIndex + 1]
+            if isBilingualPair(first: first, second: second) {
+                pairMatchCount += 1
+                scanIndex += 2
+            } else {
+                scanIndex += 1
+            }
+        }
+
+        let afterPairMerge: [LyricLine]
+        let requiredPairs = lines.count <= 2 ? 1 : 2
+        if pairMatchCount >= requiredPairs {
+            var merged: [LyricLine] = []
+            merged.reserveCapacity(lines.count - pairMatchCount)
+            var index = 0
+            while index < lines.count {
+                if index + 1 < lines.count,
+                   isBilingualPair(first: lines[index], second: lines[index + 1]) {
+                    let primary = lines[index]
+                    let secondary = lines[index + 1]
+                    let combinedDuration: TimeInterval? = {
+                        switch (primary.duration, secondary.duration) {
+                        case let (a?, b?): max(a, b)
+                        case let (a?, nil): a
+                        case let (nil, b?): b
+                        case (nil, nil): nil
+                        }
+                    }()
+                    merged.append(
+                        LyricLine(
+                            id: primary.id,
+                            time: primary.time,
+                            duration: combinedDuration,
+                            text: primary.text,
+                            syllables: primary.syllables,
+                            romanization: primary.romanization,
+                            romanizationSyllables: primary.romanizationSyllables,
+                            translation: secondary.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        )
+                    )
+                    index += 2
+                } else {
+                    merged.append(lines[index])
+                    index += 1
+                }
+            }
+            afterPairMerge = merged
+        } else {
+            afterPairMerge = lines
+        }
+
+        // 2. Split single-line inline bilingual entries (delimiters, parentheses, or full Latin + Chinese).
+        return afterPairMerge.map { line in
+            guard !line.hasTranslation, !line.isSyllableSynced,
+                  let split = splitInlineBilingual(line.text) else {
+                return line
+            }
+            return LyricLine(
+                id: line.id,
+                time: line.time,
+                duration: line.duration,
+                text: split.original,
+                syllables: line.syllables,
+                romanization: line.romanization,
+                romanizationSyllables: line.romanizationSyllables,
+                translation: split.translation
+            )
+        }
+    }
+
+    private nonisolated static func isBilingualPair(
+        first: LyricLine,
+        second: LyricLine
+    ) -> Bool {
+        guard !first.isSyllableSynced,
+              !second.isSyllableSynced,
+              abs(second.time - first.time) <= 0.05 else {
+            return false
+        }
+        let primaryText = first.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secondaryText = second.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !primaryText.isEmpty,
+              !secondaryText.isEmpty,
+              primaryText != secondaryText else {
+            return false
+        }
+        return isForeignPrimaryText(primaryText) && isChineseTranslationText(secondaryText)
+    }
+
+    private nonisolated static func splitInlineBilingual(
+        _ raw: String
+    ) -> (original: String, translation: String)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        // Pattern A: Explicit bilingual delimiters (` / `, ` | `, ` ｜ `, ` ／ `, newline, or wide gap).
+        let explicitDelimiters = ["\n", " / ", " ｜ ", " | ", " ／ ", "   "]
+        for delimiter in explicitDelimiters {
+            let parts = trimmed
+                .components(separatedBy: delimiter)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            if parts.count == 2,
+               isForeignPrimaryText(parts[0]),
+               isChineseTranslationText(parts[1]) {
+                return (parts[0], parts[1])
+            }
+        }
+
+        // Pattern B: Trailing parenthesized Chinese translation, e.g. "Hello world (你好世界)".
+        let bracketPairs: [(Character, Character)] = [("(", ")"), ("（", "）")]
+        for (open, close) in bracketPairs where trimmed.last == close {
+            if let openIndex = trimmed.lastIndex(of: open), openIndex > trimmed.startIndex {
+                let left = String(trimmed[..<openIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let innerStart = trimmed.index(after: openIndex)
+                let innerEnd = trimmed.index(before: trimmed.endIndex)
+                let right = String(trimmed[innerStart..<innerEnd]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if left.count >= 6,
+                   isForeignPrimaryText(left),
+                   isChineseTranslationText(right) {
+                    return (left, right)
+                }
+            }
+        }
+
+        // Pattern C: Full English sentence (>= 3 Latin words, 0 Han) directly followed by Chinese translation (>= 3 Han, 0 Latin).
+        if let firstHanScalarIndex = trimmed.unicodeScalars.firstIndex(where: isHanScalar) {
+            let splitIndex = String.Index(firstHanScalarIndex, within: trimmed) ?? trimmed.endIndex
+            if splitIndex > trimmed.startIndex {
+                let left = String(trimmed[..<splitIndex]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let right = String(trimmed[splitIndex...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let latinWords = left.split(whereSeparator: \.isWhitespace)
+                    .filter { $0.unicodeScalars.contains(where: isLatinLetter) }
+                let hanCount = right.unicodeScalars.filter(isHanScalar).count
+                let rightHasLatin = right.unicodeScalars.contains(where: isLatinLetter)
+                if latinWords.count >= 3,
+                   !left.unicodeScalars.contains(where: isHanScalar),
+                   hanCount >= 3,
+                   !rightHasLatin,
+                   isForeignPrimaryText(left),
+                   isChineseTranslationText(right) {
+                    return (left, right)
+                }
+            }
+        }
+
+        return nil
+    }
+
+    private nonisolated static func isForeignPrimaryText(_ text: String) -> Bool {
+        var totalLetters = 0
+        var latinLetters = 0
+        var kanaOrHangul = 0
+        var hanCount = 0
+
+        for scalar in text.unicodeScalars {
+            if isLatinLetter(scalar) {
+                latinLetters += 1
+                totalLetters += 1
+            } else if isKanaOrHangulScalar(scalar) {
+                kanaOrHangul += 1
+                totalLetters += 1
+            } else if isHanScalar(scalar) {
+                hanCount += 1
+                totalLetters += 1
+            }
+        }
+        guard totalLetters >= 2 else { return false }
+        // Pure Latin lyrics (no Han), or Japanese/Korean lyrics (contains Kana/Hangul).
+        if kanaOrHangul >= 2 {
+            return true
+        }
+        return hanCount == 0 && Double(latinLetters) / Double(totalLetters) >= 0.7
+    }
+
+    private nonisolated static func isChineseTranslationText(_ text: String) -> Bool {
+        var totalLetters = 0
+        var hanCount = 0
+        var kanaOrHangul = 0
+
+        for scalar in text.unicodeScalars {
+            if isHanScalar(scalar) {
+                hanCount += 1
+                totalLetters += 1
+            } else if isKanaOrHangulScalar(scalar) {
+                kanaOrHangul += 1
+                totalLetters += 1
+            } else if isLatinLetter(scalar) {
+                totalLetters += 1
+            }
+        }
+        guard hanCount >= 2, kanaOrHangul == 0, totalLetters > 0 else { return false }
+        return Double(hanCount) / Double(totalLetters) >= 0.55
+    }
+
+    private nonisolated static func isLatinLetter(_ scalar: UnicodeScalar) -> Bool {
+        (scalar.value >= 0x0041 && scalar.value <= 0x005A)
+            || (scalar.value >= 0x0061 && scalar.value <= 0x007A)
+            || (scalar.value >= 0x00C0 && scalar.value <= 0x024F)
+    }
+
+    private nonisolated static func isHanScalar(_ scalar: UnicodeScalar) -> Bool {
+        (scalar.value >= 0x4E00 && scalar.value <= 0x9FFF)
+            || (scalar.value >= 0x3400 && scalar.value <= 0x4DBF)
+    }
+
+    private nonisolated static func isKanaOrHangulScalar(_ scalar: UnicodeScalar) -> Bool {
+        (scalar.value >= 0x3040 && scalar.value <= 0x30FF)
+            || (scalar.value >= 0xAC00 && scalar.value <= 0xD7AF)
     }
 
     private nonisolated static func makeStructuredLyrics(

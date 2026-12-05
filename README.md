@@ -206,14 +206,13 @@ build/NaviLyrics-iOS18-LiveContainer.ipa
 
 ## 测试状态
 
-工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 13 个文件、80 个测试方法。覆盖歌词解析/预取、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发、队列排序、播放模式与游标持久化、无缝预缓冲、音质徽章、封面取色、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败、OpenSubsonic 歌单排序与灵动岛实时活动状态构建。
+工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 13 个文件、86 个测试方法。覆盖歌词解析/双语译文识别与预取、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发与快速切换取消保护、队列排序、播放模式与游标持久化、无缝预缓冲、音质徽章、封面取色、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败、OpenSubsonic 歌单排序与灵动岛实时活动状态构建。
 
 截至 2026-12-06：
 
-- Xcode 27.1（27A9275）完成主 App、`NaviLyricsWidgets` WidgetKit 扩展与全部 13 个测试文件的 Debug `build-for-testing`（`TEST BUILD SUCCEEDED`）以及无签名 iOS Release 构建（`BUILD SUCCEEDED`），Swift 6 严格并发零错误、零警告。
-- 本机当前 `CoreSimulator` 框架版本（1171.7.0）低于 Xcode 27.1 要求（1174.9.2），模拟器测试运行需在更新 CoreSimulator / Xcode 匹配环境或推送远端 CI 后执行。
-- 历史基线（61 项单测）于 2026-10-10 在 Xcode 27.0 / iOS 27.0 Simulator 全部通过；命令和产物见审计文档第 13 节。
-- 当前没有 UI Test Target 或覆盖率门禁，真实 Navidrome、真机后台播放及弱网性能仍待验收。
+- Xcode 27.1（27A9275）配合 iOS 27.0 iPhone 17 Simulator 完整执行全部 **86 项单元测试**，全部通过（0 failures，`TEST SUCCEEDED`），且主 App、`NaviLyricsWidgets` WidgetKit 扩展与测试 Target 在 Swift 6 严格并发下零错误、零警告。
+- 无签名的 iOS Release 构建通过（`BUILD SUCCEEDED`）。
+- 当前没有 UI Test Target 或覆盖率门禁，远端 CI 仍待推送验证。
 
 在安装匹配 Runtime 的机器上，测试命令为：
 

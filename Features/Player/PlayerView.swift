@@ -109,7 +109,8 @@ struct PlayerView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(player.currentSong?.title ?? "未在播放")
                     .font(.title3.bold())
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.88)
                 Text(songSubtitle)
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -569,6 +570,7 @@ private struct PlayerQueueView: View {
     @Environment(NavidromeSession.self) private var session
     @Environment(\.dismiss) private var dismiss
     @State private var showSaveQueue = false
+    @State private var editMode: EditMode = .inactive
 
     private var currentIndex: Int? {
         guard let queueIndex = player.queueIndex,
@@ -691,28 +693,53 @@ private struct PlayerQueueView: View {
                     }
                 }
             }
+            .environment(\.editMode, $editMode)
             .navigationTitle("播放队列")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("清空待播") {
-                        player.clearUpcomingQueue()
-                    }
-                    .disabled(!player.canClearUpcomingQueue)
-                }
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showSaveQueue = true
+                    Menu {
+                        Button {
+                            withAnimation {
+                                editMode = editMode == .active ? .inactive : .active
+                            }
+                        } label: {
+                            Label(
+                                editMode == .active ? "完成排序" : "调整队列顺序",
+                                systemImage: "line.3.horizontal"
+                            )
+                        }
+                        .disabled(player.queue.count < 2)
+
+                        Button {
+                            showSaveQueue = true
+                        } label: {
+                            Label("保存为歌单", systemImage: "plus.square.on.square")
+                        }
+                        .disabled(player.queue.isEmpty || session.client == nil)
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            player.clearUpcomingQueue()
+                        } label: {
+                            Label("清空待播队列", systemImage: "trash")
+                        }
+                        .disabled(!player.canClearUpcomingQueue)
                     } label: {
-                        Label("保存为歌单", systemImage: "plus.square.on.square")
+                        Image(systemName: "ellipsis.circle")
+                            .accessibilityLabel("队列操作")
                     }
-                    .disabled(player.queue.isEmpty || session.client == nil)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    EditButton()
+                    .disabled(player.queue.isEmpty)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
+                    if editMode == .active {
+                        Button("完成排序") {
+                            withAnimation { editMode = .inactive }
+                        }
+                    } else {
+                        Button("完成") { dismiss() }
+                    }
                 }
             }
         }
@@ -746,7 +773,7 @@ private struct PlayerQueueView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(song.title)
                         .foregroundStyle(.primary)
-                        .lineLimit(1)
+                        .lineLimit(2)
                     Text(song.artist)
                         .font(.caption)
                         .foregroundStyle(.secondary)

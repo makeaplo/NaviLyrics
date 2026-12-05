@@ -83,6 +83,59 @@ final class FavoritesRegressionTests: XCTestCase {
         XCTAssertNil(store.errorMessage)
     }
 
+    @MainActor
+    func testURLErrorCancelledNormalizesToCancellationWithoutShowingError() async {
+        let transport = StubSubsonicTransport { _ in throw URLError(.cancelled) }
+        let client = makeClient(transport)
+        do {
+            _ = try await client.starredSongs()
+            XCTFail("URLError(.cancelled) must normalize to CancellationError")
+        } catch is CancellationError {
+            // Expected
+        } catch {
+            XCTFail("Unexpected non-cancellation error: \(error)")
+        }
+
+        let store = FavoritesStore()
+        store.activate(serverURL: account)
+        await store.refresh(using: client)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertFalse(store.hasLoaded)
+        XCTAssertNil(store.errorMessage)
+    }
+
+    @MainActor
+    func testRapidTabSwitchCancellingCallerTaskCompletesSharedFavoritesRefresh() async throws {
+        let gate = FavoritesRefreshGate()
+        gate.holdsRefresh = true
+        let transport = StubSubsonicTransport { _ in
+            if gate.holdsRefresh {
+                await withCheckedContinuation { gate.pending = $0 }
+            }
+            return ["status": "ok", "starred2": ["song": [["id": "fav-1", "title": "Fav 1"]]]]
+        }
+        let client = makeClient(transport)
+        let store = FavoritesStore()
+        store.activate(serverURL: account)
+        defer { store.deactivate() }
+
+        let firstTabTask = Task { await store.refresh(using: client) }
+        for _ in 0..<10_000 where gate.pending == nil { await Task.yield() }
+        let continuation = try XCTUnwrap(gate.pending)
+
+        // Simulate leaving the first tab while the request is in flight, then landing on Favorites.
+        firstTabTask.cancel()
+        let favoritesTabTask = Task { await store.refresh(using: client) }
+        continuation.resume()
+        await favoritesTabTask.value
+
+        XCTAssertEqual(store.songs.map(\.id), ["fav-1"])
+        XCTAssertTrue(store.hasLoaded)
+        XCTAssertFalse(store.isLoading)
+        XCTAssertNil(store.errorMessage)
+        XCTAssertEqual(transport.requests.count, 1)
+    }
+
     @MainActor private var account: String {
         LibraryIdentity.account(serverURL: "https://music.example", username: "alice")
     }

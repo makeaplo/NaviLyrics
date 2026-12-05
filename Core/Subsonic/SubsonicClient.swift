@@ -723,7 +723,15 @@ struct SubsonicClient: Sendable {
         }
         req.timeoutInterval = 20
 
-        let (data, resp) = try await transport.data(for: req)
+        let (data, resp): (Data, URLResponse)
+        do {
+            (data, resp) = try await transport.data(for: req)
+        } catch {
+            if error.isRequestCancellation || Task.isCancelled {
+                throw CancellationError()
+            }
+            throw error
+        }
         guard let http = resp as? HTTPURLResponse else {
             throw SubsonicError.invalidResponse
         }

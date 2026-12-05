@@ -12,6 +12,7 @@ final class FavoritesStore {
     private(set) var updatingSongIDs: Set<String> = []
 
     private var revision = UUID()
+    private var refreshTask: Task<Void, Never>?
     private struct Mutation {
         let song: SubsonicSong
         let version: Int
@@ -25,6 +26,8 @@ final class FavoritesStore {
         guard activeServerURL != normalizedURL else { return }
 
         revision = UUID()
+        refreshTask?.cancel()
+        refreshTask = nil
         isLoading = false
         activeServerURL = normalizedURL
         songs = []
@@ -38,6 +41,8 @@ final class FavoritesStore {
 
     func deactivate() {
         revision = UUID()
+        refreshTask?.cancel()
+        refreshTask = nil
         activeServerURL = ""
         songs = []
         isLoading = false
@@ -50,41 +55,61 @@ final class FavoritesStore {
     }
 
     func refresh(using client: SubsonicClient) async {
-        guard !isLoading, activeServerURL == LibraryIdentity.account(
+        guard activeServerURL == LibraryIdentity.account(
             serverURL: client.baseURL.absoluteString, username: client.username
         ) else { return }
+
+        if let existing = refreshTask {
+            await existing.value
+            return
+        }
+
         let requestRevision = revision
         let snapshotVersion = mutationVersion
 
         isLoading = true
         errorMessage = nil
-        defer { if revision == requestRevision { isLoading = false } }
 
-        do {
-            let loadedSongs = try await client.starredSongs()
-            try Task.checkCancellation()
-            guard revision == requestRevision else { return }
-            var snapshot = loadedSongs.map { song in
-                var song = song
-                song.isStarred = true
-                return song
+        // Run the fetch in a store-owned task so rapid tab switches do not abort an
+        // in-flight favorites sync or surface transient URLError(.cancelled) banners.
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.revision == requestRevision {
+                    self.isLoading = false
+                    self.refreshTask = nil
+                }
             }
-            // A read started before a successful write must not undo it.
-            let newerMutations = mutations.filter { $0.value.version > snapshotVersion }
-            for mutation in newerMutations.values.sorted(by: { $0.version < $1.version }) {
-                snapshot.removeAll { $0.id == mutation.song.id }
-                if mutation.song.isStarred { snapshot.insert(mutation.song, at: 0) }
+
+            do {
+                let loadedSongs = try await client.starredSongs()
+                try Task.checkCancellation()
+                guard self.revision == requestRevision else { return }
+                var snapshot = loadedSongs.map { song in
+                    var song = song
+                    song.isStarred = true
+                    return song
+                }
+                // A read started before a successful write must not undo it.
+                let newerMutations = self.mutations.filter { $0.value.version > snapshotVersion }
+                for mutation in newerMutations.values.sorted(by: { $0.version < $1.version }) {
+                    snapshot.removeAll { $0.id == mutation.song.id }
+                    if mutation.song.isStarred { snapshot.insert(mutation.song, at: 0) }
+                }
+                self.songs = snapshot
+                self.favoriteIDs = Set(snapshot.map(\.id))
+                self.mutations = newerMutations
+                self.hasLoaded = true
+            } catch {
+                if error.isRequestCancellation {
+                    return
+                }
+                guard self.revision == requestRevision else { return }
+                self.errorMessage = "收藏加载失败：\(error.localizedDescription)"
             }
-            songs = snapshot
-            favoriteIDs = Set(snapshot.map(\.id))
-            mutations = newerMutations
-            hasLoaded = true
-        } catch is CancellationError {
-            return
-        } catch {
-            guard revision == requestRevision else { return }
-            errorMessage = "收藏加载失败：\(error.localizedDescription)"
         }
+        refreshTask = task
+        await task.value
     }
 
     func isFavorite(songID: String, fallback: Bool = false) -> Bool {
@@ -142,9 +167,10 @@ final class FavoritesStore {
             }
             errorMessage = nil
             return shouldFavorite
-        } catch is CancellationError {
-            return nil
         } catch {
+            if error.isRequestCancellation {
+                return nil
+            }
             guard revision == requestRevision else { return nil }
             errorMessage = "收藏操作失败：\(error.localizedDescription)"
             return nil

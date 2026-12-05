@@ -60,7 +60,7 @@ struct LibrarySongRow: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(song.title)
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
+                            .lineLimit(2)
                         Text(resolvedMetadata)
                             .font(.caption)
                             .foregroundStyle(.secondary)

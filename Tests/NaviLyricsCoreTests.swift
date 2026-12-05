@@ -32,6 +32,79 @@ final class NaviLyricsCoreTests: XCTestCase {
     }
 
     @MainActor
+    func testBilingualDualLineSameTimestampMergesIntoTranslation() {
+        let parsed = LyricParser.parseLRC(
+            """
+            [00:10.00]City lights are fading out
+            [00:10.00]城市的灯光渐渐暗去
+            [00:15.00]Hold my hand before the dawn
+            [00:15.00]黎明到来前请握紧我的手
+            """
+        )
+
+        let normalized = NaviLyricsStore.extractBilingualTranslations(in: parsed)
+
+        XCTAssertEqual(normalized.count, 2)
+        XCTAssertEqual(normalized[0].text, "City lights are fading out")
+        XCTAssertEqual(normalized[0].translation, "城市的灯光渐渐暗去")
+        XCTAssertEqual(normalized[1].text, "Hold my hand before the dawn")
+        XCTAssertEqual(normalized[1].translation, "黎明到来前请握紧我的手")
+    }
+
+    @MainActor
+    func testBilingualInlineDelimitersAndParenthesesSplitIntoTranslation() {
+        let lines = [
+            LyricLine(time: 10, text: "City lights / 城市灯火"),
+            LyricLine(time: 14, text: "Hold my hand （握紧我的手）"),
+            LyricLine(time: 18, text: "夜空を見上げて | 仰望夜空"),
+            LyricLine(time: 22, text: "Wait for me\n等我回来")
+        ]
+
+        let normalized = NaviLyricsStore.extractBilingualTranslations(in: lines)
+
+        XCTAssertEqual(normalized.count, 4)
+        XCTAssertEqual(normalized[0].text, "City lights")
+        XCTAssertEqual(normalized[0].translation, "城市灯火")
+        XCTAssertEqual(normalized[1].text, "Hold my hand")
+        XCTAssertEqual(normalized[1].translation, "握紧我的手")
+        XCTAssertEqual(normalized[2].text, "夜空を見上げて")
+        XCTAssertEqual(normalized[2].translation, "仰望夜空")
+        XCTAssertEqual(normalized[3].text, "Wait for me")
+        XCTAssertEqual(normalized[3].translation, "等我回来")
+    }
+
+    @MainActor
+    func testBilingualInlineFullEnglishFollowedByChineseSplitsIntoTranslation() {
+        let lines = [
+            LyricLine(time: 10, text: "I remember every single word 你说过的每一句话我都记得")
+        ]
+
+        let normalized = NaviLyricsStore.extractBilingualTranslations(in: lines)
+
+        XCTAssertEqual(normalized.count, 1)
+        XCTAssertEqual(normalized[0].text, "I remember every single word")
+        XCTAssertEqual(normalized[0].translation, "你说过的每一句话我都记得")
+    }
+
+    @MainActor
+    func testBilingualExtractionPreservesMixedMandarinAndExplicitTranslations() {
+        let mixedLines = [
+            LyricLine(time: 10, text: "我爱你的 Baby 永远不变"),
+            LyricLine(time: 14, text: "Say hi 你好"),
+            LyricLine(time: 18, text: "AC/DC 是一支经典乐队")
+        ]
+        let normalizedMixed = NaviLyricsStore.extractBilingualTranslations(in: mixedLines)
+        XCTAssertTrue(normalizedMixed.allSatisfy { !$0.hasTranslation })
+
+        let explicit = [
+            LyricLine(time: 10, text: "City lights / 城市灯火", translation: "已有独立译文")
+        ]
+        let normalizedExplicit = NaviLyricsStore.extractBilingualTranslations(in: explicit)
+        XCTAssertEqual(normalizedExplicit[0].text, "City lights / 城市灯火")
+        XCTAssertEqual(normalizedExplicit[0].translation, "已有独立译文")
+    }
+
+    @MainActor
     func testParserRejectsNonFiniteTimestamp() {
         let oversizedNumber = String(repeating: "9", count: 400)
         let lyrics = LyricParser.parseLRC(

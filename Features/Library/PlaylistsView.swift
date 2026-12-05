@@ -179,6 +179,7 @@ struct PlaylistDetailView: View {
     @State private var isMutatingPlaylist = false
     @State private var editMode: EditMode = .inactive
     @State private var pendingSongRemoval: PendingPlaylistSongRemoval?
+    @State private var pendingSortOption: PlaylistSongSortOption?
 
     var body: some View {
         List {
@@ -288,41 +289,41 @@ struct PlaylistDetailView: View {
                         Button {
                             withAnimation { editMode = .active }
                         } label: {
-                            Label("拖动排序", systemImage: "line.3.horizontal")
+                            Label("手动拖动排序", systemImage: "line.3.horizontal")
                         }
                         .disabled(songs.count < 2)
 
-                        Divider()
+                        Section("重排并保存到服务器") {
+                            Button {
+                                pendingSortOption = .title
+                            } label: {
+                                Label("按标题重排", systemImage: "textformat")
+                            }
+                            .disabled(songs.count < 2)
 
-                        Button {
-                            applySort(.title)
-                        } label: {
-                            Label("按标题排序", systemImage: "textformat")
-                        }
-                        .disabled(songs.count < 2)
+                            Button {
+                                pendingSortOption = .artist
+                            } label: {
+                                Label("按歌手重排", systemImage: "person")
+                            }
+                            .disabled(songs.count < 2)
 
-                        Button {
-                            applySort(.artist)
-                        } label: {
-                            Label("按歌手排序", systemImage: "person")
-                        }
-                        .disabled(songs.count < 2)
+                            Button {
+                                pendingSortOption = .album
+                            } label: {
+                                Label("按专辑重排", systemImage: "square.stack")
+                            }
+                            .disabled(songs.count < 2)
 
-                        Button {
-                            applySort(.album)
-                        } label: {
-                            Label("按专辑排序", systemImage: "square.stack")
+                            Button {
+                                pendingSortOption = .reverse
+                            } label: {
+                                Label("反转当前顺序", systemImage: "arrow.up.arrow.down")
+                            }
+                            .disabled(songs.count < 2)
                         }
-                        .disabled(songs.count < 2)
-
-                        Button {
-                            applySort(.reverse)
-                        } label: {
-                            Label("反转当前顺序", systemImage: "arrow.up.arrow.down")
-                        }
-                        .disabled(songs.count < 2)
                     } label: {
-                        Label("排序与编辑", systemImage: "arrow.up.arrow.down.circle")
+                        Label("编辑歌单顺序", systemImage: "arrow.up.arrow.down.circle")
                     }
                     .disabled(isLoading || isMutatingPlaylist || songs.count < 2)
 
@@ -366,6 +367,28 @@ struct PlaylistDetailView: View {
         } message: {
             if let removal = pendingSongRemoval {
                 Text("将从「\(playlist.name)」中移除「\(removal.song.title)」，不会删除服务器上的音频文件。")
+            }
+        }
+        .alert(
+            "重排并保存到服务器？",
+            isPresented: Binding(
+                get: { pendingSortOption != nil },
+                set: { isPresented in
+                    if !isPresented { pendingSortOption = nil }
+                }
+            )
+        ) {
+            Button("确认重排并保存") {
+                guard let option = pendingSortOption else { return }
+                pendingSortOption = nil
+                applySort(option)
+            }
+            Button("取消", role: .cancel) {
+                pendingSortOption = nil
+            }
+        } message: {
+            if let option = pendingSortOption {
+                Text("将「\(playlist.name)」中的曲目\(option.displayTitle)，并直接覆盖 Navidrome 服务器上保存的歌单顺序。")
             }
         }
         .alert(
@@ -606,6 +629,15 @@ private enum PlaylistSongSortOption {
     case artist
     case album
     case reverse
+
+    var displayTitle: String {
+        switch self {
+        case .title: "按标题重排"
+        case .artist: "按歌手重排"
+        case .album: "按专辑重排"
+        case .reverse: "反转当前顺序"
+        }
+    }
 }
 
 struct PlaylistEditorView: View {
@@ -947,7 +979,7 @@ struct PlaylistRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(playlist.name)
                     .font(.body)
-                    .lineLimit(1)
+                    .lineLimit(2)
                 Text("\(playlist.songCount) 首歌曲")
                     .font(.caption)
                     .foregroundStyle(.secondary)

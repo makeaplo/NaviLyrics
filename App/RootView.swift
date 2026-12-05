@@ -160,8 +160,11 @@ struct RootView: View {
 
     private var authenticatedContent: some View {
         ZStack {
-            NavigationStack(path: $navigationPath) {
-                Group {
+            // Keep NavigationStack strictly above BottomAccessory in a VStack so
+            // root tabs and pushed detail lists (albums, playlists, library home)
+            // never get occluded by the floating mini player or tab bar.
+            VStack(spacing: 0) {
+                NavigationStack(path: $navigationPath) {
                     Group {
                         if let client = session.client {
                             switch selectedTab {
@@ -179,44 +182,44 @@ struct RootView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                }
-                .navigationDestination(for: SubsonicAlbum.self) { album in
-                    if let client = session.client {
-                        AlbumView(client: client, album: album)
+                    .navigationDestination(for: SubsonicAlbum.self) { album in
+                        if let client = session.client {
+                            AlbumView(client: client, album: album)
+                        }
                     }
-                }
-                .navigationDestination(for: SubsonicArtist.self) { artist in
-                    if let client = session.client {
-                        ArtistView(client: client, artist: artist)
+                    .navigationDestination(for: SubsonicArtist.self) { artist in
+                        if let client = session.client {
+                            ArtistView(client: client, artist: artist)
+                        }
                     }
-                }
-                .navigationDestination(for: SubsonicPlaylist.self) { playlist in
-                    if let client = session.client {
-                        PlaylistDetailView(
-                            playlist: playlist,
-                            client: client
-                        )
+                    .navigationDestination(for: SubsonicPlaylist.self) { playlist in
+                        if let client = session.client {
+                            PlaylistDetailView(
+                                playlist: playlist,
+                                client: client
+                            )
+                        }
                     }
-                }
-                .navigationDestination(for: LibraryRoute.self) { route in
-                    if let client = session.client {
-                        switch route {
-                        case .albums:
-                            AlbumLibraryView(client: client)
-                        case .artists:
-                            ArtistLibraryView(client: client)
-                        case .favorites:
-                            FavoritesView(client: client)
-                        case .playlists:
-                            PlaylistsView(client: client)
-                        case let .history(kind):
-                            SmartSongListView(kind: kind, client: client)
+                    .navigationDestination(for: LibraryRoute.self) { route in
+                        if let client = session.client {
+                            switch route {
+                            case .albums:
+                                AlbumLibraryView(client: client)
+                            case .artists:
+                                ArtistLibraryView(client: client)
+                            case .favorites:
+                                FavoritesView(client: client)
+                            case .playlists:
+                                PlaylistsView(client: client)
+                            case let .history(kind):
+                                SmartSongListView(kind: kind, client: client)
+                            }
                         }
                     }
                 }
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .toolbarBackground(.hidden, for: .navigationBar)
+
                 BottomAccessory(
                     selection: $selectedTab,
                     isPlayerPresented: isPlayerPresented,
@@ -227,7 +230,6 @@ struct RootView: View {
                     }
                 }
             }
-            .toolbarBackground(.hidden, for: .navigationBar)
             .scaleEffect(isPlayerPresented ? 0.965 : 1)
             .blur(radius: isPlayerPresented ? 2 : 0)
             .accessibilityHidden(isPlayerPresented)
@@ -308,15 +310,19 @@ private struct BottomAccessory: View {
     let onOpenPlayer: () -> Void
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 0) {
             if !isPlayerPresented, player.currentSong != nil {
                 MiniPlayerBar(
                     namespace: namespace,
                     onOpenPlayer: onOpenPlayer
                 )
                 .padding(.horizontal, 10)
-                .padding(.top, 4)
+                .padding(.top, 6)
+                .padding(.bottom, 6)
             }
+
+            Divider()
+                .opacity(0.45)
 
             MainTabBar(selection: $selection)
                 .background {
@@ -324,6 +330,10 @@ private struct BottomAccessory: View {
                         .fill(.bar)
                         .ignoresSafeArea(edges: .bottom)
                 }
+        }
+        .background {
+            Color(uiColor: .systemGroupedBackground)
+                .ignoresSafeArea(edges: .bottom)
         }
     }
 }
