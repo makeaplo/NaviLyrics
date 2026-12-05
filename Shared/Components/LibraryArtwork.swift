@@ -7,8 +7,7 @@ struct LibraryArtwork: View {
 
     @State private var image: Image? = nil
     @State private var isLoading = false
-
-    private static let imageCache = NSCache<NSURL, UIImage>()
+    @State private var requestRevision = UUID()
 
     var body: some View {
         Group {
@@ -31,6 +30,7 @@ struct LibraryArtwork: View {
         .frame(width: size, height: size)
         .clipShape(RoundedRectangle(cornerRadius: size * 0.13))
         .task(id: url) { await loadImage() }
+        .accessibilityHidden(true)
     }
 
     private var placeholder: some View {
@@ -43,6 +43,8 @@ struct LibraryArtwork: View {
     }
 
     private func loadImage() async {
+        let revision = UUID()
+        requestRevision = revision
         image = nil
         guard let url else {
             isLoading = false
@@ -52,30 +54,20 @@ struct LibraryArtwork: View {
             isLoading = false
             return
         }
-        if let cachedImage = Self.imageCache.object(forKey: url as NSURL) {
+        if let cachedImage = ArtworkImageRepository.shared.cachedImage(
+            for: url
+        ) {
             image = Image(uiImage: cachedImage)
             isLoading = false
             return
         }
 
         isLoading = true
-        defer { isLoading = false }
-        do {
-            let (data, response) = try await URLSession.shared.data(
-                from: url
-            )
-            guard let httpResponse = response as? HTTPURLResponse,
-                  200..<300 ~= httpResponse.statusCode,
-                  let loadedImage = UIImage(data: data) else {
-                return
-            }
-            try Task.checkCancellation()
-            Self.imageCache.setObject(loadedImage, forKey: url as NSURL)
+        defer { if requestRevision == revision { isLoading = false } }
+        if let loadedImage = await ArtworkImageRepository.shared.image(
+            for: url
+        ), !Task.isCancelled, requestRevision == revision {
             image = Image(uiImage: loadedImage)
-        } catch is CancellationError {
-            return
-        } catch {
-            return
         }
     }
 }
