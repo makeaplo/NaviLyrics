@@ -6,7 +6,7 @@ import UIKit
 
 // MARK: - 播放状态（对应 MeloX PlayerStore 的歌词渲染所需接口）
 
-struct NowPlayingSong: Identifiable, Hashable {
+nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
     let id: String
     let title: String
     let artist: String
@@ -54,12 +54,13 @@ final class PlayerStore {
         let duration: TimeInterval
         let artworkIdentifier: String?
 
-        init(song: NowPlayingSong) {
+        init(song: NowPlayingSong, resolvedDuration: TimeInterval? = nil) {
             id = song.id
             title = song.title
             artist = song.artist
             album = song.album
-            duration = song.duration.isFinite ? max(song.duration, 0) : 0
+            let value = resolvedDuration ?? song.duration
+            duration = value.isFinite ? max(value, 0) : 0
             artworkIdentifier = song.artworkIdentifier
         }
 
@@ -92,7 +93,6 @@ final class PlayerStore {
     private static let playbackStateKey = "lastPlaybackState.v3."
     private static let persistenceInterval: TimeInterval = 2
     private static let progressObservationInterval: TimeInterval = 0.2
-    private static let artworkCache = NSCache<NSURL, UIImage>()
 
     // MARK: 歌词视图依赖的成员（与 MeloX PlayerStore 对齐）
 
@@ -105,11 +105,12 @@ final class PlayerStore {
     private(set) var queue: [NowPlayingSong] = []
     private(set) var queueIndex: Int?
     private(set) var qualifiedPlayEvent: PlaybackHistoryEvent?
+    @ObservationIgnored var onPlaybackEvent: ((PlaybackHistoryEvent) -> Void)?
     /// 当前播放进度（秒），由时间观察器持续更新，歌词视图 onChange 依赖
     private(set) var progress: TimeInterval = 0
 
     var canTogglePlayback: Bool {
-        currentSong != nil && (player != nil || isDemoPlayback)
+        currentSong != nil && !isRestoringPlayback && (player != nil || isDemoPlayback)
     }
 
     // MARK: 播放器
@@ -123,6 +124,7 @@ final class PlayerStore {
     private var timeControlStatusObservation: NSKeyValueObservation?
     private var restoreTimeoutTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
+    private var nowPlayingArtwork: MPMediaItemArtwork?
     private var demoProgressTask: Task<Void, Never>?
     private var remoteCommandHandlers: [
         (command: MPRemoteCommand, token: Any)
@@ -131,13 +133,18 @@ final class PlayerStore {
     private var persistenceServerURL: String?
     private var lastPersistedProgress: TimeInterval = -.infinity
     private var lastNowPlayingInfoProgress: TimeInterval = -.infinity
-    private var isRestoringPlayback = false
+    private(set) var isRestoringPlayback = false
+    private var playsAfterRestore = false
     private var shouldResumeAfterInterruption = false
+    private var ownsAudioSession = false
     private var playbackGeneration = 0
     private var accumulatedPlaybackTime: TimeInterval = 0
     private var lastObservedProgress: TimeInterval?
     private var hasQualifiedCurrentPlay = false
+    private var hasCompletedCurrentPlay = false
     private var isDemoPlayback = false
+    private var pendingRestoreProgress: TimeInterval?
+    private var pendingSeekTarget: TimeInterval?
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -149,6 +156,7 @@ final class PlayerStore {
     // MARK: 控制
 
     func load(song: NowPlayingSong, autoplay: Bool = true) {
+        if currentSong?.id != song.id { recordSkipIfNeeded() }
         persistPlaybackState(force: true)
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
@@ -163,6 +171,7 @@ final class PlayerStore {
         autoplay: Bool = true
     ) {
         guard queue.indices.contains(index) else { return }
+        if currentSong?.id != queue[index].id { recordSkipIfNeeded() }
         persistPlaybackState(force: true)
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
@@ -173,6 +182,7 @@ final class PlayerStore {
 
     func playQueueItem(at index: Int) {
         guard queue.indices.contains(index) else { return }
+        if queueIndex != index { recordSkipIfNeeded() }
         persistPlaybackState(force: true)
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
@@ -204,8 +214,12 @@ final class PlayerStore {
 
     private func loadCurrentSong(
         _ song: NowPlayingSong,
-        autoplay: Bool
+        autoplay: Bool,
+        restoring: Bool = false
     ) {
+        isRestoringPlayback = restoring
+        playsAfterRestore = false
+        restoreTimeoutTask?.cancel()
         playbackGeneration &+= 1
         let generation = playbackGeneration
 
@@ -213,6 +227,9 @@ final class PlayerStore {
         artworkTask = nil
         tearDownPlayer()
         currentSong = song
+        nowPlayingArtwork = song.artworkURL.flatMap {
+            ArtworkImageRepository.shared.cachedImage(for: $0)
+        }.map(Self.makeMediaArtwork(from:))
         duration = song.duration
         progress = 0
         isPlaying = false
@@ -221,6 +238,9 @@ final class PlayerStore {
         accumulatedPlaybackTime = 0
         lastObservedProgress = nil
         hasQualifiedCurrentPlay = false
+        hasCompletedCurrentPlay = false
+        pendingSeekTarget = nil
+        pendingRestoreProgress = nil
 
         if song.streamURL.scheme == "navi-demo" {
             isDemoPlayback = true
@@ -281,37 +301,20 @@ final class PlayerStore {
         isRestoringPlayback = true
         queue = restoredQueue
         queueIndex = state.queueIndex
-        loadCurrentSong(restoredQueue[state.queueIndex], autoplay: false)
+        loadCurrentSong(restoredQueue[state.queueIndex], autoplay: false, restoring: true)
 
         let savedProgress = state.progress.isFinite ? state.progress : 0
-        let target = min(
-            max(savedProgress, 0),
-            max(restoredQueue[state.queueIndex].duration, 0)
-        )
+        let target = duration > 0 ? min(max(savedProgress, 0), duration) : max(savedProgress, 0)
         progress = target
+        pendingRestoreProgress = max(savedProgress, 0)
         seekRevision &+= 1
         let generation = playbackGeneration
-        let targetTime = CMTime(
-            seconds: target,
-            preferredTimescale: 600
-        )
-        player?.seek(
-            to: targetTime,
-            toleranceBefore: .zero,
-            toleranceAfter: .zero
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self,
-                      self.playbackGeneration == generation else {
-                    return
-                }
-                self.finishPlaybackRestore(at: target)
-            }
+        if isDemoPlayback {
+            finishPlaybackRestore(at: target)
+        } else {
+            restorePositionIfReady()
+            scheduleRestoreTimeout(generation: generation)
         }
-        scheduleRestoreTimeout(
-            generation: generation,
-            target: target
-        )
         return true
     }
 
@@ -333,7 +336,9 @@ final class PlayerStore {
         }
         let state = PersistedPlaybackState(
             serverURL: serverURL,
-            queue: queue.map(PersistedSong.init(song:)),
+            queue: queue.enumerated().map { index, song in
+                PersistedSong(song: song, resolvedDuration: index == queueIndex ? duration : nil)
+            },
             queueIndex: queueIndex,
             progress: currentProgress
         )
@@ -378,6 +383,7 @@ final class PlayerStore {
         }
         persistPlaybackState(force: true)
         let previousIndex = queueIndex - 1
+        recordSkipIfNeeded()
         self.queueIndex = previousIndex
         loadCurrentSong(queue[previousIndex], autoplay: true)
     }
@@ -388,7 +394,7 @@ final class PlayerStore {
             pause()
             return
         }
-        emitPlaybackEvent(.skipped)
+        recordSkipIfNeeded()
         persistPlaybackState(force: true)
         let nextIndex = queueIndex + 1
         self.queueIndex = nextIndex
@@ -440,6 +446,14 @@ final class PlayerStore {
         }
         queueIndex = adjustedCurrentIndex
         persistPlaybackState(force: true)
+        updateRemoteCommandAvailability()
+    }
+
+    func moveQueueItems(in indices: [Int], from offsets: IndexSet, to destination: Int) {
+        guard offsets.count == 1, let offset = offsets.first,
+              indices.indices.contains(offset), let last = indices.last else { return }
+        let target = destination >= indices.count ? last + 1 : indices[max(destination, 0)]
+        moveQueueItem(from: IndexSet(integer: indices[offset]), to: target)
     }
 
     func clearUpcomingQueue() {
@@ -453,8 +467,11 @@ final class PlayerStore {
     }
 
     func play() {
-        guard currentSong != nil else { return }
+        guard currentSong != nil, !isRestoringPlayback else { return }
         if duration > 0, progress >= duration - 0.25 {
+            accumulatedPlaybackTime = 0
+            hasQualifiedCurrentPlay = false
+            hasCompletedCurrentPlay = false
             seek(to: 0)
         }
         lastObservedProgress = estimatedProgress()
@@ -493,9 +510,20 @@ final class PlayerStore {
     func retryPlayback() {
         guard let currentSong else { return }
         let target = progress
-        loadCurrentSong(currentSong, autoplay: false)
-        seek(to: target)
-        play()
+        let listened = accumulatedPlaybackTime
+        let qualified = hasQualifiedCurrentPlay
+        loadCurrentSong(currentSong, autoplay: false, restoring: true)
+        accumulatedPlaybackTime = listened
+        hasQualifiedCurrentPlay = qualified
+        progress = target
+        pendingRestoreProgress = target
+        playsAfterRestore = true
+        if isDemoPlayback {
+            finishPlaybackRestore(at: target)
+        } else {
+            restorePositionIfReady()
+            scheduleRestoreTimeout(generation: playbackGeneration)
+        }
     }
 
     func reset(clearsPersistedState: Bool = false) {
@@ -506,9 +534,14 @@ final class PlayerStore {
         }
         persistenceServerURL = nil
         isRestoringPlayback = false
+        playsAfterRestore = false
+        pendingRestoreProgress = nil
+        pendingSeekTarget = nil
+        shouldResumeAfterInterruption = false
         restoreTimeoutTask?.cancel()
         artworkTask?.cancel()
         artworkTask = nil
+        nowPlayingArtwork = nil
         playbackGeneration &+= 1
         tearDownPlayer()
         currentSong = nil
@@ -539,19 +572,52 @@ final class PlayerStore {
         }
         let upperBound = duration > 0 ? duration : max(time, 0)
         let target = min(max(time, 0), upperBound)
+        isRestoringPlayback = false
+        playsAfterRestore = false
+        pendingRestoreProgress = nil
+        restoreTimeoutTask?.cancel()
+        performSeek(to: target, finishesRestore: false)
+    }
+
+    private func performSeek(to target: TimeInterval, finishesRestore: Bool) {
         progress = target
         lastObservedProgress = target
-        if let player {
-            let cmTime = CMTime(seconds: target, preferredTimescale: 600)
-            player.seek(to: cmTime)
-        }
         seekRevision &+= 1
+        if let player {
+            pendingSeekTarget = target
+            let generation = playbackGeneration
+            let revision = seekRevision
+            let cmTime = CMTime(seconds: target, preferredTimescale: 600)
+            player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
+                Task { @MainActor [weak self] in
+                    guard let self, self.playbackGeneration == generation,
+                          self.seekRevision == revision else { return }
+                    self.pendingSeekTarget = nil
+                    if finishesRestore, !completed {
+                        self.playbackErrorMessage = "恢复播放位置失败，请重试。"
+                        self.updateNowPlayingInfo(force: true)
+                        return
+                    }
+                    let position = completed ? target : self.estimatedProgress()
+                    self.progress = position
+                    self.lastObservedProgress = position
+                    if finishesRestore {
+                        self.finishPlaybackRestore(at: position)
+                    } else {
+                        self.updateNowPlayingInfo(force: true)
+                        self.persistPlaybackState(force: true)
+                    }
+                }
+            }
+        }
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
     }
 
     /// 当前播放进度（歌词高亮用）
     func estimatedProgress() -> TimeInterval {
+        if let pendingSeekTarget { return pendingSeekTarget }
+        if isRestoringPlayback { return max(progress, 0) }
         guard let player else { return max(progress, 0) }
         let time = player.currentTime().seconds
         return time.isFinite ? max(time, 0) : max(progress, 0)
@@ -578,20 +644,31 @@ final class PlayerStore {
                       self.isPlaying else {
                     return
                 }
-                self.progress = min(
-                    self.progress + 0.2,
-                    max(self.duration, 0)
-                )
-                self.recordQualifiedPlayIfNeeded()
-                self.persistPlaybackState()
-                self.updateNowPlayingInfo()
-                if self.duration > 0,
-                   self.progress >= self.duration {
-                    self.finishCurrentSong()
-                    return
-                }
+                self.advanceDemoPlayback(by: 0.2)
             }
         }
+    }
+
+    /// Shared progress accounting; deterministic demo ticks exercise the same event path.
+    func advanceDemoPlayback(by interval: TimeInterval) {
+        guard isDemoPlayback, isPlaying, interval.isFinite, interval > 0 else { return }
+        let next = duration > 0 ? min(progress + interval, duration) : progress + interval
+        recordPlaybackProgress(next)
+        if duration > 0, progress >= duration { finishCurrentSong() }
+    }
+
+    private func recordPlaybackProgress(_ seconds: TimeInterval) {
+        guard seconds.isFinite, pendingSeekTarget == nil, !isRestoringPlayback else { return }
+        let next = max(seconds, 0)
+        if isPlaying, let previous = lastObservedProgress {
+            let delta = next - previous
+            if delta > 0, delta <= 2 { accumulatedPlaybackTime += delta }
+        }
+        lastObservedProgress = next
+        progress = next
+        recordQualifiedPlayIfNeeded()
+        persistPlaybackState()
+        updateNowPlayingInfo()
     }
 
     // MARK: 时间与播放器观察
@@ -615,19 +692,7 @@ final class PlayerStore {
                       self.playbackGeneration == generation else {
                     return
                 }
-                let normalizedSeconds = max(seconds, 0)
-                if self.isPlaying,
-                   let previous = self.lastObservedProgress {
-                    let delta = normalizedSeconds - previous
-                    if delta > 0, delta <= 2 {
-                        self.accumulatedPlaybackTime += delta
-                    }
-                }
-                self.lastObservedProgress = normalizedSeconds
-                self.progress = normalizedSeconds
-                self.recordQualifiedPlayIfNeeded()
-                self.persistPlaybackState()
-                self.updateNowPlayingInfo()
+                self.recordPlaybackProgress(seconds)
             }
         }
     }
@@ -714,7 +779,17 @@ final class PlayerStore {
         case .readyToPlay:
             if itemDuration.isFinite, itemDuration > 0 {
                 duration = itemDuration
+                if let song = currentSong, song.duration != itemDuration {
+                    let resolved = NowPlayingSong(
+                        id: song.id, title: song.title, artist: song.artist, album: song.album,
+                        duration: itemDuration, streamURL: song.streamURL, artworkURL: song.artworkURL,
+                        artworkIdentifier: song.artworkIdentifier
+                    )
+                    currentSong = resolved
+                    if let index = queueIndex, queue.indices.contains(index) { queue[index] = resolved }
+                }
             }
+            restorePositionIfReady()
             playbackErrorMessage = nil
             updateNowPlayingInfo(force: true)
         case .failed:
@@ -729,7 +804,9 @@ final class PlayerStore {
     private func handlePlaybackFailure(message: String?) {
         isPlaying = false
         isBuffering = false
-        isRestoringPlayback = false
+        // Keep the saved position intact if preparation or the restoring seek failed.
+        isRestoringPlayback = pendingRestoreProgress != nil
+        pendingSeekTarget = nil
         restoreTimeoutTask?.cancel()
         playbackErrorMessage = message.map {
             "播放失败：\($0)"
@@ -760,16 +837,25 @@ final class PlayerStore {
 
     private func emitPlaybackEvent(_ kind: PlaybackEventKind) {
         guard let currentSong else { return }
-        qualifiedPlayEvent = PlaybackHistoryEvent(
+        let event = PlaybackHistoryEvent(
             song: currentSong,
             playedAt: Date(),
             kind: kind
         )
+        qualifiedPlayEvent = event
+        onPlaybackEvent?(event)
+    }
+
+    private func recordSkipIfNeeded() {
+        guard currentSong != nil, accumulatedPlaybackTime >= 3,
+              !hasCompletedCurrentPlay else { return }
+        emitPlaybackEvent(.skipped)
     }
 
     private func finishCurrentSong() {
-        guard currentSong != nil else { return }
-        emitPlaybackEvent(.completed)
+        guard currentSong != nil, !hasCompletedCurrentPlay else { return }
+        hasCompletedCurrentPlay = true
+        if hasQualifiedCurrentPlay { emitPlaybackEvent(.completed) }
 
         guard let queueIndex,
               queue.indices.contains(queueIndex + 1) else {
@@ -816,19 +902,32 @@ final class PlayerStore {
         restoreTimeoutTask?.cancel()
         progress = target
         isRestoringPlayback = false
+        pendingRestoreProgress = nil
+        pendingSeekTarget = nil
+        lastObservedProgress = target
         lastPersistedProgress = target
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
+        if playsAfterRestore {
+            playsAfterRestore = false
+            play()
+        }
+    }
+
+    private func restorePositionIfReady() {
+        guard isRestoringPlayback, let saved = pendingRestoreProgress,
+              pendingSeekTarget == nil, player?.currentItem?.status == .readyToPlay else { return }
+        let target = duration > 0 ? min(saved, duration) : saved
+        performSeek(to: target, finishesRestore: true)
     }
 
     private func scheduleRestoreTimeout(
-        generation: Int,
-        target: TimeInterval
+        generation: Int
     ) {
         restoreTimeoutTask?.cancel()
         restoreTimeoutTask = Task { @MainActor [weak self] in
             do {
-                try await Task.sleep(for: .seconds(2))
+                try await Task.sleep(for: .seconds(15))
             } catch {
                 return
             }
@@ -837,7 +936,7 @@ final class PlayerStore {
                   self.isRestoringPlayback else {
                 return
             }
-            self.finishPlaybackRestore(at: target)
+            self.playbackErrorMessage = "恢复播放位置较慢，请检查网络或点按重试。"
         }
     }
 
@@ -870,6 +969,7 @@ final class PlayerStore {
         do {
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
+            ownsAudioSession = true
             return true
         } catch {
             playbackErrorMessage =
@@ -879,6 +979,8 @@ final class PlayerStore {
     }
 
     private func deactivateAudioSession() {
+        guard ownsAudioSession else { return }
+        ownsAudioSession = false
         try? AVAudioSession.sharedInstance().setActive(
             false,
             options: .notifyOthersOnDeactivation
@@ -940,6 +1042,7 @@ final class PlayerStore {
         }
         switch type {
         case .began:
+            ownsAudioSession = false
             shouldResumeAfterInterruption = isPlaying
             pause()
         case .ended:
@@ -1037,45 +1140,26 @@ final class PlayerStore {
         generation: Int
     ) {
         guard let artworkURL = song.artworkURL else { return }
-        if let image = Self.artworkCache.object(
-            forKey: artworkURL as NSURL
-        ) {
-            updateNowPlayingInfo(force: true, artwork: image)
+        if nowPlayingArtwork != nil {
             return
         }
 
         artworkTask = Task { [weak self] in
-            do {
-                let (data, response) = try await URLSession.shared.data(
-                    from: artworkURL
-                )
-                guard let httpResponse = response as? HTTPURLResponse,
-                      200..<300 ~= httpResponse.statusCode,
-                      let image = UIImage(data: data) else {
-                    return
-                }
-                try Task.checkCancellation()
-                guard let self,
-                      self.playbackGeneration == generation,
-                      self.currentSong?.id == song.id else {
-                    return
-                }
-                Self.artworkCache.setObject(
-                    image,
-                    forKey: artworkURL as NSURL
-                )
-                self.updateNowPlayingInfo(force: true, artwork: image)
-            } catch is CancellationError {
-                return
-            } catch {
+            guard let image = await ArtworkImageRepository.shared.image(
+                for: artworkURL
+            ), !Task.isCancelled,
+                  let self,
+                  self.playbackGeneration == generation,
+                  self.currentSong?.id == song.id else {
                 return
             }
+            self.nowPlayingArtwork = Self.makeMediaArtwork(from: image)
+            self.updateNowPlayingInfo(force: true)
         }
     }
 
     private func updateNowPlayingInfo(
-        force: Bool = false,
-        artwork: UIImage? = nil
+        force: Bool = false
     ) {
         guard let song = currentSong else { return }
         let elapsed = estimatedProgress()
@@ -1098,13 +1182,8 @@ final class PlayerStore {
         if duration.isFinite, duration > 0 {
             info[MPMediaItemPropertyPlaybackDuration] = duration
         }
-        if let artwork = artwork
-                ?? song.artworkURL.flatMap({
-                    Self.artworkCache.object(forKey: $0 as NSURL)
-                }) {
-            info[MPMediaItemPropertyArtwork] = Self.makeMediaArtwork(
-                from: artwork
-            )
+        if let nowPlayingArtwork {
+            info[MPMediaItemPropertyArtwork] = nowPlayingArtwork
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         MPNowPlayingInfoCenter.default().playbackState =

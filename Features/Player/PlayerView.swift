@@ -113,24 +113,15 @@ struct PlayerView: View {
         ZStack {
             backgroundBaseColor
             if let artworkURL = player.currentSong?.artworkURL {
-                if artworkURL.scheme == "navi-demo" {
-                    DemoArtworkView(
-                        identifier: artworkURL.lastPathComponent
+                GeometryReader { geometry in
+                    LibraryArtwork(
+                        url: artworkURL,
+                        size: max(geometry.size.width, geometry.size.height)
                     )
                     .blur(radius: 72)
                     .scaleEffect(1.25)
                     .opacity(artworkOpacity)
-                } else {
-                    AsyncImage(url: artworkURL) { phase in
-                        if case let .success(image) = phase {
-                            image
-                                .resizable()
-                                .scaledToFill()
-                                .blur(radius: 72)
-                                .scaleEffect(1.25)
-                                .opacity(artworkOpacity)
-                        }
-                    }
+                    .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
                 }
             }
             LinearGradient(
@@ -141,6 +132,7 @@ struct PlayerView: View {
         }
         .ignoresSafeArea()
         .clipped()
+        .accessibilityHidden(true)
     }
 
     private var backgroundBaseColor: Color {
@@ -227,10 +219,15 @@ struct PlayerView: View {
                     Spacer(minLength: 8)
                     Button("重试") { player.retryPlayback() }
                         .font(.footnote.weight(.semibold))
+                        .frame(minHeight: 44)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
                 .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            } else if player.isRestoringPlayback {
+                Label("正在恢复播放位置…", systemImage: "clock.arrow.circlepath")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
 
             Slider(
@@ -246,7 +243,7 @@ struct PlayerView: View {
             HStack {
                 Text(timeString(displayedTime))
                 Spacer()
-                Text("−\(timeString(max(player.duration - displayedTime, 0)))")
+                Text(player.duration > 0 ? "−\(timeString(max(player.duration - displayedTime, 0)))" : "--:--")
             }
             .font(.caption2.monospacedDigit())
             .foregroundStyle(
@@ -276,7 +273,7 @@ struct PlayerView: View {
                                 : "play.circle.fill"
                         )
                         .font(.system(size: 58))
-                        if player.isBuffering {
+                        if player.isBuffering || player.isRestoringPlayback {
                             Circle()
                                 .fill(
                                     colorScheme == .dark
@@ -295,7 +292,7 @@ struct PlayerView: View {
                 }
                 .disabled(!player.canTogglePlayback)
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
-                .accessibilityValue(player.isBuffering ? "正在缓冲" : "")
+                .accessibilityValue(player.isRestoringPlayback ? "正在恢复播放位置" : (player.isBuffering ? "正在缓冲" : ""))
 
                 Button {
                     player.playNext()
@@ -314,7 +311,7 @@ struct PlayerView: View {
 
     private var progressBinding: Binding<TimeInterval> {
         Binding(
-            get: { displayedTime },
+            get: { min(displayedTime, max(player.duration, 1)) },
             set: { value in
                 scrubTime = value
                 if isScrubbing {
@@ -575,18 +572,7 @@ private struct PlayerQueueView: View {
         from offsets: IndexSet,
         to destination: Int
     ) {
-        guard let sourceOffset = offsets.first,
-              indices.indices.contains(sourceOffset) else {
-            return
-        }
-        let source = indices[sourceOffset]
-        let globalDestination = destination >= indices.count
-            ? player.queue.count
-            : indices[destination]
-        player.moveQueueItem(
-            from: IndexSet(integer: source),
-            to: globalDestination
-        )
+        player.moveQueueItems(in: indices, from: offsets, to: destination)
     }
 
     private func timeString(_ time: TimeInterval) -> String {

@@ -59,6 +59,15 @@ struct RootView: View {
             }
         }
         .animation(statusAnimation, value: session.status)
+        .onChange(of: selectedTab) { _, _ in navigationPath = NavigationPath() }
+        .alert("收藏操作失败", isPresented: Binding(
+            get: { favorites.errorMessage?.hasPrefix("收藏操作失败") == true },
+            set: { if !$0 { favorites.dismissError() } }
+        )) {
+            Button("好") { favorites.dismissError() }
+        } message: {
+            Text(favorites.errorMessage ?? "请稍后重试。")
+        }
         .task {
             guard session.status == .checking else { return }
             await session.restore(using: settings)
@@ -81,6 +90,7 @@ struct RootView: View {
                 }
             } else {
                 player.reset()
+                ArtworkImageRepository.shared.removeAll()
                 history.deactivate()
                 behavior.deactivate()
                 favorites.deactivate()
@@ -89,12 +99,6 @@ struct RootView: View {
                 navigationPath = NavigationPath()
                 selectedTab = .library
             }
-        }
-        .onChange(of: player.qualifiedPlayEvent?.id) { _, _ in
-            guard let event = player.qualifiedPlayEvent else { return }
-            let libraryIdentifier = session.activeLibraryIdentifier
-            history.record(event, for: libraryIdentifier)
-            behavior.record(event, for: libraryIdentifier)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -114,7 +118,7 @@ struct RootView: View {
     private var authenticatedContent: some View {
         ZStack {
             NavigationStack(path: $navigationPath) {
-                VStack(spacing: 0) {
+                Group {
                     Group {
                         if let client = session.client {
                             switch selectedTab {
@@ -133,15 +137,6 @@ struct RootView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    BottomAccessory(
-                        selection: $selectedTab,
-                        isPlayerPresented: isPlayerPresented,
-                        namespace: playerNamespace
-                    ) {
-                        withAnimation(playerPresentationAnimation(for: true)) {
-                            isPlayerPresented = true
-                        }
-                    }
                 }
                 .navigationDestination(for: SubsonicAlbum.self) { album in
                     if let client = session.client {
@@ -178,9 +173,22 @@ struct RootView: View {
                     }
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                BottomAccessory(
+                    selection: $selectedTab,
+                    isPlayerPresented: isPlayerPresented,
+                    namespace: playerNamespace
+                ) {
+                    withAnimation(playerPresentationAnimation(for: true)) {
+                        isPlayerPresented = true
+                    }
+                }
+            }
             .toolbarBackground(.hidden, for: .navigationBar)
             .scaleEffect(isPlayerPresented ? 0.965 : 1)
             .blur(radius: isPlayerPresented ? 2 : 0)
+            .accessibilityHidden(isPlayerPresented)
+            .allowsHitTesting(!isPlayerPresented)
             .clipShape(
                 RoundedRectangle(
                     cornerRadius: isPlayerPresented ? 18 : 0,
@@ -334,9 +342,10 @@ private struct MiniPlayerBar: View {
     var body: some View {
         VStack(spacing: 0) {
             ProgressView(
-                value: player.progress,
+                value: min(player.progress, max(player.duration, 1)),
                 total: max(player.duration, 1)
             )
+            .accessibilityHidden(true)
             .progressViewStyle(.linear)
             .tint(.accentColor)
             .frame(height: 1)
@@ -360,9 +369,12 @@ private struct MiniPlayerBar: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
-                            Text(player.currentSong?.artist ?? "")
+                            Text(player.playbackErrorMessage != nil
+                                 ? "播放失败 · 点按重试"
+                                 : (player.isRestoringPlayback ? "正在恢复播放位置…"
+                                    : (player.currentSong?.artist ?? "")))
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(player.playbackErrorMessage == nil ? Color.secondary : .orange)
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 0)
@@ -370,34 +382,35 @@ private struct MiniPlayerBar: View {
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("打开正在播放")
+                .accessibilityLabel("正在播放：\(player.currentSong?.title ?? "")")
+                .accessibilityHint("打开全屏播放器")
 
                 Button {
-                    player.togglePlayPause()
+                    if player.playbackErrorMessage != nil { player.retryPlayback() }
+                    else { player.togglePlayPause() }
                 } label: {
                     ZStack {
                         Image(
-                            systemName: player.isPlaying
-                                ? "pause.fill"
-                                : "play.fill"
+                            systemName: player.playbackErrorMessage != nil ? "arrow.clockwise"
+                                : (player.isPlaying ? "pause.fill" : "play.fill")
                         )
-                        if player.isBuffering {
+                        if player.isBuffering || (player.isRestoringPlayback && player.playbackErrorMessage == nil) {
                             ProgressView()
                                 .controlSize(.small)
                                 .background(.regularMaterial, in: Circle())
                         }
                     }
-                    .frame(width: 40, height: 40)
+                    .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
-                .disabled(!player.canTogglePlayback)
-                .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
+                .disabled(!player.canTogglePlayback && player.playbackErrorMessage == nil)
+                .accessibilityLabel(player.playbackErrorMessage != nil ? "重试播放" : (player.isPlaying ? "暂停" : "播放"))
 
                 Button {
                     player.playNext()
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 40, height: 40)
+                        .frame(width: 44, height: 44)
                 }
                 .buttonStyle(.plain)
                 .disabled(!player.canPlayNext)
@@ -419,8 +432,16 @@ private struct PlayerOverlay: View {
         GeometryReader { proxy in
             PlayerView(namespace: namespace)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay(alignment: .top) {
+                    Capsule()
+                        .fill(.white.opacity(0.72))
+                        .frame(width: 36, height: 5)
+                        .padding(.top, 8)
+                        .frame(width: 112, height: 52, alignment: .top)
+                        .allowsHitTesting(false)
+                }
+                .scaleEffect(scale(for: proxy.size.height), anchor: .top)
                 .offset(y: dragOffset)
-                .scaleEffect(scale(for: proxy.size.height), anchor: .center)
                 .clipShape(
                     RoundedRectangle(
                         cornerRadius: cornerRadius,
@@ -432,12 +453,6 @@ private struct PlayerOverlay: View {
                         .frame(width: 112, height: 52)
                         .contentShape(Rectangle())
                         .gesture(dismissGesture(height: proxy.size.height))
-                        .overlay(alignment: .top) {
-                            Capsule()
-                                .fill(.white.opacity(0.72))
-                                .frame(width: 36, height: 5)
-                                .padding(.top, 8)
-                        }
                         .accessibilityLabel("下拉关闭播放器")
                 }
                 .onAppear { dragOffset = 0 }
@@ -456,7 +471,7 @@ private struct PlayerOverlay: View {
     }
 
     private func dismissGesture(height: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 8)
+        DragGesture(minimumDistance: 8, coordinateSpace: .global)
             .onChanged { value in
                 guard value.translation.height > 0,
                       value.translation.height
