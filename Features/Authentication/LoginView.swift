@@ -19,6 +19,12 @@ struct LoginView: View {
                 VStack(spacing: 28) {
                     header
                     credentialsForm
+                    if let url = ServerAddress.normalizedURL(from: serverURL), url.scheme == "http" {
+                        Label("当前连接使用 HTTP，账号验证和音乐传输未加密。建议在可信网络使用，或改用 HTTPS。",
+                              systemImage: "exclamationmark.shield")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
                     connectButton
                     if session.isConnecting {
                         Text("已读取 \(session.loadedAlbumCount) 张专辑")
@@ -125,6 +131,7 @@ struct LoginView: View {
                     .onSubmit { connect() }
             }
         }
+        .disabled(session.isConnecting)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18))
         .overlay {
             RoundedRectangle(cornerRadius: 18)
@@ -173,9 +180,10 @@ struct LoginView: View {
             .tint(.purple)
             .disabled(!canSubmit || session.isConnecting)
 
-            Text("支持 http://、https:// 和局域网 IP 地址")
+            Text("域名默认使用 HTTPS；局域网 IP、本地主机名支持 HTTP。")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
         }
     }
 

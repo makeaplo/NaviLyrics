@@ -13,6 +13,11 @@ struct ContentView: View {
     @State private var searchErrorMessage: String?
     @State private var activeSearchQuery = ""
     @State private var searchRevision = 0
+    @State private var completedSearchRequest: LibrarySearchRequest?
+    @State private var searchLoadRevision = UUID()
+    @State private var pageTask: Task<Void, Never>?
+    @State private var isLoadingMore = false
+    @State private var pageErrorMessage: String?
     @State private var searchScope: LibrarySearchScope = .all
 
     var body: some View {
@@ -40,6 +45,7 @@ struct ContentView: View {
             placement: .navigationBarDrawer(displayMode: .always),
             prompt: "搜索歌曲、歌手或专辑"
         )
+        .onSubmit(of: .search) { searchRevision &+= 1 }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -138,6 +144,10 @@ struct ContentView: View {
         List {
             searchScopeBar
 
+            if let warning = searchResults.warningMessage {
+                LibraryRefreshNotice(message: warning) { searchRevision &+= 1 }
+            }
+
             if isSearching && !hasVisibleSearchResults {
                 HStack {
                     Spacer()
@@ -169,7 +179,29 @@ struct ContentView: View {
             } else {
                 searchSections(client: client)
             }
+
+            if let pageErrorMessage {
+                Text(pageErrorMessage)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if searchResults.hasMore {
+                Button {
+                    loadMoreSearchResults(using: client)
+                } label: {
+                    HStack {
+                        Spacer()
+                        if isLoadingMore { ProgressView() }
+                        Text(isLoadingMore ? "正在载入…" : "载入更多结果")
+                        Spacer()
+                    }
+                    .frame(minHeight: 44)
+                }
+                .disabled(isLoadingMore || isSearching)
+            }
         }
+        .onDisappear { pageTask?.cancel() }
+        .refreshable { await searchIfNeeded(using: client, force: true) }
         .animation(
             reduceMotion ? nil : .easeInOut(duration: 0.2),
             value: isSearching
@@ -353,9 +385,20 @@ struct ContentView: View {
         }
     }
 
-    private func searchIfNeeded(using client: SubsonicClient) async {
+    private func searchIfNeeded(using client: SubsonicClient, force: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        let request = searchRequest
+        // Returning from a result's detail should preserve the pages already loaded.
+        if !force, completedSearchRequest == request { return }
+        pageTask?.cancel()
+        pageTask = nil
+        isLoadingMore = false
+        pageErrorMessage = nil
+        let revision = UUID()
+        searchLoadRevision = revision
         let query = normalizedSearchQuery
         guard !query.isEmpty else {
+            completedSearchRequest = nil
             activeSearchQuery = ""
             searchResults = SubsonicSearchResults()
             searchErrorMessage = nil
@@ -364,24 +407,53 @@ struct ContentView: View {
             return
         }
 
+        if activeSearchQuery != query { searchResults = SubsonicSearchResults() }
         activeSearchQuery = query
         isSearching = true
         searchErrorMessage = nil
+        defer { if searchLoadRevision == revision { isSearching = false } }
         do {
             try await Task.sleep(for: .milliseconds(300))
             let results = try await client.search(query: query)
             try Task.checkCancellation()
-            guard activeSearchQuery == query else { return }
+            guard searchLoadRevision == revision, normalizedSearchQuery == query else { return }
             searchResults = results
+            completedSearchRequest = request
         } catch is CancellationError {
             return
         } catch {
-            guard activeSearchQuery == query else { return }
+            guard searchLoadRevision == revision, normalizedSearchQuery == query else { return }
             searchResults = SubsonicSearchResults()
+            completedSearchRequest = nil
             searchErrorMessage = error.localizedDescription
         }
-        if activeSearchQuery == query {
-            isSearching = false
+    }
+
+    private func loadMoreSearchResults(using client: SubsonicClient) {
+        guard !isLoadingMore, !isSearching, searchResults.hasMore else { return }
+        let revision = searchLoadRevision
+        let query = normalizedSearchQuery
+        let previous = searchResults
+        isLoadingMore = true
+        pageErrorMessage = nil
+        pageTask = Task {
+            defer {
+                if searchLoadRevision == revision {
+                    isLoadingMore = false
+                    pageTask = nil
+                }
+            }
+            do {
+                let results = try await client.search(query: query, after: previous)
+                try Task.checkCancellation()
+                guard searchLoadRevision == revision, normalizedSearchQuery == query else { return }
+                searchResults = results
+            } catch is CancellationError {
+                return
+            } catch {
+                guard searchLoadRevision == revision, normalizedSearchQuery == query else { return }
+                pageErrorMessage = "更多结果加载失败：\(error.localizedDescription)"
+            }
         }
     }
 

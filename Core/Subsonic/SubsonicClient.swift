@@ -2,7 +2,7 @@ import Foundation
 
 // MARK: - 模型
 
-struct SubsonicAlbum: Identifiable, Hashable, Sendable {
+nonisolated struct SubsonicAlbum: Identifiable, Hashable, Sendable {
     let id: String
     let title: String
     let artist: String
@@ -10,20 +10,20 @@ struct SubsonicAlbum: Identifiable, Hashable, Sendable {
     let year: Int?
 }
 
-struct SubsonicPlaylist: Identifiable, Hashable {
+nonisolated struct SubsonicPlaylist: Identifiable, Hashable, Sendable {
     let id: String
     let name: String
     let songCount: Int
     let coverArt: String?
 }
 
-struct SubsonicArtist: Identifiable, Hashable {
+nonisolated struct SubsonicArtist: Identifiable, Hashable, Sendable {
     let id: String
     let name: String
     let albumCount: Int
 }
 
-struct SubsonicSong: Identifiable, Hashable, Sendable {
+nonisolated struct SubsonicSong: Identifiable, Hashable, Sendable {
     let id: String
     let title: String
     let artist: String
@@ -35,23 +35,46 @@ struct SubsonicSong: Identifiable, Hashable, Sendable {
     var isStarred: Bool
 }
 
-struct SubsonicSearchResults {
+nonisolated struct SubsonicSearchResults: Sendable {
     let songs: [SubsonicSong]
     let albums: [SubsonicAlbum]
     let artists: [SubsonicArtist]
     let playlists: [SubsonicPlaylist]
+    let warningMessage: String?
+    let hasMoreSongs: Bool
+    let hasMoreAlbums: Bool
+    let hasMoreArtists: Bool
+    let nextSongOffset: Int
+    let nextAlbumOffset: Int
+    let nextArtistOffset: Int
 
     init(
         songs: [SubsonicSong] = [],
         albums: [SubsonicAlbum] = [],
         artists: [SubsonicArtist] = [],
-        playlists: [SubsonicPlaylist] = []
+        playlists: [SubsonicPlaylist] = [],
+        warningMessage: String? = nil,
+        hasMoreSongs: Bool = false,
+        hasMoreAlbums: Bool = false,
+        hasMoreArtists: Bool = false,
+        nextSongOffset: Int = 0,
+        nextAlbumOffset: Int = 0,
+        nextArtistOffset: Int = 0
     ) {
         self.songs = songs
         self.albums = albums
         self.artists = artists
         self.playlists = playlists
+        self.warningMessage = warningMessage
+        self.hasMoreSongs = hasMoreSongs
+        self.hasMoreAlbums = hasMoreAlbums
+        self.hasMoreArtists = hasMoreArtists
+        self.nextSongOffset = nextSongOffset
+        self.nextAlbumOffset = nextAlbumOffset
+        self.nextArtistOffset = nextArtistOffset
     }
+
+    var hasMore: Bool { hasMoreSongs || hasMoreAlbums || hasMoreArtists }
 
     var isEmpty: Bool {
         songs.isEmpty
@@ -253,6 +276,7 @@ private final class DemoClientState {
 /// Navidrome 实现了标准 Subsonic API（v1.16+），使用 REST + 密码盐加密认证。
 @MainActor
 struct SubsonicClient: Sendable {
+    let connectionID = UUID()
     private static let maximumResponseSize = 20 * 1_024 * 1_024
     let baseURL: URL
     let username: String
@@ -585,7 +609,12 @@ struct SubsonicClient: Sendable {
     }
 
     /// 搜索
-    func search(query: String) async throws -> SubsonicSearchResults {
+    func search(
+        query: String,
+        after previous: SubsonicSearchResults? = nil,
+        songsOnly: Bool = false
+    ) async throws -> SubsonicSearchResults {
+        if let previous, !previous.hasMore { return previous }
         if let demoState {
             let normalizedQuery = query.trimmingCharacters(
                 in: .whitespacesAndNewlines
@@ -596,48 +625,75 @@ struct SubsonicClient: Sendable {
                         $0.lowercased().contains(normalizedQuery)
                     }
                 },
-                albums: demoState.albums.filter {
+                albums: songsOnly ? [] : demoState.albums.filter {
                     [$0.title, $0.artist].contains {
                         $0.lowercased().contains(normalizedQuery)
                     }
                 },
-                artists: demoState.artists.filter {
+                artists: songsOnly ? [] : demoState.artists.filter {
                     $0.name.lowercased().contains(normalizedQuery)
                 },
-                playlists: demoState.playlists.filter {
+                playlists: songsOnly ? [] : demoState.playlists.filter {
                     $0.name.lowercased().contains(normalizedQuery)
                 }
             )
         }
+        let songCount = previous.map { $0.hasMoreSongs ? 100 : 0 } ?? 100
+        let albumCount = songsOnly ? 0 : (previous.map { $0.hasMoreAlbums ? 50 : 0 } ?? 50)
+        let artistCount = songsOnly ? 0 : (previous.map { $0.hasMoreArtists ? 50 : 0 } ?? 50)
         let resp: SubsonicResponse = try await request(
             "search3",
             params: [
                 "query": query,
-                "songCount": "100",
-                "albumCount": "50",
-                "artistCount": "50",
+                "songCount": "\(songCount)",
+                "albumCount": "\(albumCount)",
+                "artistCount": "\(artistCount)",
+                "songOffset": "\(previous?.nextSongOffset ?? 0)",
+                "albumOffset": "\(previous?.nextAlbumOffset ?? 0)",
+                "artistOffset": "\(previous?.nextArtistOffset ?? 0)",
             ]
         )
         let result = resp.searchResult3
-        let matchingPlaylists: [SubsonicPlaylist]
-        do {
-            matchingPlaylists = try await playlists().filter {
-                $0.name.localizedCaseInsensitiveContains(query)
+        var matchingPlaylists = previous?.playlists ?? []
+        var warningMessage = previous?.warningMessage
+        if previous == nil, !songsOnly {
+            do {
+                matchingPlaylists = try await playlists().filter {
+                    $0.name.localizedCaseInsensitiveContains(query)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                warningMessage = "歌单搜索暂时不可用：\(error.localizedDescription)"
             }
-        } catch {
-            matchingPlaylists = []
         }
+        try Task.checkCancellation()
+        func merge<T: Identifiable>(_ existing: [T], _ page: [T], pageSize: Int) throws -> [T] {
+            var ids = Set(existing.map(\.id))
+            let additions = page.filter { ids.insert($0.id).inserted }
+            if previous != nil, pageSize > 0, page.count == pageSize, additions.isEmpty {
+                throw SubsonicError.paginationStalled
+            }
+            return existing + additions
+        }
+        let songPage = songCount > 0 ? (result?.song ?? []).map(makeSong(from:)) : []
+        let albumPage = albumCount > 0 ? (result?.album ?? []).map(makeAlbum(from:)) : []
+        let artistPage = artistCount > 0 ? (result?.artist ?? []).map { artist in
+            SubsonicArtist(id: artist.id, name: artist.name, albumCount: max(artist.albumCount ?? 0, 0))
+        } : []
         return SubsonicSearchResults(
-            songs: (result?.song ?? []).map(makeSong(from:)),
-            albums: (result?.album ?? []).map(makeAlbum(from:)),
-            artists: (result?.artist ?? []).map { artist in
-                SubsonicArtist(
-                    id: artist.id,
-                    name: artist.name,
-                    albumCount: max(artist.albumCount ?? 0, 0)
-                )
-            },
-            playlists: matchingPlaylists
+            songs: try merge(previous?.songs ?? [], songPage, pageSize: songCount),
+            albums: try merge(previous?.albums ?? [], albumPage, pageSize: albumCount),
+            artists: try merge(previous?.artists ?? [], artistPage, pageSize: artistCount),
+            playlists: matchingPlaylists,
+            warningMessage: warningMessage,
+            hasMoreSongs: songCount > 0 && (result?.song?.count ?? 0) == songCount,
+            hasMoreAlbums: albumCount > 0 && (result?.album?.count ?? 0) == albumCount,
+            hasMoreArtists: artistCount > 0 && (result?.artist?.count ?? 0) == artistCount,
+            nextSongOffset: (previous?.nextSongOffset ?? 0) + songPage.count,
+            nextAlbumOffset: (previous?.nextAlbumOffset ?? 0) + albumPage.count,
+            nextArtistOffset: (previous?.nextArtistOffset ?? 0) + artistPage.count
         )
     }
 
@@ -835,18 +891,8 @@ struct SubsonicClient: Sendable {
         guard data.count <= Self.maximumResponseSize else {
             throw SubsonicError.responseTooLarge
         }
-        let decoder = JSONDecoder()
-        let envelope: SubsonicResponseEnvelope
-        do {
-            envelope = try decoder.decode(SubsonicResponseEnvelope.self, from: data)
-        } catch let error as DecodingError {
-            throw SubsonicError.decoding(
-                endpoint: method,
-                detail: Self.decodingDetail(for: error)
-            )
-        } catch {
-            throw SubsonicError.invalidResponse
-        }
+        let envelope = try await Self.decodeResponse(data, endpoint: method)
+        try Task.checkCancellation()
         guard envelope.response.status == "ok" else {
             throw SubsonicError.api(
                 code: envelope.response.error?.code,
@@ -857,7 +903,26 @@ struct SubsonicClient: Sendable {
         return envelope.response
     }
 
-    private static func decodingDetail(for error: DecodingError) -> String {
+    @concurrent
+    private static func decodeResponse(_ data: Data, endpoint: String) async throws -> SubsonicResponseEnvelope {
+        try Task.checkCancellation()
+        let decoder = JSONDecoder()
+        let envelope: SubsonicResponseEnvelope
+        do {
+            envelope = try decoder.decode(SubsonicResponseEnvelope.self, from: data)
+        } catch let error as DecodingError {
+            throw SubsonicError.decoding(
+                endpoint: endpoint,
+                detail: Self.decodingDetail(for: error)
+            )
+        } catch {
+            throw SubsonicError.invalidResponse
+        }
+        try Task.checkCancellation()
+        return envelope
+    }
+
+    private nonisolated static func decodingDetail(for error: DecodingError) -> String {
         switch error {
         case let .keyNotFound(key, context):
             return "缺少字段 \(codingPath(context.codingPath + [key]))"
@@ -872,7 +937,7 @@ struct SubsonicClient: Sendable {
         }
     }
 
-    private static func codingPath(_ path: [CodingKey]) -> String {
+    private nonisolated static func codingPath(_ path: [CodingKey]) -> String {
         let value = path.map { key in
             key.intValue.map { "[\($0)]" } ?? key.stringValue
         }.joined(separator: ".")
@@ -880,7 +945,7 @@ struct SubsonicClient: Sendable {
     }
 }
 
-enum SubsonicError: LocalizedError {
+nonisolated enum SubsonicError: LocalizedError {
     case invalidURL
     case invalidResponse
     case http(statusCode: Int)
@@ -902,7 +967,7 @@ enum SubsonicError: LocalizedError {
         case let .decoding(endpoint, detail):
             "\(endpoint) 响应格式不兼容：\(detail)"
         case .paginationStalled:
-            "服务器返回了重复的专辑分页，请刷新重试"
+            "服务器返回了重复分页，请刷新重试"
         case .responseTooLarge:
             "服务器响应过大，已停止处理以保护设备内存"
         }
@@ -911,7 +976,7 @@ enum SubsonicError: LocalizedError {
 
 // MARK: - 响应结构
 
-private struct SubsonicResponseEnvelope: Decodable {
+private nonisolated struct SubsonicResponseEnvelope: Decodable, Sendable {
     let response: SubsonicResponse
 
     private enum CodingKeys: String, CodingKey {
@@ -919,7 +984,7 @@ private struct SubsonicResponseEnvelope: Decodable {
     }
 }
 
-struct SubsonicResponse: Decodable {
+nonisolated struct SubsonicResponse: Decodable, Sendable {
     let status: String
     let version: String?
     let albumList2: AlbumList2?
@@ -935,15 +1000,15 @@ struct SubsonicResponse: Decodable {
     let error: SubsonicAPIError?
 }
 
-struct SubsonicAPIError: Decodable {
+nonisolated struct SubsonicAPIError: Decodable, Sendable {
     let code: Int?
     let message: String?
 }
 
-struct AlbumList2: Decodable {
+nonisolated struct AlbumList2: Decodable, Sendable {
     let album: [AlbumEntry]?
 }
-struct AlbumEntry: Decodable {
+nonisolated struct AlbumEntry: Decodable, Sendable {
     let id: String
     let title: String?
     let name: String?
@@ -951,45 +1016,45 @@ struct AlbumEntry: Decodable {
     let coverArt: String?
     let year: Int?
 }
-struct AlbumDetail: Decodable {
+nonisolated struct AlbumDetail: Decodable, Sendable {
     let song: [SongEntry]?
 }
-struct ArtistDetail: Decodable {
+nonisolated struct ArtistDetail: Decodable, Sendable {
     let album: [AlbumEntry]?
 }
-struct Artists: Decodable {
+nonisolated struct Artists: Decodable, Sendable {
     let index: [ArtistIndex]?
 }
-struct ArtistIndex: Decodable {
+nonisolated struct ArtistIndex: Decodable, Sendable {
     let name: String
     let artist: [ArtistEntry]?
 }
-struct Playlists: Decodable {
+nonisolated struct Playlists: Decodable, Sendable {
     let playlist: [PlaylistEntry]?
 }
-struct PlaylistEntry: Decodable {
+nonisolated struct PlaylistEntry: Decodable, Sendable {
     let id: String
     let name: String
     let songCount: Int?
     let coverArt: String?
 }
-struct PlaylistDetail: Decodable {
+nonisolated struct PlaylistDetail: Decodable, Sendable {
     let entry: [SongEntry]?
 }
-struct SearchResult3: Decodable {
+nonisolated struct SearchResult3: Decodable, Sendable {
     let song: [SongEntry]?
     let album: [AlbumEntry]?
     let artist: [ArtistEntry]?
 }
-struct ArtistEntry: Decodable {
+nonisolated struct ArtistEntry: Decodable, Sendable {
     let id: String
     let name: String
     let albumCount: Int?
 }
-struct Starred2: Decodable {
+nonisolated struct Starred2: Decodable, Sendable {
     let song: [SongEntry]?
 }
-struct SongEntry: Decodable {
+nonisolated struct SongEntry: Decodable, Sendable {
     let id: String
     let title: String
     let artist: String?
@@ -1000,15 +1065,15 @@ struct SongEntry: Decodable {
     let coverArt: String?
     let starred: String?
 }
-struct LyricWrapper: Decodable {
+nonisolated struct LyricWrapper: Decodable, Sendable {
     let value: String?
 }
 
-struct LyricsList: Decodable {
+nonisolated struct LyricsList: Decodable, Sendable {
     let structuredLyrics: [SubsonicStructuredLyrics]?
 }
 
-struct SubsonicStructuredLyrics: Decodable {
+nonisolated struct SubsonicStructuredLyrics: Decodable, Sendable {
     let displayArtist: String?
     let displayTitle: String?
     let lang: String?
@@ -1018,19 +1083,19 @@ struct SubsonicStructuredLyrics: Decodable {
     let cueLine: [SubsonicStructuredCueLine]?
 }
 
-struct SubsonicStructuredLyricLine: Decodable {
+nonisolated struct SubsonicStructuredLyricLine: Decodable, Sendable {
     let start: Int?
     let value: String
 }
 
-struct SubsonicStructuredCueLine: Decodable {
+nonisolated struct SubsonicStructuredCueLine: Decodable, Sendable {
     let start: Int
     let end: Int?
     let value: String
     let cue: [SubsonicStructuredCue]?
 }
 
-struct SubsonicStructuredCue: Decodable {
+nonisolated struct SubsonicStructuredCue: Decodable, Sendable {
     let start: Int
     let end: Int
     let value: String

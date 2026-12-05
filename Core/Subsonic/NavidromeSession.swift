@@ -126,8 +126,12 @@ final class NavidromeSession {
             fail("请完整填写服务器地址、用户名和密码")
             return false
         }
-        guard let url = Self.normalizedURL(from: cleanServerURL) else {
+        guard let url = ServerAddress.normalizedURL(from: cleanServerURL) else {
             fail("服务器地址格式不正确")
+            return false
+        }
+        guard url.scheme != "http" || ServerAddress.allowsPlainHTTP(url) else {
+            fail("此域名需要使用 HTTPS。HTTP 仅支持 IP、.local 或本地主机名，请检查服务器地址。")
             return false
         }
 
@@ -206,6 +210,21 @@ final class NavidromeSession {
         libraryErrorMessage = nil
     }
 
+    /// Validate both before and after suspension, including reconnects to the same account.
+    func songsForCurrentConnection(
+        inAlbum albumID: String, using client: SubsonicClient
+    ) async throws -> [SubsonicSong] {
+        guard isCurrentClient(client) else { throw CancellationError() }
+        let songs = try await client.songs(inAlbum: albumID)
+        try Task.checkCancellation()
+        guard isCurrentClient(client) else { throw CancellationError() }
+        return songs
+    }
+
+    func isCurrentClient(_ candidate: SubsonicClient) -> Bool {
+        status == .connected && client?.connectionID == candidate.connectionID
+    }
+
     func requireSignIn() {
         invalidateLoad()
         client = nil
@@ -229,17 +248,4 @@ final class NavidromeSession {
         status = .failed(message)
     }
 
-    private static func normalizedURL(from value: String) -> URL? {
-        let candidate = value.contains("://") ? value : "http://\(value)"
-        guard var components = URLComponents(string: candidate),
-              let scheme = components.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              components.host != nil else {
-            return nil
-        }
-        components.scheme = scheme
-        components.query = nil
-        components.fragment = nil
-        return components.url
-    }
 }

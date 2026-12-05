@@ -7,6 +7,7 @@ struct PlaylistsView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var loadRevision = 0
+    @State private var requestRevision = UUID()
     @State private var showCreatePlaylist = false
     @State private var editingPlaylist: SubsonicPlaylist?
     @State private var playlistToDelete: SubsonicPlaylist?
@@ -37,6 +38,9 @@ struct PlaylistsView: View {
                 )
                 .listRowBackground(Color.clear)
             } else {
+                if let errorMessage {
+                    LibraryRefreshNotice(message: errorMessage) { loadRevision &+= 1 }
+                }
                 Section("播放列表 · \(playlists.count)") {
                     ForEach(playlists) { playlist in
                         NavigationLink(value: playlist) {
@@ -126,16 +130,20 @@ struct PlaylistsView: View {
     }
 
     private func load() async {
+        let revision = UUID()
+        requestRevision = revision
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer { if requestRevision == revision { isLoading = false } }
         do {
             let loadedPlaylists = try await client.playlists()
             try Task.checkCancellation()
+            guard requestRevision == revision else { return }
             playlists = loadedPlaylists
         } catch is CancellationError {
             return
         } catch {
+            guard requestRevision == revision else { return }
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
     }
@@ -164,6 +172,7 @@ struct PlaylistDetailView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var loadRevision = 0
+    @State private var requestRevision = UUID()
     @State private var showSongPicker = false
     @State private var operationErrorMessage: String?
     @State private var updatingSongIndex: Int?
@@ -197,6 +206,9 @@ struct PlaylistDetailView: View {
                 )
                 .listRowBackground(Color.clear)
             } else {
+                if let errorMessage {
+                    LibraryRefreshNotice(message: errorMessage) { loadRevision &+= 1 }
+                }
                 Section("\(songs.count) 首歌曲") {
                     ForEach(songs.indices, id: \.self) { index in
                         let song = songs[index]
@@ -326,16 +338,20 @@ struct PlaylistDetailView: View {
     }
 
     private func load() async {
+        let revision = UUID()
+        requestRevision = revision
         isLoading = true
         errorMessage = nil
-        defer { isLoading = false }
+        defer { if requestRevision == revision { isLoading = false } }
         do {
             let loadedSongs = try await client.songs(inPlaylist: playlist.id)
             try Task.checkCancellation()
+            guard requestRevision == revision else { return }
             songs = loadedSongs
         } catch is CancellationError {
             return
         } catch {
+            guard requestRevision == revision else { return }
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
     }
@@ -531,8 +547,11 @@ struct PlaylistSongPickerView: View {
     @State private var results = SubsonicSearchResults()
     @State private var isSearching = false
     @State private var errorMessage: String?
+    @State private var addErrorMessage: String?
     @State private var activeQuery = ""
     @State private var searchRevision = 0
+    @State private var searchLoadRevision = UUID()
+    @State private var pageTask: Task<Void, Never>?
     @State private var addingSongIDs: Set<String> = []
     @State private var addedSongIDs: Set<String> = []
 
@@ -551,7 +570,7 @@ struct PlaylistSongPickerView: View {
                         Spacer()
                     }
                     .listRowBackground(Color.clear)
-                } else if let errorMessage {
+                } else if let errorMessage, results.isEmpty {
                     ContentUnavailableView {
                         Label("搜索失败", systemImage: "wifi.exclamationmark")
                     } description: {
@@ -590,6 +609,17 @@ struct PlaylistSongPickerView: View {
                         }
                     }
                 }
+                if let errorMessage, !results.isEmpty {
+                    LibraryRefreshNotice(message: errorMessage) { searchRevision &+= 1 }
+                }
+                if results.hasMore {
+                    Button(isSearching ? "正在载入…" : "载入更多歌曲") {
+                        guard pageTask == nil, !isSearching else { return }
+                        pageTask = Task { await search(loadMore: true) }
+                    }
+                    .frame(minHeight: 44)
+                    .disabled(isSearching)
+                }
             }
             .navigationTitle("添加歌曲")
             .navigationBarTitleDisplayMode(.inline)
@@ -598,26 +628,28 @@ struct PlaylistSongPickerView: View {
                 placement: .navigationBarDrawer(displayMode: .always),
                 prompt: "搜索歌曲、歌手或专辑"
             )
+            .onSubmit(of: .search) { searchRevision &+= 1 }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }
                 }
             }
             .task(id: searchRequest) { await search() }
+            .onDisappear { pageTask?.cancel() }
             .alert(
                 "添加失败",
                 isPresented: Binding(
-                    get: { errorMessage != nil },
+                    get: { addErrorMessage != nil },
                     set: { isPresented in
-                        if !isPresented { errorMessage = nil }
+                        if !isPresented { addErrorMessage = nil }
                     }
                 )
             ) {
                 Button("好", role: .cancel) {
-                    errorMessage = nil
+                    addErrorMessage = nil
                 }
             } message: {
-                Text(errorMessage ?? "请稍后重试。")
+                Text(addErrorMessage ?? "请稍后重试。")
             }
         }
     }
@@ -633,7 +665,14 @@ struct PlaylistSongPickerView: View {
         )
     }
 
-    private func search() async {
+    private func search(loadMore: Bool = false) async {
+        guard !Task.isCancelled else { return }
+        if !loadMore {
+            pageTask?.cancel()
+            pageTask = nil
+        }
+        let revision = UUID()
+        searchLoadRevision = revision
         let query = normalizedQuery
         guard !query.isEmpty else {
             activeQuery = ""
@@ -643,29 +682,35 @@ struct PlaylistSongPickerView: View {
             return
         }
 
+        if activeQuery != query { results = SubsonicSearchResults() }
         activeQuery = query
         isSearching = true
         errorMessage = nil
+        defer {
+            if searchLoadRevision == revision {
+                isSearching = false
+                if loadMore { pageTask = nil }
+            }
+        }
         do {
-            try await Task.sleep(for: .milliseconds(250))
-            let loadedResults = try await client.search(query: query)
+            if !loadMore { try await Task.sleep(for: .milliseconds(250)) }
+            let loadedResults = try await client.search(
+                query: query, after: loadMore ? results : nil, songsOnly: true
+            )
             try Task.checkCancellation()
-            guard activeQuery == query else { return }
+            guard searchLoadRevision == revision, normalizedQuery == query else { return }
             results = loadedResults
         } catch is CancellationError {
             return
         } catch {
-            guard activeQuery == query else { return }
-            results = SubsonicSearchResults()
+            guard searchLoadRevision == revision, normalizedQuery == query else { return }
             errorMessage = error.localizedDescription
-        }
-        if activeQuery == query {
-            isSearching = false
         }
     }
 
     private func add(_ song: SubsonicSong) {
         guard !existingSongIDs.contains(song.id),
+              !addedSongIDs.contains(song.id),
               addingSongIDs.insert(song.id).inserted else {
             return
         }
@@ -682,7 +727,7 @@ struct PlaylistSongPickerView: View {
             } catch is CancellationError {
                 return
             } catch {
-                errorMessage = "添加失败：\(error.localizedDescription)"
+                addErrorMessage = "添加失败：\(error.localizedDescription)"
             }
         }
     }

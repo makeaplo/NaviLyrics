@@ -73,45 +73,48 @@ struct AlbumQuickActionsModifier: ViewModifier {
     let client: SubsonicClient
 
     @Environment(PlayerStore.self) private var player
+    @Environment(NavidromeSession.self) private var session
     @Environment(\.playerPresentation) private var playerPresentation
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var showPlaylistPicker = false
     @State private var playlistSongs: [SubsonicSong] = []
+    @State private var operationTask: Task<Void, Never>?
 
     func body(content: Content) -> some View {
         content
             .contextMenu {
                 Button {
-                    Task { await perform(.play) }
+                    start(.play)
                 } label: {
                     Label("播放专辑", systemImage: "play.fill")
                 }
 
                 Button {
-                    Task { await perform(.shuffle) }
+                    start(.shuffle)
                 } label: {
                     Label("随机播放", systemImage: "shuffle")
                 }
 
                 Button {
-                    Task { await perform(.playNext) }
+                    start(.playNext)
                 } label: {
                     Label("下一首播放", systemImage: "text.insert")
                 }
 
                 Button {
-                    Task { await perform(.enqueue) }
+                    start(.enqueue)
                 } label: {
                     Label("加入播放队列", systemImage: "text.append")
                 }
 
                 Button {
-                    Task { await perform(.playlist) }
+                    start(.playlist)
                 } label: {
                     Label("加入歌单", systemImage: "music.note.list")
                 }
             }
+            .onDisappear { operationTask?.cancel() }
             .overlay {
                 if isLoading {
                     ProgressView()
@@ -146,7 +149,7 @@ struct AlbumQuickActionsModifier: ViewModifier {
         defer { isLoading = false }
 
         do {
-            let songs = try await client.songs(inAlbum: album.id)
+            let songs = try await session.songsForCurrentConnection(inAlbum: album.id, using: client)
             try Task.checkCancellation()
             guard !songs.isEmpty else {
                 errorMessage = "这个专辑中没有可播放的歌曲。"
@@ -181,6 +184,14 @@ struct AlbumQuickActionsModifier: ViewModifier {
             return
         } catch {
             errorMessage = "加载专辑失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func start(_ action: AlbumQuickAction) {
+        guard operationTask == nil else { return }
+        operationTask = Task {
+            defer { operationTask = nil }
+            await perform(action)
         }
     }
 

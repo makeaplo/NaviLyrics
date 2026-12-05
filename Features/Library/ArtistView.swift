@@ -8,6 +8,7 @@ struct ArtistView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var loadRevision = 0
+    @State private var requestRevision = UUID()
 
     var body: some View {
         List {
@@ -34,6 +35,9 @@ struct ArtistView: View {
                 )
                 .listRowBackground(Color.clear)
             } else {
+                if let errorMessage {
+                    LibraryRefreshNotice(message: errorMessage) { loadRevision &+= 1 }
+                }
                 Section("专辑 · \(albums.count)") {
                     ForEach(albums) { album in
                         NavigationLink(value: album) {
@@ -57,18 +61,22 @@ struct ArtistView: View {
     }
 
     private func load() async {
+        let revision = UUID()
+        requestRevision = revision
         isLoading = true
         errorMessage = nil
+        defer { if requestRevision == revision { isLoading = false } }
         do {
             let loadedAlbums = try await client.albums(byArtist: artist.id)
             try Task.checkCancellation()
+            guard requestRevision == revision else { return }
             albums = loadedAlbums
         } catch is CancellationError {
             return
         } catch {
+            guard requestRevision == revision else { return }
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
-        isLoading = false
     }
 }
 
@@ -80,6 +88,7 @@ struct ArtistLibraryView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var loadRevision = 0
+    @State private var requestRevision = UUID()
 
     private var groupedArtists: [ArtistGroup] {
         let grouped = Dictionary(
@@ -116,7 +125,13 @@ struct ArtistLibraryView: View {
                     description: Text("音乐库中暂时没有可浏览的艺术家")
                 )
             } else {
-                artistDirectory
+                VStack(spacing: 0) {
+                    if let errorMessage {
+                        LibraryRefreshNotice(message: errorMessage) { loadRevision &+= 1 }
+                            .padding(.horizontal)
+                    }
+                    artistDirectory
+                }
             }
         }
         .navigationTitle("全部艺术家")
@@ -193,18 +208,22 @@ struct ArtistLibraryView: View {
     }
 
     private func load() async {
+        let revision = UUID()
+        requestRevision = revision
         isLoading = true
         errorMessage = nil
+        defer { if requestRevision == revision { isLoading = false } }
         do {
             let loadedArtists = try await client.artists()
             try Task.checkCancellation()
+            guard requestRevision == revision else { return }
             artists = loadedArtists
         } catch is CancellationError {
             return
         } catch {
+            guard requestRevision == revision else { return }
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
-        isLoading = false
     }
 
     private func sectionKey(for artist: SubsonicArtist) -> String {

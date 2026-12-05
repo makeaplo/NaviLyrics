@@ -11,6 +11,7 @@ struct AlbumView: View {
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var loadRevision = 0
+    @State private var requestRevision = UUID()
 
     var body: some View {
         List {
@@ -41,6 +42,9 @@ struct AlbumView: View {
                 )
                 .listRowBackground(Color.clear)
             } else {
+                if let errorMessage {
+                    LibraryRefreshNotice(message: errorMessage) { loadRevision &+= 1 }
+                }
                 Section("\(songs.count) 首歌曲") {
                     ForEach(songs.indices, id: \.self) { index in
                         songRow(songs[index], at: index)
@@ -132,18 +136,22 @@ struct AlbumView: View {
     }
 
     private func load() async {
+        let revision = UUID()
+        requestRevision = revision
         isLoading = true
         errorMessage = nil
+        defer { if requestRevision == revision { isLoading = false } }
         do {
             let loadedSongs = try await client.songs(inAlbum: album.id)
             try Task.checkCancellation()
+            guard requestRevision == revision else { return }
             songs = loadedSongs
         } catch is CancellationError {
             return
         } catch {
+            guard requestRevision == revision else { return }
             errorMessage = "加载失败：\(error.localizedDescription)"
         }
-        isLoading = false
     }
 
     private func play(_ song: SubsonicSong, at index: Int) {
