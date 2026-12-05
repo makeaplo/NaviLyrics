@@ -12,6 +12,7 @@ struct PlayerView: View {
     @State private var isScrubbing = false
     @State private var scrubTime: TimeInterval = 0
     @State private var lyricsReloadRevision = 0
+    @State private var handledLyricsReloadRevision = 0
     @State private var showQueue = false
 
     init(namespace: Namespace.ID) {
@@ -57,6 +58,9 @@ struct PlayerView: View {
         )
         .task(id: lyricsLoadRequest) {
             await loadLyrics()
+        }
+        .onChange(of: player.nextSong?.id, initial: true) { _, _ in
+            prefetchNextLyrics()
         }
         .sheet(isPresented: $showQueue) {
             PlayerQueueView()
@@ -252,7 +256,17 @@ struct PlayerView: View {
                     : Color.secondary
             )
 
-            HStack(spacing: 44) {
+            HStack(spacing: 0) {
+                playbackModeButton(
+                    systemImage: "shuffle",
+                    isActive: player.isShuffleEnabled,
+                    accessibilityLabel: player.isShuffleEnabled ? "随机播放：开启" : "随机播放：关闭"
+                ) {
+                    player.toggleShuffle()
+                }
+
+                Spacer(minLength: 8)
+
                 Button {
                     player.playPrevious()
                 } label: {
@@ -262,6 +276,8 @@ struct PlayerView: View {
                 }
                 .disabled(!player.canPlayPrevious)
                 .accessibilityLabel("上一首")
+
+                Spacer(minLength: 8)
 
                 Button {
                     player.togglePlayPause()
@@ -294,6 +310,8 @@ struct PlayerView: View {
                 .accessibilityLabel(player.isPlaying ? "暂停" : "播放")
                 .accessibilityValue(player.isRestoringPlayback ? "正在恢复播放位置" : (player.isBuffering ? "正在缓冲" : ""))
 
+                Spacer(minLength: 8)
+
                 Button {
                     player.playNext()
                 } label: {
@@ -303,10 +321,47 @@ struct PlayerView: View {
                 }
                 .disabled(!player.canPlayNext)
                 .accessibilityLabel("下一首")
+
+                Spacer(minLength: 8)
+
+                playbackModeButton(
+                    systemImage: player.repeatMode.systemImage,
+                    isActive: player.repeatMode.isActive,
+                    accessibilityLabel: player.repeatMode.accessibilityLabel
+                ) {
+                    player.cycleRepeatMode()
+                }
             }
+            .padding(.horizontal, 4)
             .buttonStyle(.plain)
         }
         .padding(.vertical, 14)
+    }
+
+    private func playbackModeButton(
+        systemImage: String,
+        isActive: Bool,
+        accessibilityLabel: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 18, weight: isActive ? .semibold : .regular))
+                Circle()
+                    .fill(isActive ? Color.accentColor : Color.clear)
+                    .frame(width: 4, height: 4)
+            }
+            .foregroundStyle(
+                isActive
+                    ? Color.accentColor
+                    : (colorScheme == .dark ? Color.white.opacity(0.7) : Color.secondary)
+            )
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
     private var progressBinding: Binding<TimeInterval> {
@@ -356,14 +411,41 @@ struct PlayerView: View {
             return
         }
 
-        let store = NaviLyricsStore(client: client)
-        lyricsStore = store
-        await store.load(for: song)
+        let forceReload = lyricsReloadRevision != handledLyricsReloadRevision
+        handledLyricsReloadRevision = lyricsReloadRevision
+
+        let store: NaviLyricsStore
+        if let existing = lyricsStore,
+           existing.client.connectionID == client.connectionID {
+            store = existing
+        } else {
+            store = NaviLyricsStore(client: client)
+            lyricsStore = store
+        }
+        await store.load(for: song, forceReload: forceReload)
         guard !Task.isCancelled,
               player.currentSong?.id == song.id else {
             return
         }
         updateHighlight(at: player.estimatedProgress())
+        store.prefetch(for: player.nextSong)
+    }
+
+    private func prefetchNextLyrics() {
+        guard let nextSong = player.nextSong,
+              let client = session.client else {
+            lyricsStore?.prefetch(for: nil)
+            return
+        }
+        let store: NaviLyricsStore
+        if let existing = lyricsStore,
+           existing.client.connectionID == client.connectionID {
+            store = existing
+        } else {
+            store = NaviLyricsStore(client: client)
+            lyricsStore = store
+        }
+        store.prefetch(for: nextSong)
     }
 
     private func updateHighlight(at time: TimeInterval) {
@@ -429,6 +511,40 @@ private struct PlayerQueueView: View {
                 } else {
                     List {
                         if let currentIndex {
+                            Section {
+                                HStack(spacing: 12) {
+                                    Button {
+                                        player.toggleShuffle()
+                                    } label: {
+                                        Label(
+                                            player.isShuffleEnabled ? "随机：开" : "随机播放",
+                                            systemImage: "shuffle"
+                                        )
+                                        .font(.subheadline.weight(.medium))
+                                        .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(player.isShuffleEnabled ? .accentColor : .secondary)
+
+                                    Button {
+                                        player.cycleRepeatMode()
+                                    } label: {
+                                        Label(
+                                            repeatButtonTitle,
+                                            systemImage: player.repeatMode.systemImage
+                                        )
+                                        .font(.subheadline.weight(.medium))
+                                        .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(player.repeatMode.isActive ? .accentColor : .secondary)
+                                }
+                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                                .listRowBackground(Color.clear)
+                                .moveDisabled(true)
+                                .deleteDisabled(true)
+                            }
+
                             Section("正在播放") {
                                 queueRow(at: currentIndex)
                                     .moveDisabled(true)
@@ -573,6 +689,14 @@ private struct PlayerQueueView: View {
         to destination: Int
     ) {
         player.moveQueueItems(in: indices, from: offsets, to: destination)
+    }
+
+    private var repeatButtonTitle: String {
+        switch player.repeatMode {
+        case .off: "顺序播放"
+        case .all: "列表循环"
+        case .one: "单曲循环"
+        }
     }
 
     private func timeString(_ time: TimeInterval) -> String {

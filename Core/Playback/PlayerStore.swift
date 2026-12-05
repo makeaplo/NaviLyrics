@@ -43,10 +43,60 @@ nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
     var artistText: String { artist }
 }
 
+nonisolated enum RepeatMode: String, CaseIterable, Codable, Sendable {
+    case off
+    case all
+    case one
+
+    var next: RepeatMode {
+        switch self {
+        case .off: .all
+        case .all: .one
+        case .one: .off
+        }
+    }
+
+    var isActive: Bool {
+        self != .off
+    }
+
+    var systemImage: String {
+        switch self {
+        case .off, .all: "repeat"
+        case .one: "repeat.1"
+        }
+    }
+
+    var accessibilityLabel: String {
+        switch self {
+        case .off: "循环播放：关闭"
+        case .all: "循环播放：列表循环"
+        case .one: "循环播放：单曲循环"
+        }
+    }
+
+    var remoteRepeatType: MPRepeatType {
+        switch self {
+        case .off: .off
+        case .all: .all
+        case .one: .one
+        }
+    }
+
+    init(remoteRepeatType: MPRepeatType) {
+        switch remoteRepeatType {
+        case .off: self = .off
+        case .one: self = .one
+        case .all: self = .all
+        @unknown default: self = .off
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class PlayerStore {
-    private struct PersistedSong: Codable {
+    private nonisolated struct PersistedSong: Codable, Sendable {
         let id: String
         let title: String
         let artist: String
@@ -64,6 +114,7 @@ final class PlayerStore {
             artworkIdentifier = song.artworkIdentifier
         }
 
+        @MainActor
         func makeNowPlayingSong(
             using client: SubsonicClient
         ) -> NowPlayingSong {
@@ -83,16 +134,35 @@ final class PlayerStore {
         }
     }
 
-    private struct PersistedPlaybackState: Codable {
+    private nonisolated struct PersistedPlaybackState: Codable, Sendable {
         let serverURL: String
         let queue: [PersistedSong]
         let queueIndex: Int
         let progress: TimeInterval
+        let queueRevision: String?
+    }
+
+    private nonisolated struct PersistedPlaybackCursor: Codable, Sendable {
+        let serverURL: String
+        let queueRevision: String
+        let queueIndex: Int
+        let progress: TimeInterval
+    }
+
+    private nonisolated struct ThreadSafeDefaults: @unchecked Sendable {
+        let value: UserDefaults
     }
 
     private static let playbackStateKey = "lastPlaybackState.v3."
+    private static let playbackCursorKey = "lastPlaybackCursor.v1."
+    private static let repeatModeKey = "playback.repeatMode"
+    private static let shuffleEnabledKey = "playback.isShuffleEnabled"
     private static let persistenceInterval: TimeInterval = 2
     private static let progressObservationInterval: TimeInterval = 0.2
+    private static let cursorPersistenceQueue = DispatchQueue(
+        label: "com.makeapp.NaviLyrics.playback-cursor",
+        qos: .utility
+    )
 
     // MARK: 歌词视图依赖的成员（与 MeloX PlayerStore 对齐）
 
@@ -104,6 +174,8 @@ final class PlayerStore {
     private(set) var currentSong: NowPlayingSong?
     private(set) var queue: [NowPlayingSong] = []
     private(set) var queueIndex: Int?
+    private(set) var repeatMode: RepeatMode = .off
+    private(set) var isShuffleEnabled = false
     private(set) var qualifiedPlayEvent: PlaybackHistoryEvent?
     @ObservationIgnored var onPlaybackEvent: ((PlaybackHistoryEvent) -> Void)?
     /// 当前播放进度（秒），由时间观察器持续更新，歌词视图 onChange 依赖
@@ -111,6 +183,20 @@ final class PlayerStore {
 
     var canTogglePlayback: Bool {
         currentSong != nil && !isRestoringPlayback && (player != nil || isDemoPlayback)
+    }
+
+    /// 下一首将自动播放的歌曲（用于歌词预取；单曲循环时无需额外预取）。
+    var nextSong: NowPlayingSong? {
+        guard let queueIndex, !queue.isEmpty, repeatMode != .one else {
+            return nil
+        }
+        if queue.indices.contains(queueIndex + 1) {
+            return queue[queueIndex + 1]
+        }
+        if repeatMode == .all, queue.count > 1 {
+            return queue[0]
+        }
+        return nil
     }
 
     // MARK: 播放器
@@ -124,6 +210,7 @@ final class PlayerStore {
     private var timeControlStatusObservation: NSKeyValueObservation?
     private var restoreTimeoutTask: Task<Void, Never>?
     private var artworkTask: Task<Void, Never>?
+    private var audioSessionActivationTask: Task<Void, Never>?
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var demoProgressTask: Task<Void, Never>?
     private var remoteCommandHandlers: [
@@ -131,6 +218,9 @@ final class PlayerStore {
     ] = []
     private let defaults: UserDefaults
     private var persistenceServerURL: String?
+    private var queueRevision = UUID().uuidString
+    private var isQueueSnapshotDirty = false
+    private var originalQueue: [NowPlayingSong] = []
     private var lastPersistedProgress: TimeInterval = -.infinity
     private var lastNowPlayingInfoProgress: TimeInterval = -.infinity
     private(set) var isRestoringPlayback = false
@@ -148,6 +238,11 @@ final class PlayerStore {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        if let rawRepeat = defaults.string(forKey: Self.repeatModeKey),
+           let savedRepeat = RepeatMode(rawValue: rawRepeat) {
+            repeatMode = savedRepeat
+        }
+        isShuffleEnabled = defaults.bool(forKey: Self.shuffleEnabledKey)
         prepareAudioSession()
         installAudioSessionObservers()
         configureRemoteCommands()
@@ -155,13 +250,68 @@ final class PlayerStore {
 
     // MARK: 控制
 
+    func cycleRepeatMode() {
+        setRepeatMode(repeatMode.next)
+    }
+
+    func setRepeatMode(_ mode: RepeatMode) {
+        guard repeatMode != mode else { return }
+        repeatMode = mode
+        defaults.set(mode.rawValue, forKey: Self.repeatModeKey)
+        updateRemoteCommandAvailability()
+    }
+
+    func toggleShuffle() {
+        setShuffleEnabled(!isShuffleEnabled)
+    }
+
+    func setShuffleEnabled(_ enabled: Bool) {
+        guard isShuffleEnabled != enabled else { return }
+        isShuffleEnabled = enabled
+        defaults.set(enabled, forKey: Self.shuffleEnabledKey)
+
+        if enabled {
+            if queue.count > 1 {
+                originalQueue = queue
+                if let currentIndex = queueIndex,
+                   queue.indices.contains(currentIndex) {
+                    let current = queue[currentIndex]
+                    var remaining = queue
+                    remaining.remove(at: currentIndex)
+                    remaining.shuffle()
+                    queue = [current] + remaining
+                    queueIndex = 0
+                } else {
+                    queue.shuffle()
+                }
+                markQueueSnapshotDirty()
+                persistPlaybackState(force: true)
+            }
+        } else if !originalQueue.isEmpty {
+            let restored = originalQueue
+            originalQueue = []
+            queue = restored
+            if let currentID = currentSong?.id,
+               let restoredIndex = restored.firstIndex(where: { $0.id == currentID }) {
+                queueIndex = restoredIndex
+            } else if let currentIndex = queueIndex {
+                queueIndex = min(currentIndex, max(restored.count - 1, 0))
+            }
+            markQueueSnapshotDirty()
+            persistPlaybackState(force: true)
+        }
+        updateRemoteCommandAvailability()
+    }
+
     func load(song: NowPlayingSong, autoplay: Bool = true) {
         if currentSong?.id != song.id { recordSkipIfNeeded() }
         persistPlaybackState(force: true)
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
+        originalQueue = []
         queue = [song]
         queueIndex = 0
+        markQueueSnapshotDirty()
         loadCurrentSong(song, autoplay: autoplay)
     }
 
@@ -175,9 +325,21 @@ final class PlayerStore {
         persistPlaybackState(force: true)
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
-        self.queue = queue
-        queueIndex = index
-        loadCurrentSong(queue[index], autoplay: autoplay)
+        if isShuffleEnabled, queue.count > 1 {
+            originalQueue = queue
+            let selected = queue[index]
+            var remaining = queue
+            remaining.remove(at: index)
+            remaining.shuffle()
+            self.queue = [selected] + remaining
+            queueIndex = 0
+        } else {
+            originalQueue = []
+            self.queue = queue
+            queueIndex = index
+        }
+        markQueueSnapshotDirty()
+        loadCurrentSong(self.queue[queueIndex ?? 0], autoplay: autoplay)
     }
 
     func playQueueItem(at index: Int) {
@@ -208,6 +370,16 @@ final class PlayerStore {
             ? currentIndex + 1
             : queue.count
         queue.insert(contentsOf: songs, at: insertionIndex)
+        if !originalQueue.isEmpty {
+            if afterCurrent,
+               let currentID = currentSong?.id,
+               let originalIndex = originalQueue.firstIndex(where: { $0.id == currentID }) {
+                originalQueue.insert(contentsOf: songs, at: originalIndex + 1)
+            } else {
+                originalQueue.append(contentsOf: songs)
+            }
+        }
+        markQueueSnapshotDirty()
         persistPlaybackState(force: true)
         updateRemoteCommandAvailability()
     }
@@ -299,8 +471,11 @@ final class PlayerStore {
         }
 
         isRestoringPlayback = true
+        originalQueue = []
         queue = restoredQueue
         queueIndex = state.queueIndex
+        queueRevision = state.queueRevision ?? UUID().uuidString
+        isQueueSnapshotDirty = false
         loadCurrentSong(restoredQueue[state.queueIndex], autoplay: false, restoring: true)
 
         let savedProgress = state.progress.isFinite ? state.progress : 0
@@ -330,38 +505,72 @@ final class PlayerStore {
         let currentProgress = estimatedProgress()
         guard currentProgress.isFinite,
               force
+                || isQueueSnapshotDirty
                 || abs(currentProgress - lastPersistedProgress)
                     >= Self.persistenceInterval else {
             return
         }
-        let state = PersistedPlaybackState(
+
+        if force || isQueueSnapshotDirty {
+            let revision = queueRevision
+            let state = PersistedPlaybackState(
+                serverURL: serverURL,
+                queue: queue.enumerated().map { index, song in
+                    PersistedSong(song: song, resolvedDuration: index == queueIndex ? duration : nil)
+                },
+                queueIndex: queueIndex,
+                progress: currentProgress,
+                queueRevision: revision
+            )
+            guard let data = try? JSONEncoder().encode(state) else { return }
+            defaults.set(data, forKey: Self.playbackStateKey + serverURL)
+            defaults.removeObject(forKey: Self.playbackCursorKey + serverURL)
+            isQueueSnapshotDirty = false
+            lastPersistedProgress = currentProgress
+            return
+        }
+
+        // Hot playback loop: only persist the lightweight cursor off the main thread
+        // instead of re-encoding the entire queue every few seconds.
+        lastPersistedProgress = currentProgress
+        let cursor = PersistedPlaybackCursor(
             serverURL: serverURL,
-            queue: queue.enumerated().map { index, song in
-                PersistedSong(song: song, resolvedDuration: index == queueIndex ? duration : nil)
-            },
+            queueRevision: queueRevision,
             queueIndex: queueIndex,
             progress: currentProgress
         )
-        guard let data = try? JSONEncoder().encode(state) else { return }
-        defaults.set(data, forKey: Self.playbackStateKey + serverURL)
-        lastPersistedProgress = currentProgress
+        let cursorKey = Self.playbackCursorKey + serverURL
+        let defaultsBox = ThreadSafeDefaults(value: defaults)
+        Self.cursorPersistenceQueue.async {
+            guard let data = try? JSONEncoder().encode(cursor) else { return }
+            defaultsBox.value.set(data, forKey: cursorKey)
+        }
     }
 
     func clearPersistedPlaybackState() {
         if let account = persistenceServerURL {
             defaults.removeObject(forKey: Self.playbackStateKey + account)
+            defaults.removeObject(forKey: Self.playbackCursorKey + account)
         }
+        isQueueSnapshotDirty = false
         lastPersistedProgress = -.infinity
+    }
+
+    private func markQueueSnapshotDirty() {
+        queueRevision = UUID().uuidString
+        isQueueSnapshotDirty = true
     }
 
     var canPlayPrevious: Bool {
         guard currentSong != nil else { return false }
-        return progress > 3 || (queueIndex.map { $0 > 0 } ?? false)
+        return progress > 3
+            || (queueIndex.map { $0 > 0 } ?? false)
+            || (repeatMode == .all && queue.count > 1)
     }
 
     var canPlayNext: Bool {
-        guard let queueIndex else { return false }
-        return queue.indices.contains(queueIndex + 1)
+        guard let queueIndex, !queue.isEmpty else { return false }
+        return queue.indices.contains(queueIndex + 1) || repeatMode == .all
     }
 
     var canClearUpcomingQueue: Bool {
@@ -375,28 +584,45 @@ final class PlayerStore {
             seek(to: 0)
             return
         }
-        guard let queueIndex,
-              queueIndex > 0,
-              queue.indices.contains(queueIndex - 1) else {
+        guard let queueIndex else {
+            seek(to: 0)
+            return
+        }
+        let previousIndex: Int
+        if queueIndex > 0, queue.indices.contains(queueIndex - 1) {
+            previousIndex = queueIndex - 1
+        } else if repeatMode == .all, queue.count > 1 {
+            previousIndex = queue.count - 1
+        } else {
             seek(to: 0)
             return
         }
         persistPlaybackState(force: true)
-        let previousIndex = queueIndex - 1
         recordSkipIfNeeded()
         self.queueIndex = previousIndex
         loadCurrentSong(queue[previousIndex], autoplay: true)
     }
 
     func playNext() {
-        guard let queueIndex,
-              queue.indices.contains(queueIndex + 1) else {
+        guard let queueIndex, !queue.isEmpty else {
+            pause()
+            return
+        }
+        let nextIndex: Int
+        if queue.indices.contains(queueIndex + 1) {
+            nextIndex = queueIndex + 1
+        } else if repeatMode == .all {
+            nextIndex = 0
+        } else {
             pause()
             return
         }
         recordSkipIfNeeded()
         persistPlaybackState(force: true)
-        let nextIndex = queueIndex + 1
+        if nextIndex == queueIndex {
+            replayCurrentSong()
+            return
+        }
         self.queueIndex = nextIndex
         loadCurrentSong(queue[nextIndex], autoplay: true)
     }
@@ -409,13 +635,23 @@ final class PlayerStore {
             return
         }
 
+        var removedIDs: [String] = []
         for offset in validOffsets.sorted(by: >) {
+            removedIDs.append(queue[offset].id)
             queue.remove(at: offset)
+        }
+        if !originalQueue.isEmpty {
+            for removedID in removedIDs {
+                if let originalOffset = originalQueue.firstIndex(where: { $0.id == removedID }) {
+                    originalQueue.remove(at: originalOffset)
+                }
+            }
         }
         let removedBeforeCurrent = validOffsets.filter {
             $0 < currentIndex
         }.count
         queueIndex = currentIndex - removedBeforeCurrent
+        markQueueSnapshotDirty()
         persistPlaybackState(force: true)
         updateRemoteCommandAvailability()
     }
@@ -445,6 +681,7 @@ final class PlayerStore {
             adjustedCurrentIndex += 1
         }
         queueIndex = adjustedCurrentIndex
+        markQueueSnapshotDirty()
         persistPlaybackState(force: true)
         updateRemoteCommandAvailability()
     }
@@ -461,7 +698,16 @@ final class PlayerStore {
               let currentIndex = queueIndex else {
             return
         }
+        let removedIDs = queue.dropFirst(currentIndex + 1).map(\.id)
         queue = Array(queue.prefix(currentIndex + 1))
+        if !originalQueue.isEmpty {
+            for removedID in removedIDs {
+                if let originalOffset = originalQueue.firstIndex(where: { $0.id == removedID }) {
+                    originalQueue.remove(at: originalOffset)
+                }
+            }
+        }
+        markQueueSnapshotDirty()
         persistPlaybackState(force: true)
         updateRemoteCommandAvailability()
     }
@@ -475,9 +721,6 @@ final class PlayerStore {
             seek(to: 0)
         }
         lastObservedProgress = estimatedProgress()
-        if !isDemoPlayback {
-            guard activateAudioSession() else { return }
-        }
         playbackErrorMessage = nil
         if isDemoPlayback {
             isPlaying = true
@@ -488,16 +731,18 @@ final class PlayerStore {
             return
         }
         guard let player else { return }
-        player.play()
         isPlaying = true
         isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
+        activateAudioSessionAndStart(player: player, generation: playbackGeneration)
     }
 
     func pause() {
         guard currentSong != nil else { return }
         lastObservedProgress = estimatedProgress()
+        audioSessionActivationTask?.cancel()
+        audioSessionActivationTask = nil
         demoProgressTask?.cancel()
         demoProgressTask = nil
         player?.pause()
@@ -539,6 +784,8 @@ final class PlayerStore {
         pendingSeekTarget = nil
         shouldResumeAfterInterruption = false
         restoreTimeoutTask?.cancel()
+        audioSessionActivationTask?.cancel()
+        audioSessionActivationTask = nil
         artworkTask?.cancel()
         artworkTask = nil
         nowPlayingArtwork = nil
@@ -546,7 +793,9 @@ final class PlayerStore {
         tearDownPlayer()
         currentSong = nil
         queue = []
+        originalQueue = []
         queueIndex = nil
+        isQueueSnapshotDirty = false
         duration = 0
         progress = 0
         isPlaying = false
@@ -786,7 +1035,13 @@ final class PlayerStore {
                         artworkIdentifier: song.artworkIdentifier
                     )
                     currentSong = resolved
-                    if let index = queueIndex, queue.indices.contains(index) { queue[index] = resolved }
+                    if let index = queueIndex, queue.indices.contains(index) {
+                        queue[index] = resolved
+                        markQueueSnapshotDirty()
+                    }
+                    if let originalIndex = originalQueue.firstIndex(where: { $0.id == resolved.id }) {
+                        originalQueue[originalIndex] = resolved
+                    }
                 }
             }
             restorePositionIfReady()
@@ -857,16 +1112,52 @@ final class PlayerStore {
         hasCompletedCurrentPlay = true
         if hasQualifiedCurrentPlay { emitPlaybackEvent(.completed) }
 
-        guard let queueIndex,
-              queue.indices.contains(queueIndex + 1) else {
+        if repeatMode == .one {
+            replayCurrentSong()
+            return
+        }
+
+        guard let queueIndex, !queue.isEmpty else {
+            pause()
+            return
+        }
+        let nextIndex: Int
+        if queue.indices.contains(queueIndex + 1) {
+            nextIndex = queueIndex + 1
+        } else if repeatMode == .all {
+            nextIndex = 0
+        } else {
             pause()
             return
         }
 
         persistPlaybackState(force: true)
-        let nextIndex = queueIndex + 1
+        if nextIndex == queueIndex {
+            replayCurrentSong()
+            return
+        }
         self.queueIndex = nextIndex
         loadCurrentSong(queue[nextIndex], autoplay: true)
+    }
+
+    private func replayCurrentSong() {
+        accumulatedPlaybackTime = 0
+        hasQualifiedCurrentPlay = false
+        hasCompletedCurrentPlay = false
+        seek(to: 0)
+        if isDemoPlayback {
+            isPlaying = true
+            isBuffering = false
+            startDemoProgressTask()
+            updateNowPlayingInfo(force: true)
+            persistPlaybackState(force: true)
+        } else if let player {
+            isPlaying = true
+            isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            updateNowPlayingInfo(force: true)
+            persistPlaybackState(force: true)
+            activateAudioSessionAndStart(player: player, generation: playbackGeneration)
+        }
     }
 
     private func tearDownPlayer() {
@@ -946,45 +1237,74 @@ final class PlayerStore {
         guard let data = defaults.data(forKey: Self.playbackStateKey + normalizedServerURL),
               let state = try? JSONDecoder().decode(PersistedPlaybackState.self, from: data),
               state.serverURL == normalizedServerURL else { return nil }
+        if let stateRevision = state.queueRevision,
+           let cursorData = defaults.data(forKey: Self.playbackCursorKey + normalizedServerURL),
+           let cursor = try? JSONDecoder().decode(PersistedPlaybackCursor.self, from: cursorData),
+           cursor.serverURL == normalizedServerURL,
+           cursor.queueRevision == stateRevision,
+           state.queue.indices.contains(cursor.queueIndex) {
+            return PersistedPlaybackState(
+                serverURL: state.serverURL,
+                queue: state.queue,
+                queueIndex: cursor.queueIndex,
+                progress: cursor.progress,
+                queueRevision: state.queueRevision
+            )
+        }
         return state
     }
 
     // MARK: 系统音频会话
 
     private func prepareAudioSession() {
-        do {
-            try AVAudioSession.sharedInstance().setCategory(
-                .playback,
-                mode: .default
-            )
-        } catch {
-            // Retried when playback actually starts so opening NaviLyrics
-            // never interrupts another app merely to configure audio.
-        }
+        AudioSessionCoordinator.shared.preparePlaybackCategory()
     }
 
-    @discardableResult
-    private func activateAudioSession() -> Bool {
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .default)
-            try session.setActive(true)
-            ownsAudioSession = true
-            return true
-        } catch {
-            playbackErrorMessage =
-                "无法启用音频：\(error.localizedDescription)"
-            return false
+    private func activateAudioSessionAndStart(
+        player: AVPlayer,
+        generation: Int
+    ) {
+        if ownsAudioSession {
+            player.play()
+            isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            return
+        }
+        audioSessionActivationTask?.cancel()
+        audioSessionActivationTask = Task { @MainActor [weak self, weak player] in
+            do {
+                try await AudioSessionCoordinator.shared.activatePlayback()
+                guard let self, let player,
+                      !Task.isCancelled,
+                      self.playbackGeneration == generation,
+                      self.isPlaying else {
+                    return
+                }
+                self.ownsAudioSession = true
+                player.play()
+                self.isBuffering =
+                    player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                self.updateNowPlayingInfo(force: true)
+            } catch {
+                guard let self,
+                      !Task.isCancelled,
+                      self.playbackGeneration == generation else {
+                    return
+                }
+                self.isPlaying = false
+                self.isBuffering = false
+                self.playbackErrorMessage =
+                    "无法启用音频：\(error.localizedDescription)"
+                self.updateNowPlayingInfo(force: true)
+            }
         }
     }
 
     private func deactivateAudioSession() {
+        audioSessionActivationTask?.cancel()
+        audioSessionActivationTask = nil
         guard ownsAudioSession else { return }
         ownsAudioSession = false
-        try? AVAudioSession.sharedInstance().setActive(
-            false,
-            options: .notifyOthersOnDeactivation
-        )
+        AudioSessionCoordinator.shared.deactivatePlayback()
     }
 
     private func installAudioSessionObservers() {
@@ -1121,6 +1441,32 @@ final class PlayerStore {
                 return .success
             }
         ))
+        remoteCommandHandlers.append((
+            center.changeRepeatModeCommand,
+            center.changeRepeatModeCommand.addTarget { [weak self] event in
+                guard let event = event as? MPChangeRepeatModeCommandEvent else {
+                    return .commandFailed
+                }
+                let mode = RepeatMode(remoteRepeatType: event.repeatType)
+                Task { @MainActor [weak self] in
+                    self?.setRepeatMode(mode)
+                }
+                return .success
+            }
+        ))
+        remoteCommandHandlers.append((
+            center.changeShuffleModeCommand,
+            center.changeShuffleModeCommand.addTarget { [weak self] event in
+                guard let event = event as? MPChangeShuffleModeCommandEvent else {
+                    return .commandFailed
+                }
+                let enabled = event.shuffleType != .off
+                Task { @MainActor [weak self] in
+                    self?.setShuffleEnabled(enabled)
+                }
+                return .success
+            }
+        ))
         updateRemoteCommandAvailability()
     }
 
@@ -1133,6 +1479,11 @@ final class PlayerStore {
         center.nextTrackCommand.isEnabled = canPlayNext
         center.changePlaybackPositionCommand.isEnabled =
             canTogglePlayback && duration > 0
+        center.changeRepeatModeCommand.isEnabled = true
+        center.changeRepeatModeCommand.currentRepeatType = repeatMode.remoteRepeatType
+        center.changeShuffleModeCommand.isEnabled = true
+        center.changeShuffleModeCommand.currentShuffleType =
+            isShuffleEnabled ? .items : .off
     }
 
     private func loadNowPlayingArtwork(
@@ -1204,6 +1555,7 @@ final class PlayerStore {
 
     isolated deinit {
         restoreTimeoutTask?.cancel()
+        audioSessionActivationTask?.cancel()
         artworkTask?.cancel()
         demoProgressTask?.cancel()
         tearDownPlayer()
