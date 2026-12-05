@@ -131,6 +131,7 @@ struct RootView: View {
                 player.reset()
                 liveActivity.endActivity()
                 ArtworkImageRepository.shared.removeAll()
+                ArtworkPaletteCache.shared.removeAll()
                 NaviLyricsStore.clearSharedCache()
                 history.deactivate()
                 behavior.deactivate()
@@ -247,7 +248,12 @@ struct RootView: View {
                 PlayerOverlay(
                     isPresented: $isPlayerPresented,
                     namespace: playerNamespace
-                )
+                ) { album in
+                    withAnimation(playerPresentationAnimation(for: false)) {
+                        isPlayerPresented = false
+                    }
+                    navigationPath.append(album)
+                }
                 .zIndex(1)
                 .transition(playerTransition)
             }
@@ -302,20 +308,22 @@ private struct BottomAccessory: View {
     let onOpenPlayer: () -> Void
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 4) {
             if !isPlayerPresented, player.currentSong != nil {
                 MiniPlayerBar(
                     namespace: namespace,
                     onOpenPlayer: onOpenPlayer
                 )
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
             }
 
             MainTabBar(selection: $selection)
-        }
-        .background {
-            Rectangle()
-                .fill(Color(uiColor: .systemGroupedBackground))
-                .ignoresSafeArea(edges: .bottom)
+                .background {
+                    Rectangle()
+                        .fill(.bar)
+                        .ignoresSafeArea(edges: .bottom)
+                }
         }
     }
 }
@@ -378,22 +386,16 @@ private struct MainTabBar: View {
 
 private struct MiniPlayerBar: View {
     @Environment(PlayerStore.self) private var player
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let namespace: Namespace.ID
     let onOpenPlayer: () -> Void
+    @State private var swipeOffset: CGFloat = 0
+    @State private var skipHapticTrigger = 0
+    @State private var toggleHapticTrigger = 0
 
     var body: some View {
         VStack(spacing: 0) {
-            ProgressView(
-                value: min(player.progress, max(player.duration, 1)),
-                total: max(player.duration, 1)
-            )
-            .accessibilityHidden(true)
-            .progressViewStyle(.linear)
-            .tint(.accentColor)
-            .frame(height: 1)
-            .padding(.horizontal, 10)
-            .opacity(0.65)
-
             HStack(spacing: 12) {
                 Button(action: onOpenPlayer) {
                     HStack(spacing: 10) {
@@ -421,13 +423,15 @@ private struct MiniPlayerBar: View {
                         }
                         Spacer(minLength: 0)
                     }
+                    .offset(x: swipeOffset)
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("正在播放：\(player.currentSong?.title ?? "")")
-                .accessibilityHint("打开全屏播放器")
+                .accessibilityHint("打开全屏播放器；左右轻滑可切歌")
 
                 Button {
+                    toggleHapticTrigger &+= 1
                     if player.playbackErrorMessage != nil { player.retryPlayback() }
                     else { player.togglePlayPause() }
                 } label: {
@@ -442,44 +446,98 @@ private struct MiniPlayerBar: View {
                                 .background(.regularMaterial, in: Circle())
                         }
                     }
-                    .frame(width: 44, height: 44)
+                    .frame(width: 40, height: 40)
                 }
                 .buttonStyle(.plain)
                 .disabled(!player.canTogglePlayback && player.playbackErrorMessage == nil)
                 .accessibilityLabel(player.playbackErrorMessage != nil ? "重试播放" : (player.isPlaying ? "暂停" : "播放"))
 
                 Button {
+                    skipHapticTrigger &+= 1
                     player.playNext()
                 } label: {
                     Image(systemName: "forward.end.fill")
-                        .frame(width: 44, height: 44)
+                        .frame(width: 40, height: 40)
                 }
                 .buttonStyle(.plain)
                 .disabled(!player.canPlayNext)
                 .accessibilityLabel("下一首")
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, 10)
+            .padding(.trailing, 8)
             .padding(.vertical, 8)
+
+            ProgressView(
+                value: min(player.progress, max(player.duration, 1)),
+                total: max(player.duration, 1)
+            )
+            .accessibilityHidden(true)
+            .progressViewStyle(.linear)
+            .tint(.accentColor)
+            .frame(height: 2)
+            .opacity(0.72)
         }
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.08),
+                    lineWidth: 0.5
+                )
+        }
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.12),
+            radius: 14,
+            y: 6
+        )
+        .simultaneousGesture(horizontalSkipGesture)
+        .sensoryFeedback(.impact(flexibility: .rigid, intensity: 0.65), trigger: skipHapticTrigger)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: toggleHapticTrigger)
+    }
+
+    private var horizontalSkipGesture: some Gesture {
+        DragGesture(minimumDistance: 18)
+            .onChanged { value in
+                guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else {
+                    return
+                }
+                let raw = value.translation.width
+                swipeOffset = max(min(raw * 0.35, 28), -28)
+            }
+            .onEnded { value in
+                let width = value.translation.width
+                let isHorizontal = abs(width) > abs(value.translation.height) * 1.4
+                if isHorizontal, width < -48, player.canPlayNext {
+                    skipHapticTrigger &+= 1
+                    player.playNext()
+                } else if isHorizontal, width > 48, player.canPlayPrevious {
+                    skipHapticTrigger &+= 1
+                    player.playPrevious()
+                }
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                    swipeOffset = 0
+                }
+            }
     }
 }
 
 private struct PlayerOverlay: View {
     @Binding var isPresented: Bool
     let namespace: Namespace.ID
+    let onOpenAlbum: (SubsonicAlbum) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOffset: CGFloat = 0
 
     var body: some View {
         GeometryReader { proxy in
-            PlayerView(namespace: namespace)
+            PlayerView(namespace: namespace, onOpenAlbum: onOpenAlbum)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(alignment: .top) {
                     Capsule()
                         .fill(.white.opacity(0.72))
-                        .frame(width: 36, height: 5)
+                        .frame(width: 38, height: 5)
                         .padding(.top, 8)
-                        .frame(width: 112, height: 52, alignment: .top)
                         .allowsHitTesting(false)
                 }
                 .scaleEffect(scale(for: proxy.size.height), anchor: .top)
@@ -492,11 +550,12 @@ private struct PlayerOverlay: View {
                 )
                 .overlay(alignment: .top) {
                     Color.clear
-                        .frame(width: 112, height: 52)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 108)
                         .contentShape(Rectangle())
-                        .gesture(dismissGesture(height: proxy.size.height))
-                        .accessibilityLabel("下拉关闭播放器")
+                        .allowsHitTesting(false)
                 }
+                .simultaneousGesture(dismissGesture(height: proxy.size.height))
                 .onAppear { dragOffset = 0 }
         }
     }
@@ -513,23 +572,26 @@ private struct PlayerOverlay: View {
     }
 
     private func dismissGesture(height: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 8, coordinateSpace: .global)
+        DragGesture(minimumDistance: 12, coordinateSpace: .local)
             .onChanged { value in
-                guard value.translation.height > 0,
-                      value.translation.height
-                        > abs(value.translation.width) else {
+                // Allow pull-down dismissal across the entire top grabber + song header band
+                // without interfering with vertical lyric scrolling below.
+                guard value.startLocation.y <= 112,
+                      value.translation.height > 0,
+                      value.translation.height > abs(value.translation.width) * 1.25 else {
                     return
                 }
                 dragOffset = value.translation.height
             }
             .onEnded { value in
+                guard dragOffset > 0 else { return }
                 let translation = max(value.translation.height, 0)
                 let predictedTranslation = max(
                     value.predictedEndTranslation.height,
                     0
                 )
-                let shouldDismiss = translation > max(120, height * 0.16)
-                    || predictedTranslation > height * 0.28
+                let shouldDismiss = translation > max(110, height * 0.15)
+                    || predictedTranslation > height * 0.26
 
                 if shouldDismiss {
                     withAnimation(reduceMotion ? nil : NowPlayingAnimation.dismiss) {

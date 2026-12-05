@@ -2,9 +2,11 @@ import SwiftUI
 
 struct PlayerView: View {
     let namespace: Namespace.ID
+    var onOpenAlbum: ((SubsonicAlbum) -> Void)?
     @Environment(AppSettings.self) private var settings
     @Environment(PlayerStore.self) private var player
     @Environment(NavidromeSession.self) private var session
+    @Environment(FavoritesStore.self) private var favorites
     @Environment(\.colorScheme) private var colorScheme
     @State private var lyricsStore: NaviLyricsStore?
     @State private var currentTime: TimeInterval = 0
@@ -14,9 +16,18 @@ struct PlayerView: View {
     @State private var lyricsReloadRevision = 0
     @State private var handledLyricsReloadRevision = 0
     @State private var showQueue = false
+    @State private var showPlaylistPicker = false
+    @State private var favoriteHapticTrigger = 0
+    @State private var transportHapticTrigger = 0
+    @State private var modeHapticTrigger = 0
+    @State private var scrubReleaseHapticTrigger = 0
 
-    init(namespace: Namespace.ID) {
+    init(
+        namespace: Namespace.ID,
+        onOpenAlbum: ((SubsonicAlbum) -> Void)? = nil
+    ) {
         self.namespace = namespace
+        self.onOpenAlbum = onOpenAlbum
     }
 
     var body: some View {
@@ -66,12 +77,26 @@ struct PlayerView: View {
             PlayerQueueView()
                 .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $showPlaylistPicker) {
+            if let client = session.client,
+               let song = player.currentSong {
+                PlaylistSelectionView(
+                    client: client,
+                    songs: [song.asSubsonicSong(isStarred: isCurrentSongFavorite)]
+                )
+            }
+        }
+        .sensoryFeedback(.impact(weight: .medium, intensity: 0.85), trigger: favoriteHapticTrigger)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: transportHapticTrigger)
+        .sensoryFeedback(.selection, trigger: modeHapticTrigger)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.5), trigger: scrubReleaseHapticTrigger)
+        .sensoryFeedback(.selection, trigger: player.seekRevision)
     }
 
     // MARK: 歌曲信息
 
     private var songInfo: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
             LibraryArtwork(
                 url: player.currentSong?.artworkURL,
                 size: 54
@@ -90,20 +115,97 @@ struct PlayerView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
-            Spacer(minLength: 8)
+            Spacer(minLength: 4)
 
-            Button {
-                showQueue = true
-            } label: {
-                Image(systemName: "list.bullet")
-                    .font(.title3)
-                    .frame(width: 36, height: 36)
+            HStack(spacing: 2) {
+                if let song = player.currentSong, session.client != nil {
+                    Button {
+                        favoriteHapticTrigger &+= 1
+                        toggleCurrentSongFavorite(song)
+                    } label: {
+                        Group {
+                            if favorites.isUpdating(songID: song.id) {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: isCurrentSongFavorite ? "heart.fill" : "heart")
+                                    .font(.title3)
+                                    .foregroundStyle(isCurrentSongFavorite ? Color.pink : Color.primary)
+                                    .symbolEffect(.bounce, value: isCurrentSongFavorite)
+                            }
+                        }
+                        .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(favorites.isUpdating(songID: song.id))
+                    .accessibilityLabel(isCurrentSongFavorite ? "取消收藏" : "收藏歌曲")
+
+                    Menu {
+                        Button {
+                            showPlaylistPicker = true
+                        } label: {
+                            Label("加入播放列表", systemImage: "text.badge.plus")
+                        }
+
+                        if let album = matchingAlbumForCurrentSong,
+                           let onOpenAlbum {
+                            Button {
+                                onOpenAlbum(album)
+                            } label: {
+                                Label("查看所属专辑", systemImage: "square.stack")
+                            }
+                        }
+
+                        Button {
+                            showQueue = true
+                        } label: {
+                            Label("播放队列", systemImage: "list.bullet")
+                        }
+                        .disabled(player.queue.isEmpty)
+                    } label: {
+                        Image(systemName: "ellipsis.circle.fill")
+                            .font(.title3)
+                            .symbolRenderingMode(.hierarchical)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("更多操作")
+                }
+
+                Button {
+                    showQueue = true
+                } label: {
+                    Image(systemName: "list.bullet")
+                        .font(.title3)
+                        .frame(width: 36, height: 36)
+                }
+                .buttonStyle(.plain)
+                .disabled(player.queue.isEmpty)
+                .accessibilityLabel("播放队列")
             }
-            .buttonStyle(.plain)
-            .disabled(player.queue.isEmpty)
-            .accessibilityLabel("播放队列")
         }
-        .padding(.vertical, 10)
+        .padding(.top, 18)
+        .padding(.bottom, 10)
+    }
+
+    private var isCurrentSongFavorite: Bool {
+        guard let song = player.currentSong else { return false }
+        return favorites.isFavorite(songID: song.id)
+    }
+
+    private var matchingAlbumForCurrentSong: SubsonicAlbum? {
+        guard let song = player.currentSong, !song.album.isEmpty else { return nil }
+        return session.albums.first {
+            $0.title == song.album && (song.artist.isEmpty || $0.artist == song.artist)
+        } ?? session.albums.first { $0.title == song.album }
+    }
+
+    private func toggleCurrentSongFavorite(_ song: NowPlayingSong) {
+        guard let client = session.client else { return }
+        let subsonicSong = song.asSubsonicSong(isStarred: isCurrentSongFavorite)
+        Task {
+            _ = await favorites.toggle(song: subsonicSong, using: client)
+        }
     }
 
     private var songSubtitle: String {
@@ -114,54 +216,11 @@ struct PlayerView: View {
     }
 
     private var playerBackground: some View {
-        ZStack {
-            backgroundBaseColor
-            if let artworkURL = player.currentSong?.artworkURL {
-                GeometryReader { geometry in
-                    LibraryArtwork(
-                        url: artworkURL,
-                        size: max(geometry.size.width, geometry.size.height)
-                    )
-                    .blur(radius: 72)
-                    .scaleEffect(1.25)
-                    .opacity(artworkOpacity)
-                    .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
-                }
-            }
-            LinearGradient(
-                colors: backgroundGradientColors,
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        }
-        .ignoresSafeArea()
-        .clipped()
-        .accessibilityHidden(true)
-    }
-
-    private var backgroundBaseColor: Color {
-        colorScheme == .dark
-            ? .black
-            : Color(uiColor: .systemBackground)
-    }
-
-    private var artworkOpacity: Double {
-        colorScheme == .dark ? 0.42 : 0.16
-    }
-
-    private var backgroundGradientColors: [Color] {
-        if colorScheme == .dark {
-            return [
-                .black.opacity(0.22),
-                .black.opacity(0.62),
-                .black.opacity(0.92),
-            ]
-        }
-        return [
-            Color(uiColor: .systemBackground).opacity(0.12),
-            Color(uiColor: .systemBackground).opacity(0.54),
-            Color(uiColor: .systemBackground).opacity(0.9),
-        ]
+        DynamicArtworkBackground(
+            artworkURL: player.currentSong?.artworkURL,
+            seed: player.currentSong.map { $0.album.isEmpty ? $0.title : $0.album } ?? "NaviLyrics",
+            isAnimating: player.isPlaying
+        )
     }
 
     // MARK: 歌词区
@@ -246,13 +305,36 @@ struct PlayerView: View {
 
             HStack {
                 Text(timeString(displayedTime))
-                Spacer()
+                Spacer(minLength: 8)
+                if let badge = player.currentSong?.audioQualityBadge {
+                    HStack(spacing: 4) {
+                        if badge.isLossless {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        Text(badge.label)
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(
+                                colorScheme == .dark
+                                    ? Color.white.opacity(0.14)
+                                    : Color.primary.opacity(0.08)
+                            )
+                    )
+                    .accessibilityLabel("音质：\(badge.label)")
+                }
+                Spacer(minLength: 8)
                 Text(player.duration > 0 ? "−\(timeString(max(player.duration - displayedTime, 0)))" : "--:--")
             }
             .font(.caption2.monospacedDigit())
             .foregroundStyle(
                 colorScheme == .dark
-                    ? Color.white.opacity(0.68)
+                    ? Color.white.opacity(0.72)
                     : Color.secondary
             )
 
@@ -262,12 +344,14 @@ struct PlayerView: View {
                     isActive: player.isShuffleEnabled,
                     accessibilityLabel: player.isShuffleEnabled ? "随机播放：开启" : "随机播放：关闭"
                 ) {
+                    modeHapticTrigger &+= 1
                     player.toggleShuffle()
                 }
 
                 Spacer(minLength: 8)
 
                 Button {
+                    transportHapticTrigger &+= 1
                     player.playPrevious()
                 } label: {
                     Image(systemName: "backward.end.fill")
@@ -280,6 +364,7 @@ struct PlayerView: View {
                 Spacer(minLength: 8)
 
                 Button {
+                    transportHapticTrigger &+= 1
                     player.togglePlayPause()
                 } label: {
                     ZStack {
@@ -313,6 +398,7 @@ struct PlayerView: View {
                 Spacer(minLength: 8)
 
                 Button {
+                    transportHapticTrigger &+= 1
                     player.playNext()
                 } label: {
                     Image(systemName: "forward.end.fill")
@@ -329,6 +415,7 @@ struct PlayerView: View {
                     isActive: player.repeatMode.isActive,
                     accessibilityLabel: player.repeatMode.accessibilityLabel
                 ) {
+                    modeHapticTrigger &+= 1
                     player.cycleRepeatMode()
                 }
             }
@@ -389,6 +476,7 @@ struct PlayerView: View {
             let target = scrubTime
             isScrubbing = false
             currentTime = target
+            scrubReleaseHapticTrigger &+= 1
             player.seek(to: target)
             updateHighlight(at: target)
         }
