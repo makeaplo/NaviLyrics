@@ -8,16 +8,15 @@ struct ForYouView: View {
     @Environment(FavoritesStore.self) private var favorites
     @Environment(PersonalizedRecommendationCache.self)
     private var recommendationCache
+    @Environment(LibrarySongCatalogStore.self) private var catalog
     @Environment(\.playerPresentation) private var playerPresentation
     @State private var recommendations: [PersonalizedRecommendation] = []
-    @State private var recommendationLibrarySongs: [SubsonicSong] = []
-    @State private var recommendationLibrarySignature = ""
     @State private var isLoadingRecommendations = false
     @State private var recommendationErrorMessage: String?
     @State private var recommendationReloadRevision = 0
     @State private var handledReloadRevision = 0
     @State private var loadRevision = UUID()
-    @State private var loadedRecommendationAlbums = 0
+    @State private var loadedRecommendationCount = 0
     @State private var totalRecommendationAlbums = 0
 
     var body: some View {
@@ -71,7 +70,7 @@ struct ForYouView: View {
             if isLoadingRecommendations {
                 HStack {
                     Spacer()
-                    ProgressView("正在加载推荐素材：\(loadedRecommendationAlbums)/\(totalRecommendationAlbums) 张专辑")
+                    ProgressView(recommendationLoadingTitle)
                     Spacer()
                 }
                 .listRowBackground(Color.clear)
@@ -194,10 +193,6 @@ struct ForYouView: View {
         }
         let librarySignature = account + "|" + session.albums.map(\.id).joined(separator: ",")
         let signalSignature = recommendationSignalSignature
-        if force || recommendationLibrarySignature != librarySignature {
-            recommendationLibrarySignature = librarySignature
-            recommendationLibrarySongs = []
-        }
 
         let hasPersonalSignal = !favorites.songs.isEmpty
             || behavior.items.contains(where: \.hasPositiveSignal)
@@ -223,26 +218,40 @@ struct ForYouView: View {
 
         isLoadingRecommendations = true
         recommendationErrorMessage = nil
-        if recommendationLibrarySongs.isEmpty, !session.albums.isEmpty {
-            isLoadingRecommendations = true
-            recommendationErrorMessage = nil
-            loadedRecommendationAlbums = 0
-            totalRecommendationAlbums = session.albums.count
+        loadedRecommendationCount = 0
+        totalRecommendationAlbums = 0
+        let candidateSongs: [SubsonicSong]
+        if session.albums.isEmpty {
+            candidateSongs = []
+        } else {
             do {
-                let loaded = try await client.librarySongs(from: session.albums) { done, total in
-                    guard loadRevision == revision, session.activeLibraryIdentifier == account else { return }
-                    loadedRecommendationAlbums = done
+                let loaded = try await catalog.songs(
+                    for: session.albums,
+                    using: client,
+                    force: force
+                ) { done, total in
+                    guard loadRevision == revision,
+                          session.activeLibraryIdentifier == account else {
+                        return
+                    }
+                    loadedRecommendationCount = done
                     totalRecommendationAlbums = total
                 }
                 try Task.checkCancellation()
-                guard loadRevision == revision, session.activeLibraryIdentifier == account,
-                      recommendationRequest == request else { return }
-                recommendationLibrarySongs = loaded
+                guard loadRevision == revision,
+                      session.activeLibraryIdentifier == account,
+                      recommendationRequest == request else {
+                    return
+                }
+                candidateSongs = loaded
             } catch is CancellationError {
                 return
             } catch {
-                guard loadRevision == revision, session.activeLibraryIdentifier == account,
-                      recommendationRequest == request else { return }
+                guard loadRevision == revision,
+                      session.activeLibraryIdentifier == account,
+                      recommendationRequest == request else {
+                    return
+                }
                 recommendationErrorMessage =
                     "推荐加载失败：\(error.localizedDescription)"
                 isLoadingRecommendations = false
@@ -252,7 +261,7 @@ struct ForYouView: View {
 
         do {
             let loaded = try await PersonalizedRecommendationEngine.recommendInBackground(
-                songs: recommendationLibrarySongs,
+                songs: candidateSongs,
                 behavior: behavior.items,
                 favorites: favorites.songs,
                 limit: 8
@@ -271,6 +280,16 @@ struct ForYouView: View {
         recommendationErrorMessage = nil
         isLoadingRecommendations = false
         handledReloadRevision = reloadRevision
+    }
+
+    private var recommendationLoadingTitle: String {
+        if totalRecommendationAlbums > 0 {
+            return "正在加载推荐素材：\(loadedRecommendationCount)/\(totalRecommendationAlbums) 张专辑"
+        }
+        if loadedRecommendationCount > 0 {
+            return "正在索引曲库：已读取 \(loadedRecommendationCount) 首歌曲"
+        }
+        return "正在生成推荐…"
     }
 
     private func playRecommendation(

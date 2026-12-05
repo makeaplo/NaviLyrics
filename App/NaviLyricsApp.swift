@@ -9,6 +9,7 @@ struct NaviLyricsApp: App {
     @State private var behavior: PlaybackBehaviorStore
     @State private var favorites = FavoritesStore()
     @State private var recommendationCache = PersonalizedRecommendationCache()
+    @State private var catalog = LibrarySongCatalogStore()
 
     init() {
         let player = PlayerStore()
@@ -37,6 +38,7 @@ struct NaviLyricsApp: App {
                 .environment(behavior)
                 .environment(favorites)
                 .environment(recommendationCache)
+                .environment(catalog)
         }
     }
 }

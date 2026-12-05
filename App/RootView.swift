@@ -38,6 +38,7 @@ struct RootView: View {
     @Environment(FavoritesStore.self) private var favorites
     @Environment(PersonalizedRecommendationCache.self)
     private var recommendationCache
+    @Environment(LibrarySongCatalogStore.self) private var catalog
     @State private var isPlayerPresented = false
     @State private var navigationPath = NavigationPath()
     @State private var selectedTab: MainTab = .library
@@ -79,6 +80,7 @@ struct RootView: View {
                 behavior.activate(serverURL: libraryIdentifier)
                 favorites.activate(serverURL: libraryIdentifier)
                 recommendationCache.activate(serverURL: libraryIdentifier)
+                catalog.activate(serverURL: libraryIdentifier)
                 if !session.isDemoMode,
                    let client = session.client {
                     player.restoreLastPlayback(
@@ -91,10 +93,12 @@ struct RootView: View {
             } else {
                 player.reset()
                 ArtworkImageRepository.shared.removeAll()
+                NaviLyricsStore.clearSharedCache()
                 history.deactivate()
                 behavior.deactivate()
                 favorites.deactivate()
                 recommendationCache.deactivate()
+                catalog.deactivate()
                 isPlayerPresented = false
                 navigationPath = NavigationPath()
                 selectedTab = .library
