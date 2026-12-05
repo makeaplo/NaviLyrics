@@ -1,6 +1,6 @@
 # NaviLyrics 项目审计与优化迭代规范
 
-> 状态：生效中；2026-09-21 增量实现与验证见第 12 节。第 3–5 节保留 2026-08-18 的历史审计快照，第 6 节“事实”描述原始问题。
+> 状态：生效中；最新的 2026-10-10 修复与验证见第 13 节，2026-09-21 记录见第 12 节。第 3–5 节保留 2026-08-18 的历史审计快照，第 6 节“事实”描述原始问题；历史状态不代表当前仍未修复。
 > 基线：`master` / `HEAD`，审计日期 2026-08-18
 > 适用范围：产品设计、架构调整、功能研发、测试、发布和文档维护
 > 文档目标：把已验证的项目事实、风险、优先级和验收标准固化为后续迭代依据
@@ -481,6 +481,7 @@ NaviLyricsApp
 
 ## 11. 变更记录
 
+- 2026-10-10：批量修复收藏并发、旧连接快捷操作、播放恢复、队列、播放事件、搜索分页、封面预算和密码存储；详情与验证见第 13 节。
 - 2026-09-21：实现专辑分页、账号作用域与推荐有限并发；本机 Xcode 27 测试及 Release 构建结果见第 12 节。
 - 2026-08-18：修复测试源码类型与 Actor 隔离错误；加入最小 GitHub CI 和 IPA 测试门禁；`REL-001` 转为待验证。
 - 2026-08-18：依据完整仓库审计创建；登记测试、分页、数据隔离、推荐性能、安全、播放事件、架构、媒体和本地化问题。
@@ -511,3 +512,37 @@ NaviLyricsApp
 - Release：`xcodebuild -project NaviLyrics.xcodeproj -scheme NaviLyrics -configuration Release -destination 'generic/platform=iOS' -derivedDataPath build/ImprovementRelease CODE_SIGNING_ALLOWED=NO build`，`BUILD SUCCEEDED`。
 - 回归数据规模：分页 0、301、600、1,000 张专辑；推荐 100、300、1,000 张专辑。检查分页请求数、并发上限、去重、稳定顺序、失败与账号隔离，不将模拟响应耗时当作 NAS 性能。
 - 尚未完成：远端 CI、真实 Navidrome 集成、真机 UI/后台播放验收、真实网络首屏耗时与内存峰值测量。因此 LIB-001、DAT-001、REC-001 保持待验证；REL-001 已获得本机绿色结果，但 CI 合入门禁仍待远端验证。
+
+## 13. 2026-10-10 批量修复与体验改进
+
+本节为当前状态，覆盖前文的历史问题描述。增量诊断见 [PROJECT-DIAGNOSIS-2026-10-10.md](PROJECT-DIAGNOSIS-2026-10-10.md)，实现说明见 [REPAIR-AND-UX-2026-10-10.md](REPAIR-AND-UX-2026-10-10.md)。
+
+### 已实现并完成本机回归
+
+- 收藏快照与单曲修改分开管理。旧刷新返回时合并请求开始后完成的收藏修改；单曲操作不再标记全量列表已加载。失败可重试，取消会清理加载状态。
+- 专辑快捷操作由视图持有任务，并在结果交付前检查当前连接 UUID；退出和同账号重连均使旧结果失效。
+- `SEC-001` 的历史“全局 ATS 放开”结论已修正：原两个键组合并不等价于全局允许 HTTP。现在移除无效的 `NSAllowsArbitraryLoads`，保留本地网络策略，普通域名默认 HTTPS，HTTP 域名在请求前明确拒绝；允许的 HTTP 场景显示传输提示。HTTP 明文风险仍存在。
+- Keychain 失败不再把密码写入 UserDefaults；旧明文尝试迁移后删除。安全保存标记避免失败后误读旧账号密码，当前运行保留内存密码，并说明下次需重新输入。
+- 恢复播放等待媒体 ready 与 seek 完成；未知时长保留位置，解析后的时长更新当前曲目、队列及存储。准备/定位失败不覆盖已有位置。启动恢复保持暂停，主动重试定位成功后播放。
+- 队列分组尾部拖动使用该分组边界，排序后同步锁屏上一首/下一首可用状态。
+- `PLY-001`、`PLY-002`：演示与实际播放共用时间累计；主动换歌在有效听过至少 3 秒后记录 skipped，自动切歌不记录 skipped。暂停/seek 不虚增时间，重试保留资格，重播可再次计数。
+- 事件直接交付历史和行为存储，不再依赖 SwiftUI `onChange` 消费单个最新事件。后台真实设备行为仍待验收。
+- `REC-002`：同艺术家两首上限不再被补齐逻辑绕过；显式刷新强制绕过缓存，快照 6 小时过期并拒绝时钟回拨。仅有跳过数据或缓存时也能清除记录。
+- `SEA-001`：歌曲/专辑/艺术家按偏移分页继续加载，重复满页报错；歌单请求失败显示部分结果提示，取消继续传播；歌单选曲只请求歌曲。
+- `MED-001`：列表、播放器背景和锁屏使用同一封面仓库，最大并发 4；按消费者取消，最后一个消费者离开会取消任务；注销清缓存。降采样最长边 1,024 像素，解码前检查 12 MB 响应大小，NSCache 设置 64 MB 成本与 96 张数量预算。预算不等于整个进程的内存硬上限。
+- JSON 响应解码、推荐评分和封面解码在主线程以外执行，结果返回后仍验证取消及请求版本。
+- 迷你播放器移至导航栈的底部安全区，详情页保留入口；补齐播放重试、恢复状态、未知时长显示、44 点播放控制与背景的无障碍隐藏。
+- 专辑、艺术家和歌单刷新失败保留列表并展示重试；最新请求版本避免旧请求覆盖新结果，取消路径复位加载状态。
+
+### 验证
+
+- Xcode 27.0（27A266a）、iOS 27.0、iPhone 17 Simulator。
+- 正式测试 10 个文件、61 项，0 failures；比上一轮增加 32 项。包含真实本地 WAV 的时长解析，以及无法准备媒体时不覆盖恢复位置的 AVPlayer 检查。
+- Debug 测试：`xcodebuild -project NaviLyrics.xcodeproj -scheme NaviLyrics -configuration Debug -destination 'platform=iOS Simulator,id=31920FC8-FA65-4E77-A6F9-CC4EEB5CAB84' -derivedDataPath /private/tmp/NaviLyrics-Fixes-20261010-Debug -resultBundlePath /private/tmp/NaviLyrics-Fixes-20261010-Final.xcresult -parallel-testing-enabled NO -collect-test-diagnostics never CODE_SIGNING_ALLOWED=NO test`，结果 `TEST SUCCEEDED`。
+- Release：`xcodebuild -project NaviLyrics.xcodeproj -scheme NaviLyrics -configuration Release -destination 'generic/platform=iOS' -derivedDataPath /private/tmp/NaviLyrics-Fixes-20261010-Release CODE_SIGNING_ALLOWED=NO build`，结果 `BUILD SUCCEEDED`。
+- 最终日志：`/private/tmp/NaviLyrics-Fixes-20261010-final-tests.log`、`/private/tmp/NaviLyrics-Fixes-20261010-final-release.log`。`git diff --check` 和 `plutil -lint Config/Info.plist` 通过。临时目录不保证长期保留。
+- 另用临时 UIHostingController 渲染测试检查登录浅色、音乐库浅色/超大字体和播放器深色四张截图；正式测试目录不保留该临时渲染器。结果包 `/private/tmp/NaviLyrics-Fixes-20261010-Visual.xcresult`，导出截图 `/private/tmp/NaviLyrics-Fixes-20261010-Visual/`。这不覆盖完整导航、拖动或 VoiceOver 交互。
+
+### 仍需完成的验收
+
+真实 NAS 的目录/推荐首屏时间、封面峰值内存、真机锁屏/中断/后台/弱网、远端 CI 和完整导航交互测试仍未完成。推荐仍逐专辑聚合且候选缓存随视图生命周期；队列全量 JSON 持久化、歌词解析和音频会话实际激活的线程开销仍需测量。`REC-001`、`ARC-001`、`I18N-001` 与发布验收继续保留，不能用本机测试通过代替这些证据。
