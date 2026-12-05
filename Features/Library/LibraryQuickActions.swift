@@ -198,22 +198,7 @@ struct AlbumQuickActionsModifier: ViewModifier {
     private func playbackQueue(
         from songs: [SubsonicSong]
     ) -> [NowPlayingSong] {
-        songs.map { song in
-            let artworkIdentifier = song.coverArt ?? album.coverArt
-            return NowPlayingSong(
-                id: song.id,
-                title: song.title,
-                artist: song.artist,
-                album: song.album,
-                duration: song.duration,
-                streamURL: client.streamURL(songID: song.id),
-                artworkURL: client.coverURL(
-                    coverArt: artworkIdentifier,
-                    size: 900
-                ),
-                artworkIdentifier: artworkIdentifier
-            )
-        }
+        songs.map { client.makeNowPlayingSong(from: $0, fallbackCoverArt: album.coverArt) }
     }
 }
 

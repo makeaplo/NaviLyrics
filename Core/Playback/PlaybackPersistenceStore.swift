@@ -18,6 +18,8 @@ final class PlaybackPersistenceStore {
         let album: String
         let duration: TimeInterval
         let artworkIdentifier: String?
+        let suffix: String?
+        let bitRate: Int?
 
         init(song: NowPlayingSong, resolvedDuration: TimeInterval? = nil) {
             id = song.id
@@ -27,6 +29,8 @@ final class PlaybackPersistenceStore {
             let value = resolvedDuration ?? song.duration
             duration = value.isFinite ? max(value, 0) : 0
             artworkIdentifier = song.artworkIdentifier
+            suffix = song.suffix
+            bitRate = song.bitRate
         }
 
         @MainActor
@@ -44,7 +48,9 @@ final class PlaybackPersistenceStore {
                     coverArt: artworkIdentifier,
                     size: 900
                 ),
-                artworkIdentifier: artworkIdentifier
+                artworkIdentifier: artworkIdentifier,
+                suffix: suffix,
+                bitRate: bitRate
             )
         }
     }

@@ -66,16 +66,22 @@ struct SubsonicClient: Sendable {
         demoState?.albums ?? []
     }
 
-    func makeNowPlayingSong(from song: SubsonicSong) -> NowPlayingSong {
-        NowPlayingSong(
+    func makeNowPlayingSong(
+        from song: SubsonicSong,
+        fallbackCoverArt: String? = nil
+    ) -> NowPlayingSong {
+        let artworkIdentifier = song.coverArt ?? fallbackCoverArt
+        return NowPlayingSong(
             id: song.id,
             title: song.title,
             artist: song.artist,
             album: song.album,
             duration: song.duration,
             streamURL: streamURL(songID: song.id),
-            artworkURL: coverURL(coverArt: song.coverArt, size: 900),
-            artworkIdentifier: song.coverArt
+            artworkURL: coverURL(coverArt: artworkIdentifier, size: 900),
+            artworkIdentifier: artworkIdentifier,
+            suffix: song.suffix,
+            bitRate: song.bitRate
         )
     }
 

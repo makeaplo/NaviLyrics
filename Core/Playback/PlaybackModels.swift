@@ -3,6 +3,11 @@ import MediaPlayer
 
 // MARK: - 播放状态模型（对应 MeloX PlayerStore 的歌词渲染所需接口）
 
+nonisolated struct AudioQualityBadge: Equatable, Hashable, Sendable {
+    let label: String
+    let isLossless: Bool
+}
+
 nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
     let id: String
     let title: String
@@ -14,6 +19,8 @@ nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
     /// Safe server-side identifier used to rebuild an authenticated artwork
     /// URL. Authenticated URLs themselves must never be persisted.
     let artworkIdentifier: String?
+    let suffix: String?
+    let bitRate: Int?
 
     init(
         id: String,
@@ -23,7 +30,9 @@ nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
         duration: TimeInterval,
         streamURL: URL,
         artworkURL: URL?,
-        artworkIdentifier: String? = nil
+        artworkIdentifier: String? = nil,
+        suffix: String? = nil,
+        bitRate: Int? = nil
     ) {
         self.id = id
         self.title = title
@@ -33,11 +42,45 @@ nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
         self.streamURL = streamURL
         self.artworkURL = artworkURL
         self.artworkIdentifier = artworkIdentifier
+        let trimmedSuffix = suffix?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.suffix = trimmedSuffix?.isEmpty == false ? trimmedSuffix : nil
+        self.bitRate = bitRate.flatMap { $0 > 0 ? $0 : nil }
     }
 
     // 兼容 MeloX 歌词分享代码的命名
     var name: String { title }
     var artistText: String { artist }
+
+    var audioQualityBadge: AudioQualityBadge? {
+        guard let suffix else {
+            if let bitRate {
+                return AudioQualityBadge(label: "\(bitRate) kbps", isLossless: false)
+            }
+            return nil
+        }
+        let upper = suffix.uppercased()
+        let losslessFormats: Set<String> = ["FLAC", "ALAC", "WAV", "AIFF", "AIF", "APE", "DSF", "DFF", "WV"]
+        let isLossless = losslessFormats.contains(upper)
+        let prefix = isLossless ? "无损 · \(upper)" : upper
+        if let bitRate {
+            return AudioQualityBadge(label: "\(prefix) · \(bitRate) kbps", isLossless: isLossless)
+        }
+        return AudioQualityBadge(label: prefix, isLossless: isLossless)
+    }
+
+    func asSubsonicSong(isStarred: Bool = false) -> SubsonicSong {
+        SubsonicSong(
+            id: id,
+            title: title,
+            artist: artist,
+            album: album,
+            duration: duration,
+            suffix: suffix,
+            bitRate: bitRate,
+            coverArt: artworkIdentifier,
+            isStarred: isStarred
+        )
+    }
 }
 
 nonisolated enum RepeatMode: String, CaseIterable, Codable, Sendable {
