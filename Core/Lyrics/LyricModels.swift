@@ -1,6 +1,6 @@
 import Foundation
 
-struct LyricSyllable: Identifiable, Hashable {
+nonisolated struct LyricSyllable: Identifiable, Hashable, Sendable {
     let text: String
     let startTime: TimeInterval
     let endTime: TimeInterval
@@ -10,7 +10,7 @@ struct LyricSyllable: Identifiable, Hashable {
     }
 }
 
-struct LyricLine: Identifiable, Hashable {
+nonisolated struct LyricLine: Identifiable, Hashable, Sendable {
     /// A lyric line needs an identity independent of its visible contents.
     /// Multiple vocal parts can legitimately share both timestamp and text;
     /// deriving the ID from those values creates duplicate dictionary keys and

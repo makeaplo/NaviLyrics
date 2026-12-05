@@ -1,6 +1,6 @@
 import Foundation
 
-enum LyricParser {
+nonisolated enum LyricParser {
     static func parse(
         yrc: String,
         lrc: String,
@@ -36,25 +36,39 @@ enum LyricParser {
         )
     }
 
-    static func parseLRC(_ source: String) -> [LyricLine] {
-        let lines = source
-            .split(whereSeparator: \Character.isNewline)
-            .flatMap { parseLRCLines($0) }
-            .sorted { $0.time < $1.time }
+    static func parseLRC(_ source: String, maxLines: Int = .max) -> [LyricLine] {
+        guard maxLines > 0 else { return [] }
+        var lines: [LyricLine] = []
+        for rawLine in source.split(whereSeparator: \Character.isNewline) {
+            let parsed = parseLRCLines(rawLine)
+            if !parsed.isEmpty {
+                let remaining = maxLines - lines.count
+                if parsed.count >= remaining {
+                    lines.append(contentsOf: parsed.prefix(remaining))
+                    break
+                }
+                lines.append(contentsOf: parsed)
+            }
+        }
+        lines.sort { $0.time < $1.time }
         return inferringDurations(in: lines)
     }
 
-    static func parseYRC(_ source: String) -> [LyricLine] {
-        source
-            .split(whereSeparator: \Character.isNewline)
-            .compactMap { rawLine in
-                let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
-                if line.first == "{" {
-                    return parseYRCCredits(line)
-                }
-                return parseYRCSyllableLine(line)
+    static func parseYRC(_ source: String, maxLines: Int = .max) -> [LyricLine] {
+        guard maxLines > 0 else { return [] }
+        var lines: [LyricLine] = []
+        for rawLine in source.split(whereSeparator: \Character.isNewline) {
+            if lines.count >= maxLines { break }
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsed: LyricLine? = line.first == "{"
+                ? parseYRCCredits(line)
+                : parseYRCSyllableLine(line)
+            if let parsed {
+                lines.append(parsed)
             }
-            .sorted { $0.time < $1.time }
+        }
+        lines.sort { $0.time < $1.time }
+        return lines
     }
 
     private static func parseLRCLines(_ rawLine: Substring) -> [LyricLine] {
@@ -453,7 +467,7 @@ enum LyricParser {
     private static let textMatchWindow: TimeInterval = 5
 }
 
-private enum SecondaryLyricKind {
+private nonisolated enum SecondaryLyricKind {
     case translation
     case romanization
 
@@ -476,7 +490,7 @@ private enum SecondaryLyricKind {
     }
 }
 
-private struct YRCCredits: Decodable {
+private nonisolated struct YRCCredits: Decodable, Sendable {
     struct Item: Decodable {
         let text: String?
 
