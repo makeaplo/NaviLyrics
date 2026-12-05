@@ -176,6 +176,9 @@ struct PlaylistDetailView: View {
     @State private var showSongPicker = false
     @State private var operationErrorMessage: String?
     @State private var updatingSongIndex: Int?
+    @State private var isMutatingPlaylist = false
+    @State private var editMode: EditMode = .inactive
+    @State private var pendingSongRemoval: PendingPlaylistSongRemoval?
 
     var body: some View {
         List {
@@ -209,7 +212,7 @@ struct PlaylistDetailView: View {
                 if let errorMessage {
                     LibraryRefreshNotice(message: errorMessage) { loadRevision &+= 1 }
                 }
-                Section("\(songs.count) 首歌曲") {
+                Section {
                     ForEach(songs.indices, id: \.self) { index in
                         let song = songs[index]
                         LibrarySongRow(
@@ -236,7 +239,10 @@ struct PlaylistDetailView: View {
                         )
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
-                                Task { await removeSong(at: index) }
+                                pendingSongRemoval = PendingPlaylistSongRemoval(
+                                    index: index,
+                                    song: song
+                                )
                             } label: {
                                 if updatingSongIndex == index {
                                     ProgressView()
@@ -245,23 +251,88 @@ struct PlaylistDetailView: View {
                                     Label("移除", systemImage: "minus.circle")
                                 }
                             }
-                            .disabled(updatingSongIndex != nil)
+                            .disabled(isMutatingPlaylist || updatingSongIndex != nil)
                         }
+                    }
+                    .onMove(perform: moveSongs)
+                    .onDelete(perform: requestDeleteSongs)
+                } header: {
+                    HStack {
+                        Text("\(songs.count) 首歌曲")
+                        if isMutatingPlaylist {
+                            Spacer()
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                } footer: {
+                    if editMode == .active {
+                        Text("拖动右侧手柄可调整曲目顺序，变更将自动同步到服务器。")
                     }
                 }
             }
         }
         .listStyle(.insetGrouped)
+        .environment(\.editMode, $editMode)
         .navigationTitle(playlist.name)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showSongPicker = true
-                } label: {
-                    Label("添加歌曲", systemImage: "plus")
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                if editMode == .active {
+                    Button("完成") {
+                        withAnimation { editMode = .inactive }
+                    }
+                    .disabled(isMutatingPlaylist)
+                } else {
+                    Menu {
+                        Button {
+                            withAnimation { editMode = .active }
+                        } label: {
+                            Label("拖动排序", systemImage: "line.3.horizontal")
+                        }
+                        .disabled(songs.count < 2)
+
+                        Divider()
+
+                        Button {
+                            applySort(.title)
+                        } label: {
+                            Label("按标题排序", systemImage: "textformat")
+                        }
+                        .disabled(songs.count < 2)
+
+                        Button {
+                            applySort(.artist)
+                        } label: {
+                            Label("按歌手排序", systemImage: "person")
+                        }
+                        .disabled(songs.count < 2)
+
+                        Button {
+                            applySort(.album)
+                        } label: {
+                            Label("按专辑排序", systemImage: "square.stack")
+                        }
+                        .disabled(songs.count < 2)
+
+                        Button {
+                            applySort(.reverse)
+                        } label: {
+                            Label("反转当前顺序", systemImage: "arrow.up.arrow.down")
+                        }
+                        .disabled(songs.count < 2)
+                    } label: {
+                        Label("排序与编辑", systemImage: "arrow.up.arrow.down.circle")
+                    }
+                    .disabled(isLoading || isMutatingPlaylist || songs.count < 2)
+
+                    Button {
+                        showSongPicker = true
+                    } label: {
+                        Label("添加歌曲", systemImage: "plus")
+                    }
+                    .disabled(isLoading || isMutatingPlaylist)
                 }
-                .disabled(isLoading)
             }
         }
         .task(id: loadRevision) { await load() }
@@ -273,6 +344,28 @@ struct PlaylistDetailView: View {
                 existingSongIDs: Set(songs.map(\.id))
             ) {
                 loadRevision &+= 1
+            }
+        }
+        .alert(
+            "从歌单移除歌曲？",
+            isPresented: Binding(
+                get: { pendingSongRemoval != nil },
+                set: { isPresented in
+                    if !isPresented { pendingSongRemoval = nil }
+                }
+            )
+        ) {
+            Button("移除", role: .destructive) {
+                guard let removal = pendingSongRemoval else { return }
+                pendingSongRemoval = nil
+                Task { await removeSong(removal) }
+            }
+            Button("取消", role: .cancel) {
+                pendingSongRemoval = nil
+            }
+        } message: {
+            if let removal = pendingSongRemoval {
+                Text("将从「\(playlist.name)」中移除「\(removal.song.title)」，不会删除服务器上的音频文件。")
             }
         }
         .alert(
@@ -360,16 +453,23 @@ struct PlaylistDetailView: View {
         isLoading ? max(songs.count, playlist.songCount) : songs.count
     }
 
-    private func removeSong(at index: Int) async {
-        guard songs.indices.contains(index), updatingSongIndex == nil else {
+    private func removeSong(_ removal: PendingPlaylistSongRemoval) async {
+        guard songs.indices.contains(removal.index),
+              songs[removal.index].id == removal.song.id,
+              updatingSongIndex == nil,
+              !isMutatingPlaylist else {
             return
         }
-        updatingSongIndex = index
-        defer { updatingSongIndex = nil }
+        updatingSongIndex = removal.index
+        isMutatingPlaylist = true
+        defer {
+            updatingSongIndex = nil
+            isMutatingPlaylist = false
+        }
         do {
             try await client.updatePlaylist(
                 id: playlist.id,
-                songIndicesToRemove: [index]
+                songIndicesToRemove: [removal.index]
             )
             try Task.checkCancellation()
             loadRevision &+= 1
@@ -377,6 +477,75 @@ struct PlaylistDetailView: View {
             return
         } catch {
             operationErrorMessage = "移除失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func requestDeleteSongs(at offsets: IndexSet) {
+        guard let index = offsets.first,
+              songs.indices.contains(index),
+              !isMutatingPlaylist else {
+            return
+        }
+        pendingSongRemoval = PendingPlaylistSongRemoval(
+            index: index,
+            song: songs[index]
+        )
+    }
+
+    private func moveSongs(from source: IndexSet, to destination: Int) {
+        guard !isMutatingPlaylist else { return }
+        var updated = songs
+        updated.move(fromOffsets: source, toOffset: destination)
+        commitReorder(to: updated)
+    }
+
+    private func applySort(_ kind: PlaylistSongSortOption) {
+        guard !isMutatingPlaylist, songs.count >= 2 else { return }
+        let updated: [SubsonicSong]
+        switch kind {
+        case .title:
+            updated = songs.sorted {
+                let cmp = $0.title.localizedStandardCompare($1.title)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return $0.artist.localizedStandardCompare($1.artist) == .orderedAscending
+            }
+        case .artist:
+            updated = songs.sorted {
+                let cmp = $0.artist.localizedStandardCompare($1.artist)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case .album:
+            updated = songs.sorted {
+                let cmp = $0.album.localizedStandardCompare($1.album)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case .reverse:
+            updated = Array(songs.reversed())
+        }
+        commitReorder(to: updated)
+    }
+
+    private func commitReorder(to updatedSongs: [SubsonicSong]) {
+        guard updatedSongs.map(\.id) != songs.map(\.id) else { return }
+        let previousSongs = songs
+        songs = updatedSongs
+        isMutatingPlaylist = true
+        Task {
+            defer { isMutatingPlaylist = false }
+            do {
+                try await client.reorderPlaylist(
+                    id: playlist.id,
+                    name: playlist.name,
+                    songIDs: updatedSongs.map(\.id)
+                )
+            } catch is CancellationError {
+                songs = previousSongs
+            } catch {
+                songs = previousSongs
+                operationErrorMessage = "排序保存失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -438,6 +607,19 @@ struct PlaylistDetailView: View {
         }
         return values.isEmpty ? "音频" : values.joined(separator: " · ")
     }
+}
+
+private struct PendingPlaylistSongRemoval: Identifiable {
+    let id = UUID()
+    let index: Int
+    let song: SubsonicSong
+}
+
+private enum PlaylistSongSortOption {
+    case title
+    case artist
+    case album
+    case reverse
 }
 
 struct PlaylistEditorView: View {

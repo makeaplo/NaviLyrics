@@ -23,7 +23,7 @@ nonisolated struct SubsonicArtist: Identifiable, Hashable, Sendable {
     let albumCount: Int
 }
 
-nonisolated struct SubsonicSong: Identifiable, Hashable, Sendable {
+nonisolated struct SubsonicSong: Identifiable, Hashable, Sendable, Codable {
     let id: String
     let title: String
     let artist: String
@@ -84,7 +84,7 @@ nonisolated struct SubsonicSearchResults: Sendable {
     }
 }
 
-enum SubsonicLyricsResult {
+nonisolated enum SubsonicLyricsResult: Sendable {
     case structured([SubsonicStructuredLyrics])
     case text(String)
 }
@@ -528,6 +528,70 @@ struct SubsonicClient: Sendable {
         )
     }
 
+    /// 使用 OpenSubsonic / Subsonic 的 `createPlaylist(playlistId:songId:)` 原子更新歌单曲目顺序。
+    /// 当曲目较多且服务端声明支持 `formPost` 扩展（或 GET 返回 HTTP 414）时，自动改用表单 POST。
+    func reorderPlaylist(
+        id: String,
+        name: String,
+        songIDs: [String]
+    ) async throws {
+        if let demoState {
+            guard demoState.playlists.contains(where: { $0.id == id }) else { return }
+            let currentSongs = demoState.playlistSongs[id] ?? []
+            var lookup: [String: SubsonicSong] = [:]
+            for song in demoState.allSongs {
+                lookup[song.id] = song
+            }
+            for song in currentSongs {
+                lookup[song.id] = song
+            }
+            demoState.playlistSongs[id] = songIDs.compactMap { lookup[$0] }
+            demoState.refreshPlaylist(id)
+            return
+        }
+        let params = [
+            "playlistId": id,
+            "name": name,
+        ]
+        let songItems = songIDs.map {
+            URLQueryItem(name: "songId", value: $0)
+        }
+        let useFormPost: Bool
+        if songIDs.count > 50 {
+            useFormPost = await supportsFormPost()
+        } else {
+            useFormPost = false
+        }
+        do {
+            _ = try await request(
+                "createPlaylist",
+                params: params,
+                additionalItems: songItems,
+                useFormPost: useFormPost
+            )
+        } catch SubsonicError.http(statusCode: 414) where !useFormPost {
+            _ = try await request(
+                "createPlaylist",
+                params: params,
+                additionalItems: songItems,
+                useFormPost: true
+            )
+        }
+    }
+
+    /// 探测服务端是否声明支持 OpenSubsonic `formPost` 扩展。
+    func supportsFormPost() async -> Bool {
+        if demoState != nil { return true }
+        do {
+            let resp = try await request("getOpenSubsonicExtensions", params: [:])
+            return resp.openSubsonicExtensions?.contains {
+                $0.name.caseInsensitiveCompare("formPost") == .orderedSame
+            } ?? false
+        } catch {
+            return false
+        }
+    }
+
     /// 删除播放列表。
     func deletePlaylist(id: String) async throws {
         if let demoState {
@@ -547,6 +611,62 @@ struct SubsonicClient: Sendable {
         )
         let songs = resp.album?.song ?? []
         return songs.map(makeSong(from:))
+    }
+
+    /// 优先通过 OpenSubsonic / Navidrome 的 `search3(query: "")` 批量分页拉取全库歌曲，
+    /// 将 N+1 专辑请求压缩为 O(歌曲总数 / pageSize) 次请求。
+    /// 若服务端不支持空查询或首屏返回空，返回 `nil` 供调用方回退到按专辑聚合。
+    func bulkLibrarySongs(
+        pageSize: Int = 500,
+        onProgress: @MainActor (Int) -> Void = { _ in }
+    ) async throws -> [SubsonicSong]? {
+        if let demoState { return demoState.allSongs }
+        let safePageSize = min(max(pageSize, 1), 500)
+        var songs: [SubsonicSong] = []
+        var seenIDs: Set<String> = []
+        var offset = 0
+
+        while true {
+            try Task.checkCancellation()
+            let resp: SubsonicResponse
+            do {
+                resp = try await request(
+                    "search3",
+                    params: [
+                        "query": "",
+                        "songCount": "\(safePageSize)",
+                        "albumCount": "0",
+                        "artistCount": "0",
+                        "songOffset": "\(offset)",
+                    ]
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Only fall back when the very first probe fails (server rejects empty query).
+                // Mid-pagination network failures must propagate so we never return a partial snapshot.
+                if offset == 0 {
+                    return nil
+                }
+                throw error
+            }
+            try Task.checkCancellation()
+            let page = (resp.searchResult3?.song ?? []).map(makeSong(from:))
+            if page.isEmpty {
+                return offset == 0 ? nil : songs
+            }
+            let additions = page.filter { seenIDs.insert($0.id).inserted }
+            if additions.isEmpty {
+                if offset == 0 { return nil }
+                throw SubsonicError.paginationStalled
+            }
+            songs.append(contentsOf: additions)
+            onProgress(songs.count)
+            if page.count < safePageSize {
+                return songs
+            }
+            offset += page.count
+        }
     }
 
     /// Loads the songs needed by local recommendation scoring.
@@ -862,23 +982,39 @@ struct SubsonicClient: Sendable {
     private func request(
         _ method: String,
         params: [String: String],
-        additionalItems: [URLQueryItem] = []
+        additionalItems: [URLQueryItem] = [],
+        useFormPost: Bool = false
     ) async throws -> SubsonicResponse {
-        guard var comps = URLComponents(
-            url: baseURL.appendingPathComponent("rest/\(method).view"),
-            resolvingAgainstBaseURL: false
-        ) else {
-            throw SubsonicError.invalidURL
-        }
+        let endpointURL = baseURL.appendingPathComponent("rest/\(method).view")
         var items = makeAuthItems()
         items.append(contentsOf: params.map { URLQueryItem(name: $0.key, value: $0.value) })
         items.append(contentsOf: additionalItems)
-        comps.queryItems = items
 
-        guard let url = comps.url else {
-            throw SubsonicError.invalidURL
+        var req: URLRequest
+        if useFormPost {
+            var bodyComponents = URLComponents()
+            bodyComponents.queryItems = items
+            let formBody = bodyComponents.percentEncodedQuery ?? ""
+            req = URLRequest(url: endpointURL)
+            req.httpMethod = "POST"
+            req.setValue(
+                "application/x-www-form-urlencoded; charset=utf-8",
+                forHTTPHeaderField: "Content-Type"
+            )
+            req.httpBody = Data(formBody.utf8)
+        } else {
+            guard var comps = URLComponents(
+                url: endpointURL,
+                resolvingAgainstBaseURL: false
+            ) else {
+                throw SubsonicError.invalidURL
+            }
+            comps.queryItems = items
+            guard let url = comps.url else {
+                throw SubsonicError.invalidURL
+            }
+            req = URLRequest(url: url)
         }
-        var req = URLRequest(url: url)
         req.timeoutInterval = 20
 
         let (data, resp) = try await transport.data(for: req)
@@ -997,7 +1133,13 @@ nonisolated struct SubsonicResponse: Decodable, Sendable {
     let starred2: Starred2?
     let lyrics: LyricWrapper?
     let lyricsList: LyricsList?
+    let openSubsonicExtensions: [OpenSubsonicExtension]?
     let error: SubsonicAPIError?
+}
+
+nonisolated struct OpenSubsonicExtension: Decodable, Sendable {
+    let name: String
+    let versions: [Int]?
 }
 
 nonisolated struct SubsonicAPIError: Decodable, Sendable {
