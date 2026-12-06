@@ -39,7 +39,6 @@ struct RootView: View {
     @Environment(PersonalizedRecommendationCache.self)
     private var recommendationCache
     @Environment(LibrarySongCatalogStore.self) private var catalog
-    @Environment(LiveActivityManager.self) private var liveActivity
     @State private var isPlayerPresented = false
     @State private var navigationPath = NavigationPath()
     @State private var selectedTab: MainTab = .library
@@ -71,7 +70,6 @@ struct RootView: View {
             Text(favorites.errorMessage ?? "请稍后重试。")
         }
         .task {
-            await liveActivity.cleanupOrphanedActivities()
             guard session.status == .checking else { return }
             await session.restore(using: settings)
         }
@@ -85,30 +83,6 @@ struct RootView: View {
             withAnimation(playerPresentationAnimation(for: true)) {
                 isPlayerPresented = true
             }
-        }
-        .onChange(of: player.currentSong?.id) { _, _ in
-            liveActivity.sync(player: player, session: session, settings: settings)
-        }
-        .onChange(of: player.isPlaying) { _, _ in
-            liveActivity.syncUrgent(player: player, session: session, settings: settings)
-        }
-        .onChange(of: player.seekRevision) { _, _ in
-            liveActivity.syncUrgent(player: player, session: session, settings: settings)
-        }
-        .onChange(of: player.progress) { _, _ in
-            liveActivity.sync(player: player, session: session, settings: settings)
-        }
-        .onChange(of: player.duration) { _, _ in
-            liveActivity.syncUrgent(player: player, session: session, settings: settings)
-        }
-        .onChange(of: player.nextSong?.id) { _, _ in
-            liveActivity.sync(player: player, session: session, settings: settings)
-        }
-        .onChange(of: settings.liveActivityEnabled) { _, _ in
-            liveActivity.syncUrgent(player: player, session: session, settings: settings)
-        }
-        .onChange(of: settings.lyricsTranslationEnabled) { _, _ in
-            liveActivity.syncUrgent(player: player, session: session, settings: settings)
         }
         .onChange(of: session.status) { _, status in
             if status == .connected {
@@ -129,7 +103,6 @@ struct RootView: View {
                 }
             } else {
                 player.reset()
-                liveActivity.endActivity()
                 ArtworkImageRepository.shared.removeAll()
                 ArtworkPaletteCache.shared.removeAll()
                 NaviLyricsStore.clearSharedCache()
@@ -406,7 +379,7 @@ private struct MiniPlayerBar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
+            HStack(spacing: 8) {
                 Button(action: onOpenPlayer) {
                     HStack(spacing: 10) {
                         LibraryArtwork(
@@ -423,6 +396,7 @@ private struct MiniPlayerBar: View {
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.9)
                             Text(player.playbackErrorMessage != nil
                                  ? "播放失败 · 点按重试"
                                  : (player.isRestoringPlayback ? "正在恢复播放位置…"
@@ -430,51 +404,55 @@ private struct MiniPlayerBar: View {
                                 .font(.caption)
                                 .foregroundStyle(player.playbackErrorMessage == nil ? Color.secondary : .orange)
                                 .lineLimit(1)
+                                .minimumScaleFactor(0.9)
                         }
-                        Spacer(minLength: 0)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .offset(x: swipeOffset)
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                .layoutPriority(1)
                 .accessibilityLabel("正在播放：\(player.currentSong?.title ?? "")")
                 .accessibilityHint("打开全屏播放器；左右轻滑可切歌")
 
-                Button {
-                    toggleHapticTrigger &+= 1
-                    if player.playbackErrorMessage != nil { player.retryPlayback() }
-                    else { player.togglePlayPause() }
-                } label: {
-                    ZStack {
-                        Image(
-                            systemName: player.playbackErrorMessage != nil ? "arrow.clockwise"
-                                : (player.isPlaying ? "pause.fill" : "play.fill")
-                        )
-                        if player.isBuffering || (player.isRestoringPlayback && player.playbackErrorMessage == nil) {
-                            ProgressView()
-                                .controlSize(.small)
-                                .background(.regularMaterial, in: Circle())
+                HStack(spacing: 2) {
+                    Button {
+                        toggleHapticTrigger &+= 1
+                        if player.playbackErrorMessage != nil { player.retryPlayback() }
+                        else { player.togglePlayPause() }
+                    } label: {
+                        ZStack {
+                            Image(
+                                systemName: player.playbackErrorMessage != nil ? "arrow.clockwise"
+                                    : (player.isPlaying ? "pause.fill" : "play.fill")
+                            )
+                            if player.isBuffering || (player.isRestoringPlayback && player.playbackErrorMessage == nil) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .background(.regularMaterial, in: Circle())
+                            }
                         }
+                        .frame(width: 36, height: 36)
                     }
-                    .frame(width: 40, height: 40)
-                }
-                .buttonStyle(.plain)
-                .disabled(!player.canTogglePlayback && player.playbackErrorMessage == nil)
-                .accessibilityLabel(player.playbackErrorMessage != nil ? "重试播放" : (player.isPlaying ? "暂停" : "播放"))
+                    .buttonStyle(.plain)
+                    .disabled(!player.canTogglePlayback && player.playbackErrorMessage == nil)
+                    .accessibilityLabel(player.playbackErrorMessage != nil ? "重试播放" : (player.isPlaying ? "暂停" : "播放"))
 
-                Button {
-                    skipHapticTrigger &+= 1
-                    player.playNext()
-                } label: {
-                    Image(systemName: "forward.end.fill")
-                        .frame(width: 40, height: 40)
+                    Button {
+                        skipHapticTrigger &+= 1
+                        player.playNext()
+                    } label: {
+                        Image(systemName: "forward.end.fill")
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!player.canPlayNext)
+                    .accessibilityLabel("下一首")
                 }
-                .buttonStyle(.plain)
-                .disabled(!player.canPlayNext)
-                .accessibilityLabel("下一首")
             }
             .padding(.leading, 10)
-            .padding(.trailing, 8)
+            .padding(.trailing, 6)
             .padding(.vertical, 8)
 
             ProgressView(

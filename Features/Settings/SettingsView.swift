@@ -12,6 +12,8 @@ struct SettingsView: View {
     @State private var showSignOutConfirmation = false
     @State private var showResetConfirmation = false
     @State private var showHistoryClearConfirmation = false
+    @State private var showLyricsCacheClearConfirmation = false
+    @State private var cachedLyricsCount = 0
 
     var body: some View {
         @Bindable var settings = settings
@@ -96,6 +98,32 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    Toggle(
+                        "无歌词时自动匹配在线歌词 (LRCLIB)",
+                        isOn: $settings.onlineLyricsFallbackEnabled
+                    )
+
+                    if !session.isDemoMode, session.client != nil {
+                        Button {
+                            showLyricsCacheClearConfirmation = true
+                        } label: {
+                            HStack {
+                                Text("清除本机歌词缓存")
+                                    .foregroundStyle(cachedLyricsCount > 0 ? .red : .secondary)
+                                Spacer()
+                                Text("\(cachedLyricsCount) 首")
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(cachedLyricsCount == 0)
+                    }
+                } header: {
+                    Text("歌词来源与缓存")
+                } footer: {
+                    Text("优先读取本机缓存与 Navidrome 服务器歌词；服务器暂无歌词时自动查询公开的 LRCLIB 歌词库并回写到本机缓存。Navidrome API 暂不支持直接写回服务器，可在播放页「…」菜单中导出 .lrc 文件。")
+                }
+
+                Section {
                     timingSlider(
                         title: "逐行歌词",
                         value: $settings.effectiveLyricsAdvanceTime
@@ -156,17 +184,6 @@ struct SettingsView: View {
                 }
 
                 Section {
-                    Toggle(
-                        "灵动岛与锁屏实时歌词",
-                        isOn: $settings.liveActivityEnabled
-                    )
-                } header: {
-                    Text("灵动岛与实时活动")
-                } footer: {
-                    Text("播放时在 iPhone 灵动岛与锁屏实时活动卡片显示当前歌词、进度与播放控制。可在系统「设置 → NaviLyrics → 实时活动」中管理权限。")
-                }
-
-                Section {
                     Button("恢复默认歌词设置") {
                         showResetConfirmation = true
                     }
@@ -181,6 +198,24 @@ struct SettingsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
+            }
+            .onAppear {
+                refreshCachedLyricsCount()
+            }
+            .confirmationDialog(
+                "清除本机歌词缓存？",
+                isPresented: $showLyricsCacheClearConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("清除缓存", role: .destructive) {
+                    if let client = session.client {
+                        NaviLyricsStore.clearDiskCache(for: client)
+                    }
+                    refreshCachedLyricsCount()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将清除当前音乐库在本机保存的歌词缓存（含已缓存的 LRCLIB 歌词），下次播放时会重新获取。")
             }
             .confirmationDialog(
                 "恢复默认歌词设置？",
@@ -201,6 +236,9 @@ struct SettingsView: View {
                     session.isDemoMode ? "退出演示" : "退出并清除账号",
                     role: .destructive
                 ) {
+                    if let client = session.client, !session.isDemoMode {
+                        NaviLyricsStore.clearDiskCache(for: client)
+                    }
                     history.clearCurrentServerHistory()
                     behavior.clearCurrentServerBehavior()
                     recommendationCache.clearCurrentAccount()
@@ -327,5 +365,14 @@ struct SettingsView: View {
                     : "更换连接会返回登录页并保留当前内容供修改；退出登录会清除账号与播放记录。"
             )
         }
+    }
+
+    private func refreshCachedLyricsCount() {
+        guard let client = session.client, !session.isDemoMode else {
+            cachedLyricsCount = 0
+            return
+        }
+        let accountKey = NaviLyricsStore.accountCacheKey(for: client)
+        cachedLyricsCount = LyricsDiskCache.shared.cachedCount(accountKey: accountKey)
     }
 }

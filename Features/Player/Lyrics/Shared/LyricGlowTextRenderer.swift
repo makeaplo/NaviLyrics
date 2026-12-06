@@ -1,6 +1,6 @@
 import SwiftUI
 
-struct LyricTimingTextAttribute: TextAttribute, Hashable, Sendable {
+nonisolated struct LyricTimingTextAttribute: TextAttribute, Hashable, Sendable {
     let startTime: TimeInterval
     let endTime: TimeInterval
     let syllableStartTime: TimeInterval
@@ -21,7 +21,7 @@ struct LyricTimingTextAttribute: TextAttribute, Hashable, Sendable {
 /// envelope: every glyph expands around its own center, blooms, then settles
 /// while the following glyphs enter the same animation. Glow and text stay
 /// composited through all transforms.
-struct LyricGlowTextRenderer: TextRenderer {
+nonisolated struct LyricGlowTextRenderer: TextRenderer {
     struct Style: Equatable, Sendable {
         let glowRadius: CGFloat
         let glowOpacity: Double
@@ -646,7 +646,7 @@ struct LyricGlowTextRenderer: TextRenderer {
     }
 }
 
-private extension LyricGlowTextRenderer {
+private nonisolated extension LyricGlowTextRenderer {
     struct TimedRun {
         let timing: LyricTimingTextAttribute
         let bounds: CGRect

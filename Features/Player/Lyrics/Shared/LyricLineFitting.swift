@@ -1,6 +1,6 @@
 import SwiftUI
 
-enum LyricLineFitting {
+nonisolated enum LyricLineFitting {
     static func validWidth(_ width: CGFloat?) -> CGFloat? {
         guard let width, width.isFinite, width > 0 else {
             return nil

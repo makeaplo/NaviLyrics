@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-struct LyricRubyPlacementTextAttribute:
+nonisolated struct LyricRubyPlacementTextAttribute:
     TextAttribute,
     Hashable,
     Sendable

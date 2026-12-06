@@ -87,13 +87,6 @@ echo "========== 添加 LiveContainer 可重签的 ad-hoc 签名 =========="
 
 mkdir -p "$STAGING/Payload"
 ditto --norsrc "$APP_PATH" "$STAGING/Payload/$APP_NAME.app"
-if [[ -d "$STAGING/Payload/$APP_NAME.app/PlugIns" ]]; then
-  for plugin in "$STAGING/Payload/$APP_NAME.app/PlugIns"/*.appex; do
-    if [[ -d "$plugin" ]]; then
-      codesign --force --sign - --timestamp=none "$plugin"
-    fi
-  done
-fi
 codesign --force --sign - --timestamp=none "$STAGING/Payload/$APP_NAME.app"
 codesign --verify --deep --strict "$STAGING/Payload/$APP_NAME.app"
 

@@ -187,12 +187,15 @@ final class AppSettings {
             )
         }
     }
-    var liveActivityEnabled: Bool = true {
+    var onlineLyricsFallbackEnabled: Bool = true {
         didSet {
             defaults.set(
-                liveActivityEnabled,
-                forKey: "liveActivity.enabled"
+                onlineLyricsFallbackEnabled,
+                forKey: "lyrics.onlineFallbackEnabled"
             )
+            if oldValue != onlineLyricsFallbackEnabled {
+                NaviLyricsStore.clearSharedCache()
+            }
         }
     }
 
@@ -297,6 +300,7 @@ final class AppSettings {
         lyricsLongPressToShare = false
         lyricsInterludeCountdownEnabled = true
         lyricsHighFrameRateEnabled = true
+        onlineLyricsFallbackEnabled = true
     }
 
     /// 逐字歌词和普通逐行歌词可以分别调节提前量。
@@ -376,8 +380,8 @@ final class AppSettings {
             into: &lyricsHighFrameRateEnabled
         )
         loadBoolean(
-            "liveActivity.enabled",
-            into: &liveActivityEnabled
+            "lyrics.onlineFallbackEnabled",
+            into: &onlineLyricsFallbackEnabled
         )
         if let rawValue = defaults.string(
             forKey: "lyrics.translationDisplayMode"

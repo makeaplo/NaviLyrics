@@ -175,6 +175,64 @@ final class PlayerRegressionTests: XCTestCase {
         XCTAssertEqual(defaults.data(forKey: key), seed)
     }
 
+    @MainActor
+    func testSingleSongQueueFinishesWithoutStuckBufferingAndReplaysCleanlyFromZero() async throws {
+        let suite = "PlayerSingleSongFinish.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let audioURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("navilyrics-short-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: audioURL) }
+        try writeShortSilentAudio(to: audioURL, frameCount: 3_200) // ~0.4s at 8kHz
+
+        let player = PlayerStore(defaults: defaults)
+        defer { player.reset() }
+        player.setRepeatMode(.off)
+
+        let track = NowPlayingSong(
+            id: "single-track",
+            title: "Short Track",
+            artist: "Artist",
+            album: "Album",
+            duration: 0.4,
+            streamURL: audioURL,
+            artworkURL: nil
+        )
+        player.load(queue: [track], startingAt: 0, autoplay: true)
+
+        // Wait until the single track plays to end and pauses cleanly.
+        for _ in 0..<400 where player.isPlaying {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertFalse(player.isBuffering)
+
+        // Pressing play again must reload cleanly from 0:00 without getting stuck buffering.
+        player.play()
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(player.progress, 0, accuracy: 0.2)
+    }
+
+    @MainActor private func writeShortSilentAudio(
+        to url: URL,
+        frameCount: AVAudioFrameCount
+    ) throws {
+        let file = try AVAudioFile(forWriting: url, settings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 8_000,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+        ])
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: frameCount))
+        buffer.frameLength = frameCount
+        buffer.floatChannelData?[0].initialize(repeating: 0, count: Int(frameCount))
+        try file.write(from: buffer)
+    }
+
     @MainActor private func writeSilentAudio(to url: URL) throws {
         let file = try AVAudioFile(forWriting: url, settings: [
             AVFormatIDKey: kAudioFormatLinearPCM,

@@ -548,7 +548,7 @@ struct AlbumRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(album.title)
                     .font(.body)
-                    .lineLimit(1)
+                    .lineLimit(2)
                 Text(album.artist.isEmpty ? "未知歌手" : album.artist)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -575,7 +575,7 @@ struct ArtistRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(artist.name)
                     .font(.body)
-                    .lineLimit(1)
+                    .lineLimit(2)
                 Text("\(artist.albumCount) 张专辑")
                     .font(.caption)
                     .foregroundStyle(.secondary)

@@ -9,14 +9,13 @@ struct PlayerView: View {
     @Environment(FavoritesStore.self) private var favorites
     @Environment(\.colorScheme) private var colorScheme
     @State private var lyricsStore: NaviLyricsStore?
-    @State private var currentTime: TimeInterval = 0
     @State private var highlightedLyricID: LyricLine.ID?
-    @State private var isScrubbing = false
-    @State private var scrubTime: TimeInterval = 0
     @State private var lyricsReloadRevision = 0
     @State private var handledLyricsReloadRevision = 0
     @State private var showQueue = false
+    @State private var showMoreActions = false
     @State private var showPlaylistPicker = false
+    @State private var exportedLRCURL: IdentifiableURL?
     @State private var favoriteHapticTrigger = 0
     @State private var transportHapticTrigger = 0
     @State private var modeHapticTrigger = 0
@@ -48,18 +47,10 @@ struct PlayerView: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .clipped()
-            .onChange(of: player.progress, initial: true) { _, time in
-                guard !isScrubbing else { return }
-                currentTime = time
-                updateHighlight(at: time)
-            }
             .onChange(
                 of: player.currentSong?.id,
                 initial: true
             ) { _, _ in
-                isScrubbing = false
-                currentTime = player.progress
-                scrubTime = player.progress
                 highlightedLyricID = nil
             }
         }
@@ -73,9 +64,77 @@ struct PlayerView: View {
         .onChange(of: player.nextSong?.id, initial: true) { _, _ in
             prefetchNextLyrics()
         }
+        .alert(
+            "在线歌词提示",
+            isPresented: Binding(
+                get: { lyricsStore?.onlineFetchNotice != nil },
+                set: { isPresented in
+                    if !isPresented {
+                        lyricsStore?.dismissOnlineFetchNotice()
+                    }
+                }
+            )
+        ) {
+            Button("好", role: .cancel) {
+                lyricsStore?.dismissOnlineFetchNotice()
+            }
+        } message: {
+            Text(lyricsStore?.onlineFetchNotice ?? "")
+        }
         .sheet(isPresented: $showQueue) {
             PlayerQueueView()
                 .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showMoreActions) {
+            if let song = player.currentSong {
+                PlayerMoreActionsSheet(
+                    song: song,
+                    lyricsHeader: lyricsMenuHeader,
+                    canOpenAlbum: matchingAlbumForCurrentSong != nil && onOpenAlbum != nil,
+                    canOpenQueue: !player.queue.isEmpty,
+                    canFetchOnlineLyrics: !session.isDemoMode,
+                    isFetchingOnlineLyrics: lyricsStore?.isFetchingOnlineLyrics == true,
+                    canExportLRC: !(lyricsStore?.exportableLRC?.isEmpty ?? true),
+                    onAddToPlaylist: {
+                        showMoreActions = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            showPlaylistPicker = true
+                        }
+                    },
+                    onOpenAlbum: {
+                        showMoreActions = false
+                        if let album = matchingAlbumForCurrentSong {
+                            onOpenAlbum?(album)
+                        }
+                    },
+                    onOpenQueue: {
+                        showMoreActions = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            showQueue = true
+                        }
+                    },
+                    onFetchOnlineLyrics: {
+                        showMoreActions = false
+                        fetchOnlineLyricsManually()
+                    },
+                    onExportLRC: {
+                        showMoreActions = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            exportCurrentLRC(for: song)
+                        }
+                    },
+                    onReloadServerLyrics: {
+                        showMoreActions = false
+                        lyricsReloadRevision &+= 1
+                    }
+                )
+            }
+        }
+        .sheet(item: $exportedLRCURL) { item in
+            ShareSheet(activityItems: [item.url])
         }
         .sheet(isPresented: $showPlaylistPicker) {
             if let client = session.client,
@@ -96,10 +155,10 @@ struct PlayerView: View {
     // MARK: 歌曲信息
 
     private var songInfo: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
             LibraryArtwork(
                 url: player.currentSong?.artworkURL,
-                size: 54
+                size: 50
             )
             .matchedGeometryEffect(
                 id: NowPlayingAnimation.artworkID,
@@ -115,10 +174,12 @@ struct PlayerView: View {
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.9)
             }
-            Spacer(minLength: 4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
 
-            HStack(spacing: 2) {
+            HStack(spacing: 0) {
                 if let song = player.currentSong, session.client != nil {
                     Button {
                         favoriteHapticTrigger &+= 1
@@ -135,39 +196,19 @@ struct PlayerView: View {
                                     .symbolEffect(.bounce, value: isCurrentSongFavorite)
                             }
                         }
-                        .frame(width: 36, height: 36)
+                        .frame(width: 34, height: 34)
                     }
                     .buttonStyle(.plain)
                     .disabled(favorites.isUpdating(songID: song.id))
                     .accessibilityLabel(isCurrentSongFavorite ? "取消收藏" : "收藏歌曲")
 
-                    Menu {
-                        Button {
-                            showPlaylistPicker = true
-                        } label: {
-                            Label("加入播放列表", systemImage: "text.badge.plus")
-                        }
-
-                        if let album = matchingAlbumForCurrentSong,
-                           let onOpenAlbum {
-                            Button {
-                                onOpenAlbum(album)
-                            } label: {
-                                Label("查看所属专辑", systemImage: "square.stack")
-                            }
-                        }
-
-                        Button {
-                            showQueue = true
-                        } label: {
-                            Label("播放队列", systemImage: "list.bullet")
-                        }
-                        .disabled(player.queue.isEmpty)
+                    Button {
+                        showMoreActions = true
                     } label: {
                         Image(systemName: "ellipsis.circle.fill")
                             .font(.title3)
                             .symbolRenderingMode(.hierarchical)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 34, height: 34)
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("更多操作")
@@ -178,7 +219,7 @@ struct PlayerView: View {
                 } label: {
                     Image(systemName: "list.bullet")
                         .font(.title3)
-                        .frame(width: 36, height: 36)
+                        .frame(width: 34, height: 34)
                 }
                 .buttonStyle(.plain)
                 .disabled(player.queue.isEmpty)
@@ -187,6 +228,15 @@ struct PlayerView: View {
         }
         .padding(.top, 18)
         .padding(.bottom, 10)
+    }
+
+    private var lyricsMenuHeader: String {
+        guard let store = lyricsStore,
+              let origin = store.lyricsOrigin else {
+            return "歌词"
+        }
+        let cacheTag = store.loadedFromLocalCache ? " · 本机缓存" : ""
+        return "歌词来源：\(origin.displayLabel)\(cacheTag)"
     }
 
     private var isCurrentSongFavorite: Bool {
@@ -237,16 +287,28 @@ struct PlayerView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let lyricsStore {
             Group {
-                if lyricsStore.isLoading {
-                    ProgressView("正在载入歌词…")
+                if lyricsStore.isLoading || (lyricsStore.isFetchingOnlineLyrics && lyricsStore.lyrics.isEmpty) {
+                    ProgressView(
+                        lyricsStore.isFetchingOnlineLyrics
+                            ? "正在匹配网络歌词…"
+                            : "正在载入歌词…"
+                    )
                 } else if lyricsStore.lyrics.isEmpty {
                     ContentUnavailableView {
                         Label("暂无歌词", systemImage: "quote.bubble")
                     } description: {
                         Text(lyricsStore.errorMessage ?? "当前歌曲暂无歌词")
                     } actions: {
-                        Button("重试") { lyricsReloadRevision &+= 1 }
-                            .buttonStyle(.bordered)
+                        HStack(spacing: 12) {
+                            Button("重试") { lyricsReloadRevision &+= 1 }
+                                .buttonStyle(.bordered)
+                            if !session.isDemoMode {
+                                Button("获取网络歌词") {
+                                    fetchOnlineLyricsManually()
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                        }
                     }
                 } else {
                     AppleMusicLyricsView(
@@ -294,49 +356,13 @@ struct PlayerView: View {
                     .foregroundStyle(.secondary)
             }
 
-            Slider(
-                value: progressBinding,
-                in: 0...max(player.duration, 1),
-                onEditingChanged: handleScrubbing
-            )
-            .tint(colorScheme == .dark ? .white : .accentColor)
-            .disabled(player.currentSong == nil || player.duration <= 0)
-            .accessibilityLabel("播放进度")
-            .accessibilityValue(timeString(displayedTime))
-
-            HStack {
-                Text(timeString(displayedTime))
-                Spacer(minLength: 8)
-                if let badge = player.currentSong?.audioQualityBadge {
-                    HStack(spacing: 4) {
-                        if badge.isLossless {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 9, weight: .bold))
-                        }
-                        Text(badge.label)
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(
-                                colorScheme == .dark
-                                    ? Color.white.opacity(0.14)
-                                    : Color.primary.opacity(0.08)
-                            )
-                    )
-                    .accessibilityLabel("音质：\(badge.label)")
+            PlayerProgressSection(
+                onTimeChanged: { time in
+                    updateHighlight(at: time)
+                },
+                onScrubReleased: {
+                    scrubReleaseHapticTrigger &+= 1
                 }
-                Spacer(minLength: 8)
-                Text(player.duration > 0 ? "−\(timeString(max(player.duration - displayedTime, 0)))" : "--:--")
-            }
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(
-                colorScheme == .dark
-                    ? Color.white.opacity(0.72)
-                    : Color.secondary
             )
 
             HStack(spacing: 0) {
@@ -452,37 +478,6 @@ struct PlayerView: View {
         .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 
-    private var progressBinding: Binding<TimeInterval> {
-        Binding(
-            get: { min(displayedTime, max(player.duration, 1)) },
-            set: { value in
-                scrubTime = value
-                if isScrubbing {
-                    currentTime = value
-                    updateHighlight(at: value)
-                }
-            }
-        )
-    }
-
-    private var displayedTime: TimeInterval {
-        isScrubbing ? scrubTime : currentTime
-    }
-
-    private func handleScrubbing(_ editing: Bool) {
-        if editing {
-            scrubTime = currentTime
-            isScrubbing = true
-        } else {
-            let target = scrubTime
-            isScrubbing = false
-            currentTime = target
-            scrubReleaseHapticTrigger &+= 1
-            player.seek(to: target)
-            updateHighlight(at: target)
-        }
-    }
-
     // MARK: 逻辑
 
     private var lyricsLoadRequest: LyricsLoadRequest {
@@ -506,9 +501,13 @@ struct PlayerView: View {
         let store: NaviLyricsStore
         if let existing = lyricsStore,
            existing.client.connectionID == client.connectionID {
+            existing.allowsExternalFallback = settings.onlineLyricsFallbackEnabled
             store = existing
         } else {
-            store = NaviLyricsStore(client: client)
+            store = NaviLyricsStore(
+                client: client,
+                allowsExternalFallback: settings.onlineLyricsFallbackEnabled
+            )
             lyricsStore = store
         }
         await store.load(for: song, forceReload: forceReload)
@@ -529,12 +528,57 @@ struct PlayerView: View {
         let store: NaviLyricsStore
         if let existing = lyricsStore,
            existing.client.connectionID == client.connectionID {
+            existing.allowsExternalFallback = settings.onlineLyricsFallbackEnabled
             store = existing
         } else {
-            store = NaviLyricsStore(client: client)
+            store = NaviLyricsStore(
+                client: client,
+                allowsExternalFallback: settings.onlineLyricsFallbackEnabled
+            )
             lyricsStore = store
         }
         store.prefetch(for: nextSong)
+    }
+
+    private func exportCurrentLRC(for song: NowPlayingSong) {
+        guard let lrcText = lyricsStore?.exportableLRC,
+              !lrcText.isEmpty else {
+            return
+        }
+        let fileName = LRCFormatter.suggestedFileName(for: song.title)
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent(fileName)
+        do {
+            try Data(lrcText.utf8).write(to: url, options: .atomic)
+            exportedLRCURL = IdentifiableURL(url: url)
+        } catch {
+            // Best-effort temporary file write for share sheet export.
+        }
+    }
+
+    private func fetchOnlineLyricsManually() {
+        guard let song = player.currentSong,
+              let client = session.client else {
+            return
+        }
+        let store: NaviLyricsStore
+        if let existing = lyricsStore,
+           existing.client.connectionID == client.connectionID {
+            existing.allowsExternalFallback = settings.onlineLyricsFallbackEnabled
+            store = existing
+        } else {
+            store = NaviLyricsStore(
+                client: client,
+                allowsExternalFallback: settings.onlineLyricsFallbackEnabled
+            )
+            lyricsStore = store
+        }
+        let songID = song.id
+        Task {
+            await store.loadFromOnlineLyrics(for: song)
+            guard player.currentSong?.id == songID else { return }
+            updateHighlight(at: player.estimatedProgress())
+        }
     }
 
     private func updateHighlight(at time: TimeInterval) {
@@ -542,12 +586,120 @@ struct PlayerView: View {
             highlightedLyricID = nil
             return
         }
+        let advance = settings.effectiveLyricsAdvanceTime(for: store.lyrics)
         let current = LyricPlaybackTimeline.position(
-            at: time,
+            at: max(time + advance, 0),
             in: store.lyrics
         ).highlightedLyricID
         if highlightedLyricID != current {
             highlightedLyricID = current
+        }
+    }
+}
+
+/// Isolated progress bar + timestamps so 4Hz `player.progress` ticks do not
+/// re-evaluate the parent `PlayerView`, `DynamicArtworkBackground`, or `AppleMusicLyricsView`.
+private struct PlayerProgressSection: View {
+    @Environment(PlayerStore.self) private var player
+    @Environment(\.colorScheme) private var colorScheme
+    let onTimeChanged: (TimeInterval) -> Void
+    let onScrubReleased: () -> Void
+    @State private var currentTime: TimeInterval = 0
+    @State private var isScrubbing = false
+    @State private var scrubTime: TimeInterval = 0
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Slider(
+                value: progressBinding,
+                in: 0...max(player.duration, 1),
+                onEditingChanged: handleScrubbing
+            )
+            .tint(colorScheme == .dark ? .white : .accentColor)
+            .disabled(player.currentSong == nil || player.duration <= 0)
+            .accessibilityLabel("播放进度")
+            .accessibilityValue(timeString(displayedTime))
+
+            HStack {
+                Text(timeString(displayedTime))
+                    .lineLimit(1)
+                    .fixedSize()
+                Spacer(minLength: 8)
+                if let badge = player.currentSong?.audioQualityBadge {
+                    HStack(spacing: 4) {
+                        if badge.isLossless {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        Text(badge.label)
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(
+                                colorScheme == .dark
+                                    ? Color.white.opacity(0.14)
+                                    : Color.primary.opacity(0.08)
+                            )
+                    )
+                    .accessibilityLabel("音质：\(badge.label)")
+                }
+                Spacer(minLength: 8)
+                Text(player.duration > 0 ? "−\(timeString(max(player.duration - displayedTime, 0)))" : "--:--")
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(
+                colorScheme == .dark
+                    ? Color.white.opacity(0.72)
+                    : Color.secondary
+            )
+        }
+        .onChange(of: player.progress, initial: true) { _, time in
+            guard !isScrubbing else { return }
+            currentTime = time
+            onTimeChanged(time)
+        }
+        .onChange(of: player.currentSong?.id, initial: true) { _, _ in
+            isScrubbing = false
+            currentTime = player.progress
+            scrubTime = player.progress
+        }
+    }
+
+    private var progressBinding: Binding<TimeInterval> {
+        Binding(
+            get: { min(displayedTime, max(player.duration, 1)) },
+            set: { value in
+                scrubTime = value
+                if isScrubbing {
+                    currentTime = value
+                    onTimeChanged(value)
+                }
+            }
+        )
+    }
+
+    private var displayedTime: TimeInterval {
+        isScrubbing ? scrubTime : currentTime
+    }
+
+    private func handleScrubbing(_ editing: Bool) {
+        if editing {
+            scrubTime = currentTime
+            isScrubbing = true
+        } else {
+            let target = scrubTime
+            isScrubbing = false
+            currentTime = target
+            onScrubReleased()
+            player.seek(to: target)
+            onTimeChanged(target)
         }
     }
 
@@ -901,5 +1053,105 @@ private struct SaveQueueAsPlaylistView: View {
         } catch {
             errorMessage = "保存失败：\(error.localizedDescription)"
         }
+    }
+}
+
+private struct IdentifiableURL: Identifiable {
+    let id = UUID()
+    let url: URL
+}
+
+/// Clean bottom sheet for player & lyrics actions — avoids iOS Liquid Glass floating Menu
+/// vibrancy text flickering over animated lyrics and gives every action a full unclipped line.
+private struct PlayerMoreActionsSheet: View {
+    let song: NowPlayingSong
+    let lyricsHeader: String
+    let canOpenAlbum: Bool
+    let canOpenQueue: Bool
+    let canFetchOnlineLyrics: Bool
+    let isFetchingOnlineLyrics: Bool
+    let canExportLRC: Bool
+    let onAddToPlaylist: () -> Void
+    let onOpenAlbum: () -> Void
+    let onOpenQueue: () -> Void
+    let onFetchOnlineLyrics: () -> Void
+    let onExportLRC: () -> Void
+    let onReloadServerLyrics: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 12) {
+                        LibraryArtwork(url: song.artworkURL, size: 46)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(song.title)
+                                .font(.headline)
+                                .lineLimit(2)
+                            Text([song.artist, song.album]
+                                .filter { !$0.isEmpty }
+                                .joined(separator: " · "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Section {
+                    Button(action: onAddToPlaylist) {
+                        Label("加入播放列表", systemImage: "text.badge.plus")
+                    }
+
+                    if canOpenAlbum {
+                        Button(action: onOpenAlbum) {
+                            Label("查看所属专辑", systemImage: "square.stack")
+                        }
+                    }
+
+                    Button(action: onOpenQueue) {
+                        Label("播放队列", systemImage: "list.bullet")
+                    }
+                    .disabled(!canOpenQueue)
+                }
+
+                Section(lyricsHeader) {
+                    if canFetchOnlineLyrics {
+                        Button(action: onFetchOnlineLyrics) {
+                            Label(
+                                isFetchingOnlineLyrics
+                                    ? "正在获取网络歌词…"
+                                    : "获取网络歌词 (LRCLIB)",
+                                systemImage: "globe"
+                            )
+                        }
+                        .disabled(isFetchingOnlineLyrics)
+                    }
+
+                    if canExportLRC {
+                        Button(action: onExportLRC) {
+                            Label("导出 .lrc 歌词", systemImage: "square.and.arrow.up")
+                        }
+                    }
+
+                    Button(action: onReloadServerLyrics) {
+                        Label("重新加载服务器歌词", systemImage: "arrow.clockwise")
+                    }
+                }
+            }
+            .listStyle(.insetGrouped)
+            .navigationTitle("更多操作")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }

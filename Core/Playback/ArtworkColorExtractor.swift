@@ -70,7 +70,7 @@ nonisolated enum ArtworkColorExtractor {
     private static let sampleSize = 24
 
     static func fallback(seed: String) -> ArtworkPalette {
-        let baseHue = NaviLyricsLiveActivityFormatting.accentHue(seed: seed.isEmpty ? "NaviLyrics" : seed)
+        let baseHue = deterministicHue(seed: seed.isEmpty ? "NaviLyrics" : seed)
         func rgb(hueOffset: Double, sat: Double, bright: Double) -> ArtworkRGB {
             let hue = (baseHue + hueOffset).truncatingRemainder(dividingBy: 1)
             let uiColor = UIColor(hue: hue, saturation: sat, brightness: bright, alpha: 1)
@@ -84,6 +84,15 @@ nonisolated enum ArtworkColorExtractor {
             bottomLeading: rgb(hueOffset: 0.93, sat: 0.58, bright: 0.52),
             bottomTrailing: rgb(hueOffset: 0.14, sat: 0.54, bright: 0.44)
         )
+    }
+
+    private static func deterministicHue(seed: String) -> Double {
+        var hash: UInt64 = 14_695_981_039_346_656_037
+        for byte in seed.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 1_099_511_628_211
+        }
+        return Double(hash % 360) / 360.0
     }
 
     /// Samples a tiny 24x24 RGBA bitmap off the main thread to extract 4 quadrant tones.

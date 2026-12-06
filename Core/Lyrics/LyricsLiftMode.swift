@@ -1,6 +1,6 @@
 import Foundation
 
-enum LyricsLiftMode: String, CaseIterable, Identifiable, Sendable {
+nonisolated enum LyricsLiftMode: String, CaseIterable, Identifiable, Sendable {
     case word
     case character
 

@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Draws pronunciation as a lightweight karaoke reveal. Ruby text deliberately
 /// omits blur, glow, lift, and scale so only the gray-to-white sweep animates.
-struct LyricRomanizationTextRenderer: TextRenderer {
+nonisolated struct LyricRomanizationTextRenderer: TextRenderer {
     var playbackTime: TimeInterval
     let unplayedOpacity: Double
     let trailingVisualOverflow: CGFloat
@@ -178,7 +178,7 @@ struct LyricRomanizationTextRenderer: TextRenderer {
     }
 }
 
-private extension LyricRomanizationTextRenderer {
+private nonisolated extension LyricRomanizationTextRenderer {
     enum Metrics {
         static let gradientWidth: CGFloat = 0.7
         static let minimumFeatherWidth: CGFloat = 2

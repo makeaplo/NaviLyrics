@@ -117,7 +117,12 @@ final class Phase2AndPlaybackFeatureTests: XCTestCase {
             return ["status": "ok"]
         }
         let client = makeClient(transport)
-        let store = NaviLyricsStore(client: client)
+        let store = NaviLyricsStore(
+            client: client,
+            allowsExternalFallback: false,
+            externalProvider: nil,
+            diskCache: nil
+        )
         let nextSong = makeDemoSong("song-next")
 
         store.prefetch(for: nextSong)

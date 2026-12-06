@@ -6,7 +6,7 @@ import Foundation
 /// most of itself quickly, keeps drifting near its trailing edge, then completes
 /// shortly before the next glyph. This avoids leaving a slow syllable visibly
 /// split or frozen for most of its duration.
-enum LyricHighlightRevealProgress {
+nonisolated enum LyricHighlightRevealProgress {
     static func progress(
         playbackTime: TimeInterval,
         timing: LyricTimingTextAttribute,
@@ -71,7 +71,7 @@ enum LyricHighlightRevealProgress {
     }
 }
 
-private extension LyricHighlightRevealProgress {
+private nonisolated extension LyricHighlightRevealProgress {
     enum Metrics {
         static let attackDuration: TimeInterval = 0.3
         static let releaseDuration: TimeInterval = 0.16

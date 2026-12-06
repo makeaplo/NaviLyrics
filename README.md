@@ -80,7 +80,7 @@ NaviLyrics 当前适合以下用户：
 - `AVAudioSession` 分类配置与激活/停用通过后台串行协调器执行，避免阻塞主线程。
 - 恢复后保持暂停，等待媒体准备和定位完成；未知时长不会把已存位置归零，恢复失败也不会覆盖已存位置。
 - 支持播放失败提示和重试。
-- 支持后台音频、锁屏信息、控制中心、耳机媒体控制，以及 iPhone 灵动岛与锁屏实时活动（Live Activity，实时展示当前歌词与翻译、系统计时进度条、上一首/播放暂停/下一首 `LiveActivityIntent` 交互控制与 `navilyrics://now-playing` 点击直达播放页）。
+- 支持后台音频、锁屏信息、灵动岛原生媒体控制（由系统 `MPNowPlayingInfoCenter` 驱动）、控制中心和耳机媒体控制。
 - 处理系统音频中断和耳机/输出设备断开。
 - 提供悬浮毛玻璃胶囊迷你播放器（支持左右轻滑切歌）与全屏播放页（采用基于封面取色的 iOS 18 `MeshGradient` 动态流光背景，支持顶部整栏下拉关闭）。
 - 浏览专辑、艺术家和歌单详情时保留底部播放入口；迷你播放器支持播放失败重试。
@@ -90,9 +90,9 @@ NaviLyrics 当前适合以下用户：
 
 歌词加载顺序如下：
 
-1. 优先请求 OpenSubsonic `getLyricsBySongId` 结构化歌词和逐字时间。
-2. 服务器不支持时回退到传统 `getLyrics`。
-3. 支持逐行 LRC；无法解析时间时按纯文本歌词展示。
+1. 优先读取本机持久化歌词缓存（按账号隔离，重复播放秒开且支持离线复用）。
+2. 本地未命中时优先请求 OpenSubsonic `getLyricsBySongId` 结构化歌词与逐字时间，服务器不支持时回退到传统 `getLyrics`，并将结果自动回写到本机缓存。
+3. 若 Navidrome 服务器暂无歌词且开启了「自动匹配在线歌词 (LRCLIB)」，则自动查询公开的 `lrclib.net` 在线歌词库并回写到本机缓存；支持在播放页「…」菜单一键导出 `.lrc` 文件。
 
 歌词界面已支持：
 
@@ -206,11 +206,11 @@ build/NaviLyrics-iOS18-LiveContainer.ipa
 
 ## 测试状态
 
-工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 13 个文件、86 个测试方法。覆盖歌词解析/双语译文识别与预取、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发与快速切换取消保护、队列排序、播放模式与游标持久化、无缝预缓冲、音质徽章、封面取色、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败、OpenSubsonic 歌单排序与灵动岛实时活动状态构建。
+工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 13 个文件、92 个测试方法。覆盖歌词解析/双语译文识别/本地缓存与 LRCLIB 回退预取、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发与快速切换取消保护、队列排序、播放模式与游标持久化、无缝预缓冲、音质徽章、封面取色、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败与 OpenSubsonic 歌单排序。
 
-截至 2026-12-06：
+截至 2026-12-07：
 
-- Xcode 27.1（27A9275）配合 iOS 27.0 iPhone 17 Simulator 完整执行全部 **86 项单元测试**，全部通过（0 failures，`TEST SUCCEEDED`），且主 App、`NaviLyricsWidgets` WidgetKit 扩展与测试 Target 在 Swift 6 严格并发下零错误、零警告。
+- Xcode 27.1（27A9275）配合 iOS 27.0 iPhone 17 Simulator 完整执行全部 **92 项单元测试**，全部通过（0 failures，`TEST SUCCEEDED`），且主 App 与测试 Target 在 Swift 6 严格并发下零错误、零警告。
 - 无签名的 iOS Release 构建通过（`BUILD SUCCEEDED`）。
 - 当前没有 UI Test Target 或覆盖率门禁，远端 CI 仍待推送验证。
 

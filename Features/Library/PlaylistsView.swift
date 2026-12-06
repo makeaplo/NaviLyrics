@@ -434,8 +434,13 @@ struct PlaylistDetailView: View {
                 Button {
                     playAll()
                 } label: {
-                    Label("播放", systemImage: "play.fill")
-                        .frame(maxWidth: .infinity)
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.fill")
+                        Text("播放")
+                    }
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(songs.isEmpty)
@@ -949,7 +954,7 @@ private struct SongPickerRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(song.title)
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .lineLimit(2)
                 Text([song.artist, song.album]
                     .filter { !$0.isEmpty }
                     .joined(separator: " · "))

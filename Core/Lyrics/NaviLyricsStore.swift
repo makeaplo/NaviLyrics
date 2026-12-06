@@ -16,7 +16,12 @@ final class NaviLyricsStore {
     }
 
     private enum CachedOutcome {
-        case lyrics([LyricLine])
+        case lyrics(
+            lines: [LyricLine],
+            origin: LyricsOrigin,
+            exportableLRC: String,
+            fromLocalCache: Bool
+        )
         case empty(String)
     }
 
@@ -75,24 +80,55 @@ final class NaviLyricsStore {
 
     private(set) var lyrics: [LyricLine] = []
     private(set) var isLoading = false
+    private(set) var isFetchingOnlineLyrics = false
     private(set) var errorMessage: String?
+    private(set) var onlineFetchNotice: String?
+    private(set) var lyricsOrigin: LyricsOrigin?
+    private(set) var loadedFromLocalCache = false
+    private(set) var exportableLRC: String?
 
     let client: SubsonicClient
+    var allowsExternalFallback: Bool
+    private let externalProvider: (any ExternalLyricsProvider)?
+    private let diskCache: LyricsDiskCache?
     private var activeLoadID = UUID()
     private var prefetchKey: CacheKey?
     private var prefetchTask: Task<Void, Never>?
 
-    init(client: SubsonicClient) {
+    init(
+        client: SubsonicClient,
+        allowsExternalFallback: Bool = true,
+        externalProvider: (any ExternalLyricsProvider)? = LRCLIBLyricsProvider(),
+        diskCache: LyricsDiskCache? = .shared
+    ) {
         self.client = client
+        self.allowsExternalFallback = allowsExternalFallback
+        self.externalProvider = externalProvider
+        self.diskCache = client.isDemoMode ? nil : diskCache
+    }
+
+    static func accountCacheKey(for client: SubsonicClient) -> String {
+        let host = client.baseURL.absoluteString
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let user = client.username
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return "\(host)|\(user)"
     }
 
     static func clearSharedCache() {
         LyricsPrefetchCache.shared.removeAll()
     }
 
+    static func clearDiskCache(for client: SubsonicClient) {
+        LyricsPrefetchCache.shared.removeAll()
+        LyricsDiskCache.shared.clearAccount(accountKey: accountCacheKey(for: client))
+    }
+
     func cachedLyrics(for songID: String) -> [LyricLine]? {
         let key = CacheKey(connectionID: client.connectionID, songID: songID)
-        guard case let .lyrics(lines) = LyricsPrefetchCache.shared.cached(for: key) else {
+        guard case let .lyrics(lines, _, _, _) = LyricsPrefetchCache.shared.cached(for: key) else {
             return nil
         }
         return lines
@@ -105,6 +141,15 @@ final class NaviLyricsStore {
 
         if forceReload {
             LyricsPrefetchCache.shared.remove(for: key)
+            if let diskCache {
+                let accountKey = Self.accountCacheKey(for: client)
+                let songID = song.id
+                await Self.removeDiskRecord(
+                    diskCache: diskCache,
+                    accountKey: accountKey,
+                    songID: songID
+                )
+            }
         } else if let cached = LyricsPrefetchCache.shared.cached(for: key) {
             apply(cached)
             isLoading = false
@@ -114,6 +159,10 @@ final class NaviLyricsStore {
         isLoading = true
         lyrics = []
         errorMessage = nil
+        onlineFetchNotice = nil
+        lyricsOrigin = nil
+        loadedFromLocalCache = false
+        exportableLRC = nil
         defer {
             if activeLoadID == loadID {
                 isLoading = false
@@ -121,7 +170,11 @@ final class NaviLyricsStore {
         }
 
         do {
-            let outcome = try await fetchAndParse(song: song, key: key)
+            let outcome = try await fetchAndParse(
+                song: song,
+                key: key,
+                bypassDiskCache: forceReload
+            )
             try Task.checkCancellation()
             guard activeLoadID == loadID else { return }
             apply(outcome)
@@ -130,6 +183,92 @@ final class NaviLyricsStore {
         } catch {
             guard activeLoadID == loadID else { return }
             errorMessage = "歌词获取失败：\(error.localizedDescription)"
+        }
+    }
+
+    func dismissOnlineFetchNotice() {
+        onlineFetchNotice = nil
+    }
+
+    /// Explicitly fetches lyrics from the online provider (LRCLIB), even when local cache
+    /// or Navidrome already provides lyrics. On success, replaces current lyrics and writes
+    /// back to local disk cache; on miss/failure, preserves any currently displayed lyrics.
+    func loadFromOnlineLyrics(for song: NowPlayingSong) async {
+        guard !client.isDemoMode, let externalProvider else {
+            onlineFetchNotice = "当前模式不支持在线获取歌词。"
+            return
+        }
+
+        let loadID = UUID()
+        activeLoadID = loadID
+        isFetchingOnlineLyrics = true
+        onlineFetchNotice = nil
+        defer {
+            if activeLoadID == loadID {
+                isFetchingOnlineLyrics = false
+            }
+        }
+
+        do {
+            guard let external = try await externalProvider.fetchLyrics(for: song) else {
+                try Task.checkCancellation()
+                guard activeLoadID == loadID else { return }
+                if lyrics.isEmpty {
+                    errorMessage = "LRCLIB 未匹配到该歌曲的歌词"
+                } else {
+                    onlineFetchNotice = "LRCLIB 未匹配到该歌曲的歌词，已保留当前歌词。"
+                }
+                return
+            }
+            try Task.checkCancellation()
+            let parsed = try await Self.buildLyrics(
+                from: .text(external.rawLRC),
+                songDuration: song.duration
+            )
+            try Task.checkCancellation()
+            guard activeLoadID == loadID else { return }
+            guard !parsed.isEmpty else {
+                if lyrics.isEmpty {
+                    errorMessage = "在线歌词解析失败"
+                } else {
+                    onlineFetchNotice = "在线歌词解析失败，已保留当前歌词。"
+                }
+                return
+            }
+
+            let key = CacheKey(connectionID: client.connectionID, songID: song.id)
+            let outcome = CachedOutcome.lyrics(
+                lines: parsed,
+                origin: external.origin,
+                exportableLRC: external.rawLRC,
+                fromLocalCache: false
+            )
+            LyricsPrefetchCache.shared.store(outcome, for: key)
+            if let diskCache {
+                let accountKey = Self.accountCacheKey(for: client)
+                await Self.saveDiskRecord(
+                    CachedLyricsRecord(
+                        songID: song.id,
+                        origin: external.origin,
+                        rawLRC: external.rawLRC,
+                        structuredTracks: nil,
+                        savedAt: Date()
+                    ),
+                    diskCache: diskCache,
+                    accountKey: accountKey
+                )
+            }
+            guard activeLoadID == loadID else { return }
+            apply(outcome)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard activeLoadID == loadID else { return }
+            if lyrics.isEmpty {
+                errorMessage = "在线歌词库（LRCLIB）连接失败：\(error.localizedDescription)"
+            } else {
+                onlineFetchNotice = "在线歌词获取失败：\(error.localizedDescription)，已保留当前歌词。"
+            }
         }
     }
 
@@ -163,26 +302,38 @@ final class NaviLyricsStore {
                     self.prefetchKey = nil
                 }
             }
-            _ = try? await self.fetchAndParse(song: song, key: key)
+            _ = try? await self.fetchAndParse(
+                song: song,
+                key: key,
+                bypassDiskCache: false
+            )
         }
     }
 
     private func apply(_ outcome: CachedOutcome) {
         switch outcome {
-        case let .lyrics(loadedLyrics):
+        case let .lyrics(loadedLyrics, origin, lrc, fromLocalCache):
             lyrics = loadedLyrics
+            lyricsOrigin = origin
+            exportableLRC = lrc
+            loadedFromLocalCache = fromLocalCache
             errorMessage = nil
         case let .empty(message):
             lyrics = []
+            lyricsOrigin = nil
+            exportableLRC = nil
+            loadedFromLocalCache = false
             errorMessage = message
         }
     }
 
     private func fetchAndParse(
         song: NowPlayingSong,
-        key: CacheKey
+        key: CacheKey,
+        bypassDiskCache: Bool
     ) async throws -> CachedOutcome {
-        if let cached = LyricsPrefetchCache.shared.cached(for: key) {
+        if !bypassDiskCache,
+           let cached = LyricsPrefetchCache.shared.cached(for: key) {
             return cached
         }
         if let existingTask = LyricsPrefetchCache.shared.inFlightTask(for: key) {
@@ -190,24 +341,140 @@ final class NaviLyricsStore {
         }
 
         let client = client
+        let diskCache = diskCache
+        let accountKey = Self.accountCacheKey(for: client)
+        let externalProvider = allowsExternalFallback && !client.isDemoMode
+            ? externalProvider
+            : nil
+
         let task = Task<CachedOutcome, Error> {
-            guard let result = try await client.lyrics(
+            // 1. 优先读取本机持久化歌词缓存（含此前已回写的 Navidrome / LRCLIB 歌词）
+            if !bypassDiskCache,
+               let diskCache,
+               let diskRecord = await Self.loadDiskRecord(
+                   diskCache: diskCache,
+                   accountKey: accountKey,
+                   songID: song.id
+               ) {
+                try Task.checkCancellation()
+                let sourceResult: SubsonicLyricsResult = {
+                    if let tracks = diskRecord.structuredTracks, !tracks.isEmpty {
+                        return .structured(tracks)
+                    }
+                    return .text(diskRecord.rawLRC)
+                }()
+                let parsed = try await Self.buildLyrics(
+                    from: sourceResult,
+                    songDuration: song.duration
+                )
+                if !parsed.isEmpty {
+                    let exportText = diskRecord.rawLRC.isEmpty
+                        ? LRCFormatter.format(
+                            lines: parsed,
+                            title: song.title,
+                            artist: song.artist,
+                            album: song.album
+                        )
+                        : diskRecord.rawLRC
+                    return .lyrics(
+                        lines: parsed,
+                        origin: diskRecord.origin,
+                        exportableLRC: exportText,
+                        fromLocalCache: true
+                    )
+                }
+            }
+
+            // 2. 查询用户自己的 Navidrome 服务器
+            if let result = try await client.lyrics(
                 songID: song.id,
                 artist: song.artist,
                 title: song.title
-            ) else {
-                return .empty("当前歌曲暂无歌词")
+            ) {
+                try Task.checkCancellation()
+                let parsed = try await Self.buildLyrics(
+                    from: result,
+                    songDuration: song.duration
+                )
+                try Task.checkCancellation()
+                if !parsed.isEmpty {
+                    let structuredTracks: [SubsonicStructuredLyrics]? = {
+                        if case let .structured(tracks) = result { return tracks }
+                        return nil
+                    }()
+                    let rawLRC: String = {
+                        if case let .text(raw) = result { return raw }
+                        return LRCFormatter.format(
+                            lines: parsed,
+                            title: song.title,
+                            artist: song.artist,
+                            album: song.album
+                        )
+                    }()
+                    if let diskCache {
+                        await Self.saveDiskRecord(
+                            CachedLyricsRecord(
+                                songID: song.id,
+                                origin: .navidrome,
+                                rawLRC: rawLRC,
+                                structuredTracks: structuredTracks,
+                                savedAt: Date()
+                            ),
+                            diskCache: diskCache,
+                            accountKey: accountKey
+                        )
+                    }
+                    return .lyrics(
+                        lines: parsed,
+                        origin: .navidrome,
+                        exportableLRC: rawLRC,
+                        fromLocalCache: false
+                    )
+                }
             }
-            try Task.checkCancellation()
-            let parsed = try await Self.buildLyrics(
-                from: result,
-                songDuration: song.duration
-            )
-            try Task.checkCancellation()
-            if parsed.isEmpty {
-                return .empty("歌词解析失败")
+
+            // 3. Navidrome 无歌词时，自动回退查询公开的 LRCLIB 在线歌词库，并将结果回写到本地缓存
+            if let externalProvider {
+                try Task.checkCancellation()
+                do {
+                    if let external = try await externalProvider.fetchLyrics(for: song) {
+                        try Task.checkCancellation()
+                        let parsed = try await Self.buildLyrics(
+                            from: .text(external.rawLRC),
+                            songDuration: song.duration
+                        )
+                        try Task.checkCancellation()
+                        if !parsed.isEmpty {
+                            if let diskCache {
+                                await Self.saveDiskRecord(
+                                    CachedLyricsRecord(
+                                        songID: song.id,
+                                        origin: external.origin,
+                                        rawLRC: external.rawLRC,
+                                        structuredTracks: nil,
+                                        savedAt: Date()
+                                    ),
+                                    diskCache: diskCache,
+                                    accountKey: accountKey
+                                )
+                            }
+                            return .lyrics(
+                                lines: parsed,
+                                origin: external.origin,
+                                exportableLRC: external.rawLRC,
+                                fromLocalCache: false
+                            )
+                        }
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    return .empty("服务器暂无歌词，在线歌词库（LRCLIB）连接失败：\(error.localizedDescription)")
+                }
+                return .empty("当前歌曲暂无歌词（服务器与 LRCLIB 均未匹配到）")
             }
-            return .lyrics(parsed)
+
+            return .empty("当前歌曲暂无歌词")
         }
         LyricsPrefetchCache.shared.setInFlight(task, for: key)
 
@@ -227,6 +494,33 @@ final class NaviLyricsStore {
             LyricsPrefetchCache.shared.setInFlight(nil, for: key)
             throw error
         }
+    }
+
+    @concurrent
+    private nonisolated static func loadDiskRecord(
+        diskCache: LyricsDiskCache,
+        accountKey: String,
+        songID: String
+    ) async -> CachedLyricsRecord? {
+        diskCache.load(accountKey: accountKey, songID: songID)
+    }
+
+    @concurrent
+    private nonisolated static func saveDiskRecord(
+        _ record: CachedLyricsRecord,
+        diskCache: LyricsDiskCache,
+        accountKey: String
+    ) async {
+        diskCache.save(record, accountKey: accountKey)
+    }
+
+    @concurrent
+    private nonisolated static func removeDiskRecord(
+        diskCache: LyricsDiskCache,
+        accountKey: String,
+        songID: String
+    ) async {
+        diskCache.remove(accountKey: accountKey, songID: songID)
     }
 
     @concurrent

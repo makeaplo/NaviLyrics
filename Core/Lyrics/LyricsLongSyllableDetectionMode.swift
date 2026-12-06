@@ -1,6 +1,6 @@
 import Foundation
 
-enum LyricsLongSyllableDetectionMode:
+nonisolated enum LyricsLongSyllableDetectionMode:
     String, CaseIterable, Identifiable, Sendable {
     case word
     case character

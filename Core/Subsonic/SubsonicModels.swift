@@ -238,7 +238,7 @@ nonisolated struct LyricsList: Decodable, Sendable {
     let structuredLyrics: [SubsonicStructuredLyrics]?
 }
 
-nonisolated struct SubsonicStructuredLyrics: Decodable, Sendable {
+nonisolated struct SubsonicStructuredLyrics: Codable, Sendable {
     let displayArtist: String?
     let displayTitle: String?
     let lang: String?
@@ -248,19 +248,19 @@ nonisolated struct SubsonicStructuredLyrics: Decodable, Sendable {
     let cueLine: [SubsonicStructuredCueLine]?
 }
 
-nonisolated struct SubsonicStructuredLyricLine: Decodable, Sendable {
+nonisolated struct SubsonicStructuredLyricLine: Codable, Sendable {
     let start: Int?
     let value: String
 }
 
-nonisolated struct SubsonicStructuredCueLine: Decodable, Sendable {
+nonisolated struct SubsonicStructuredCueLine: Codable, Sendable {
     let start: Int
     let end: Int?
     let value: String
     let cue: [SubsonicStructuredCue]?
 }
 
-nonisolated struct SubsonicStructuredCue: Decodable, Sendable {
+nonisolated struct SubsonicStructuredCue: Codable, Sendable {
     let start: Int
     let end: Int
     let value: String

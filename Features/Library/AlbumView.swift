@@ -92,8 +92,13 @@ struct AlbumView: View {
                 Button {
                     playAll()
                 } label: {
-                    Label("播放", systemImage: "play.fill")
-                        .frame(maxWidth: .infinity)
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.fill")
+                        Text("播放")
+                    }
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(songs.isEmpty)

@@ -8,7 +8,7 @@ import SwiftUI
 /// staggered animation starts. The final glyph enters just after the first
 /// glyph passes its peak, creating a continuous swell instead of a simultaneous
 /// word-scale pulse.
-enum LyricLongToneEmphasis {
+nonisolated enum LyricLongToneEmphasis {
     struct State {
         let isLongTone: Bool
         let envelope: Double
@@ -252,7 +252,7 @@ enum LyricLongToneEmphasis {
     }
 }
 
-private extension LyricLongToneEmphasis {
+private nonisolated extension LyricLongToneEmphasis {
     struct TimingGroup {
         let startTime: TimeInterval
         let endTime: TimeInterval

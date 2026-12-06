@@ -314,7 +314,7 @@ struct ForYouView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(player.currentSong?.title ?? "")
                             .foregroundStyle(.primary)
-                            .lineLimit(1)
+                            .lineLimit(2)
                         Text(
                             player.currentSong?.artist.isEmpty == false
                                 ? player.currentSong?.artist ?? ""
@@ -533,7 +533,7 @@ private struct ListeningHistoryRow: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .lineLimit(2)
                 Text(secondaryText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -571,7 +571,9 @@ private struct RecommendationCard: View {
                 Text(recommendation.song.title)
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(1)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(minHeight: 36, alignment: .top)
 
                 Text(
                     recommendation.song.artist.isEmpty

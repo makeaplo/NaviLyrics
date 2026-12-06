@@ -22,7 +22,6 @@ final class PlayerStore {
     private(set) var isShuffleEnabled = false
     private(set) var qualifiedPlayEvent: PlaybackHistoryEvent?
     @ObservationIgnored var onPlaybackEvent: ((PlaybackHistoryEvent) -> Void)?
-    @ObservationIgnored var onPlaybackStateTick: (() -> Void)?
     /// 当前播放进度（秒），由时间观察器持续更新，歌词视图 onChange 依赖
     private(set) var progress: TimeInterval = 0
 
@@ -55,6 +54,7 @@ final class PlayerStore {
     private var audioSessionObservers: [NSObjectProtocol] = []
     private var itemStatusObservation: NSKeyValueObservation?
     private var timeControlStatusObservation: NSKeyValueObservation?
+    private var currentItemObservation: NSKeyValueObservation?
     private var restoreTimeoutTask: Task<Void, Never>?
     private var audioSessionActivationTask: Task<Void, Never>?
     private var demoProgressTask: Task<Void, Never>?
@@ -280,6 +280,7 @@ final class PlayerStore {
 
         let item = AVPlayerItem(url: song.streamURL)
         let newPlayer = AVQueuePlayer(items: [item])
+        newPlayer.actionAtItemEnd = .pause
         newPlayer.automaticallyWaitsToMinimizeStalling = true
         playerInstanceGeneration &+= 1
         let instanceGeneration = playerInstanceGeneration
@@ -562,12 +563,27 @@ final class PlayerStore {
     }
 
     func play() {
-        guard currentSong != nil, !isRestoringPlayback else { return }
-        if duration > 0, progress >= duration - 0.25 {
-            accumulatedPlaybackTime = 0
-            hasQualifiedCurrentPlay = false
-            hasCompletedCurrentPlay = false
-            seek(to: 0)
+        guard let currentSong else { return }
+        if isRestoringPlayback {
+            playsAfterRestore = true
+            return
+        }
+        if duration > 0, (hasCompletedCurrentPlay || progress >= duration - 0.25) {
+            if isDemoPlayback {
+                accumulatedPlaybackTime = 0
+                hasQualifiedCurrentPlay = false
+                hasCompletedCurrentPlay = false
+                seek(to: 0)
+            } else {
+                // Reload cleanly from 0:00 so finished AVQueuePlayer items or streaming FLAC
+                // tracks never get stuck buffering or drift out of sync with lyrics.
+                loadCurrentSong(currentSong, autoplay: true)
+                return
+            }
+        }
+        if !isDemoPlayback, player?.currentItem == nil {
+            loadCurrentSong(currentSong, autoplay: true)
+            return
         }
         lastObservedProgress = estimatedProgress()
         playbackErrorMessage = nil
@@ -581,7 +597,8 @@ final class PlayerStore {
         }
         guard let player else { return }
         isPlaying = true
-        isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        isBuffering = player.currentItem != nil
+            && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
         activateAudioSessionAndStart(player: player, generation: playbackGeneration)
@@ -651,7 +668,6 @@ final class PlayerStore {
         seekRevision &+= 1
         remoteController.reset(availability: commandAvailability)
         deactivateAudioSession()
-        onPlaybackStateTick?()
     }
 
     func togglePlayPause() {
@@ -682,7 +698,8 @@ final class PlayerStore {
             let generation = playbackGeneration
             let revision = seekRevision
             let cmTime = CMTime(seconds: target, preferredTimescale: 600)
-            player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
+            let tolerance = CMTime(seconds: 0.2, preferredTimescale: 600)
+            player.seek(to: cmTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] completed in
                 Task { @MainActor [weak self] in
                     guard let self, self.playbackGeneration == generation,
                           self.seekRevision == revision else { return }
@@ -692,7 +709,13 @@ final class PlayerStore {
                         self.updateNowPlayingInfo(force: true)
                         return
                     }
-                    let position = completed ? target : self.estimatedProgress()
+                    let actualItemTime = self.player?.currentItem?.currentTime().seconds
+                    let position: TimeInterval = {
+                        if let actualItemTime, actualItemTime.isFinite, actualItemTime >= 0 {
+                            return self.duration > 0 ? min(actualItemTime, self.duration) : actualItemTime
+                        }
+                        return completed ? target : self.estimatedProgress()
+                    }()
                     self.progress = position
                     self.lastObservedProgress = position
                     if finishesRestore {
@@ -712,9 +735,11 @@ final class PlayerStore {
     func estimatedProgress() -> TimeInterval {
         if let pendingSeekTarget { return pendingSeekTarget }
         if isRestoringPlayback { return max(progress, 0) }
-        guard let player else { return max(progress, 0) }
-        let time = player.currentTime().seconds
-        return time.isFinite ? max(time, 0) : max(progress, 0)
+        guard let item = player?.currentItem else { return max(progress, 0) }
+        let time = item.currentTime().seconds
+        guard time.isFinite else { return max(progress, 0) }
+        let clampedLow = max(time, 0)
+        return duration > 0 ? min(clampedLow, duration) : clampedLow
     }
 
     /// 指定时刻的播放进度（TimelineView 驱动用）
@@ -797,6 +822,7 @@ final class PlayerStore {
             options: [.initial, .new]
         ) { [weak self] player, _ in
             let status = player.timeControlStatus
+            let hasItem = player.currentItem != nil
             Task { @MainActor [weak self] in
                 guard let self,
                       self.playerInstanceGeneration == instanceGeneration else {
@@ -804,9 +830,48 @@ final class PlayerStore {
                 }
                 self.isBuffering =
                     self.isPlaying
+                    && hasItem
                     && status == .waitingToPlayAtSpecifiedRate
             }
         }
+
+        currentItemObservation?.invalidate()
+        currentItemObservation = player.observe(
+            \.currentItem,
+            options: [.new]
+        ) { [weak self] player, _ in
+            let currentItem = player.currentItem
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playerInstanceGeneration == instanceGeneration else {
+                    return
+                }
+                if let currentItem,
+                   currentItem === self.preloadedNextItem,
+                   let nextSongID = self.preloadedNextSongID,
+                   let nextIndex = self.nextQueueIndexMatching(songID: nextSongID) {
+                    // AVQueuePlayer already advanced gaplessly to the preloaded next item.
+                    self.hasCompletedCurrentPlay = true
+                    if self.hasQualifiedCurrentPlay {
+                        self.emitPlaybackEvent(.completed)
+                    }
+                    self.adoptPreloadedItem(currentItem, at: nextIndex, autoplay: self.isPlaying)
+                } else if currentItem == nil, self.isPlaying {
+                    self.isBuffering = false
+                }
+            }
+        }
+    }
+
+    private func nextQueueIndexMatching(songID: String) -> Int? {
+        guard let queueIndex, !queue.isEmpty else { return nil }
+        if queue.indices.contains(queueIndex + 1), queue[queueIndex + 1].id == songID {
+            return queueIndex + 1
+        }
+        if repeatMode == .all, queue.first?.id == songID {
+            return 0
+        }
+        return nil
     }
 
     private func installItemObservers(
@@ -903,6 +968,7 @@ final class PlayerStore {
            preloadedNextSongID == desiredNext.id,
            let existing = preloadedNextItem,
            player.items().contains(existing) {
+            player.actionAtItemEnd = .advance
             return
         }
 
@@ -912,13 +978,19 @@ final class PlayerStore {
         preloadedNextItem = nil
         preloadedNextSongID = nil
 
-        guard let desiredNext else { return }
+        guard let desiredNext else {
+            player.actionAtItemEnd = .pause
+            return
+        }
         let nextItem = AVPlayerItem(url: desiredNext.streamURL)
         nextItem.preferredForwardBufferDuration = 5
         if player.canInsert(nextItem, after: currentItem) {
             player.insert(nextItem, after: currentItem)
             preloadedNextItem = nextItem
             preloadedNextSongID = desiredNext.id
+            player.actionAtItemEnd = .advance
+        } else {
+            player.actionAtItemEnd = .pause
         }
     }
 
@@ -1110,22 +1182,21 @@ final class PlayerStore {
     }
 
     private func replayCurrentSong() {
-        accumulatedPlaybackTime = 0
-        hasQualifiedCurrentPlay = false
-        hasCompletedCurrentPlay = false
-        seek(to: 0)
+        guard let currentSong else { return }
         if isDemoPlayback {
+            accumulatedPlaybackTime = 0
+            hasQualifiedCurrentPlay = false
+            hasCompletedCurrentPlay = false
+            seek(to: 0)
             isPlaying = true
             isBuffering = false
             startDemoProgressTask()
             updateNowPlayingInfo(force: true)
             persistPlaybackState(force: true)
-        } else if let player {
-            isPlaying = true
-            isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
-            updateNowPlayingInfo(force: true)
-            persistPlaybackState(force: true)
-            activateAudioSessionAndStart(player: player, generation: playbackGeneration)
+        } else {
+            // Reload a fresh AVPlayerItem at 0:00 instead of seeking an ended AVQueuePlayer item;
+            // prevents infinite buffering on 1-song queues and FLAC stream seek-offset drift.
+            loadCurrentSong(currentSong, autoplay: true)
         }
     }
 
@@ -1143,6 +1214,8 @@ final class PlayerStore {
         clearItemObservers()
         timeControlStatusObservation?.invalidate()
         timeControlStatusObservation = nil
+        currentItemObservation?.invalidate()
+        currentItemObservation = nil
         player?.removeAllItems()
         player = nil
     }
@@ -1368,7 +1441,6 @@ final class PlayerStore {
             availability: commandAvailability,
             force: force
         )
-        onPlaybackStateTick?()
     }
 
     private static func normalizedServerURL(_ value: String) -> String {
