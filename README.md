@@ -97,8 +97,8 @@ NaviLyrics 当前适合以下用户：
 歌词界面已支持：
 
 - 根据播放进度自动滚动和高亮当前歌词。
-- 歌词解析与 2,000 行上限截断在后台线程执行，并支持在当前歌曲播放时自动预取并预解析下一首歌词（24 首 LRU 缓存，切歌命中缓存时零等待展示）。
-- 结构化逐字高亮、辉光和长音强调。
+- 歌词解析与 2,000 行上限截断在后台线程执行，支持 Enhanced LRC（`[mm:ss.xx]` 与 `<mm:ss.xx>` 逐字时间标签）及网易云 YRC 逐字格式解析，并在当前歌曲播放时自动预取并预解析下一首歌词（24 首 LRU 缓存，切歌命中缓存时零等待展示）。
+- 结构化逐字高亮、辉光和长音强调；在锁屏/后台及非聚焦行减少重绘与离屏模糊，降低真机发热与功耗。
 - 普通逐行歌词的模拟逐字效果。
 - 翻译和罗马音，可选择当前行或全部显示。
 - 间奏倒计时。
@@ -107,6 +107,12 @@ NaviLyrics 当前适合以下用户：
 - 可选的歌词分享入口。
 - 字号、字重、行距、时间校准、动画和交互设置。
 - VoiceOver 标签、操作提示和“减弱动态效果”适配。
+
+### AI 助手（DeepSeek）
+
+- 在「设置 → AI 助手（DeepSeek）」中默认预设 DeepSeek V4 接口（`https://api.deepseek.com` / `deepseek-flash`，支持切换 `deepseek-v4-pro` 及自定义 OpenAI `/chat/completions` 接口；请求 DeepSeek 时显式传递 `"thinking": {"type": "disabled"}` 关闭默认思考模式以保证快速响应与 JSON 输出稳定），API Key 仅保存在本机系统 Keychain，不写入代码也不上传给 Navidrome。
+- **AI 歌词意境翻译**：当外语歌词缺少中文译文时，可自动或手动在播放页「…」菜单触发 DeepSeek 通读整首歌并逐行翻译为简体中文，保留逐字时间戳并回写本机缓存。
+- **AI 歌曲 / 专辑 / 歌单赏析**：在播放页「…」、专辑详情页与歌单详情页提供 DeepSeek 导赏，包含客观档案、主观赏析、聆听场景与风格标签，结果按账号缓存在本机。
 
 ### 本机历史与推荐
 
@@ -206,11 +212,11 @@ build/NaviLyrics-iOS18-LiveContainer.ipa
 
 ## 测试状态
 
-工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 13 个文件、92 个测试方法。覆盖歌词解析/双语译文识别/本地缓存与 LRCLIB 回退预取、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发与快速切换取消保护、队列排序、播放模式与游标持久化、无缝预缓冲、音质徽章、封面取色、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败与 OpenSubsonic 歌单排序。
+工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 14 个文件、100 个测试方法。覆盖歌词解析（含 Enhanced LRC 逐字时间戳）/双语译文识别/本地缓存与 LRCLIB 回退预取、DeepSeek V4 AI 翻译/赏析与 Keychain 配置、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发与快速切换取消保护、队列排序、播放模式与游标持久化、无缝预缓冲、音质徽章、封面取色、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败与 OpenSubsonic 歌单排序。
 
 截至 2026-12-07：
 
-- Xcode 27.1（27A9275）配合 iOS 27.0 iPhone 17 Simulator 完整执行全部 **92 项单元测试**，全部通过（0 failures，`TEST SUCCEEDED`），且主 App 与测试 Target 在 Swift 6 严格并发下零错误、零警告。
+- Xcode 27.1（27A9275）配合 iOS 27.0 iPhone 17 Pro Max Simulator 完整执行全部 **100 项单元测试**，全部通过（0 failures，`TEST SUCCEEDED`），且主 App 与测试 Target 在 Swift 6 严格并发下零错误、零警告。
 - 无签名的 iOS Release 构建通过（`BUILD SUCCEEDED`）。
 - 当前没有 UI Test Target 或覆盖率门禁，远端 CI 仍待推送验证。
 
@@ -230,6 +236,7 @@ xcodebuild \
 
 ```text
 App/                     应用入口、根导航和全局状态装配
+Core/AI/                 DeepSeek OpenAI 兼容服务与本机 AI 赏析缓存
 Core/Subsonic/           Navidrome/OpenSubsonic 客户端与会话
 Core/Playback/           播放器、队列、设置、历史和行为
 Core/Lyrics/             歌词模型、解析、时间线和对齐

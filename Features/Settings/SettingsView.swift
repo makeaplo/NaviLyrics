@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     @Environment(AppSettings.self) private var settings
@@ -13,7 +14,12 @@ struct SettingsView: View {
     @State private var showResetConfirmation = false
     @State private var showHistoryClearConfirmation = false
     @State private var showLyricsCacheClearConfirmation = false
+    @State private var showAIInsightCacheClearConfirmation = false
     @State private var cachedLyricsCount = 0
+    @State private var cachedAIInsightsCount = 0
+    @State private var isTestingAI = false
+    @State private var aiConnectionMessage: String?
+    @State private var aiConnectionSucceeded = false
 
     var body: some View {
         @Bindable var settings = settings
@@ -21,6 +27,8 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 connectionSection
+
+                aiAssistantSection
 
                 Section("歌词外观") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -164,7 +172,7 @@ struct SettingsView: View {
                     Text("动画与性能")
                 } footer: {
                     Text(
-                        "关闭高帧率后歌词动画以 30 帧刷新，可降低旧设备的发热与内存压力。"
+                        "关闭高帧率后歌词动画降至 24 帧刷新，可进一步降低设备发热与电量消耗。"
                     )
                 }
 
@@ -201,6 +209,24 @@ struct SettingsView: View {
             }
             .onAppear {
                 refreshCachedLyricsCount()
+                refreshCachedAIInsightsCount()
+            }
+            .confirmationDialog(
+                "清除本机 AI 赏析缓存？",
+                isPresented: $showAIInsightCacheClearConfirmation,
+                titleVisibility: .visible
+            ) {
+                Button("清除缓存", role: .destructive) {
+                    if let client = session.client {
+                        AIMusicInsightCache.shared.clearAccount(
+                            accountKey: NaviLyricsStore.accountCacheKey(for: client)
+                        )
+                    }
+                    refreshCachedAIInsightsCount()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将清除当前音乐库在本机保存的歌曲、专辑与歌单 AI 赏析缓存，下次打开时会重新生成。")
             }
             .confirmationDialog(
                 "清除本机歌词缓存？",
@@ -238,6 +264,9 @@ struct SettingsView: View {
                 ) {
                     if let client = session.client, !session.isDemoMode {
                         NaviLyricsStore.clearDiskCache(for: client)
+                        AIMusicInsightCache.shared.clearAccount(
+                            accountKey: NaviLyricsStore.accountCacheKey(for: client)
+                        )
                     }
                     history.clearCurrentServerHistory()
                     behavior.clearCurrentServerBehavior()
@@ -367,6 +396,183 @@ struct SettingsView: View {
         }
     }
 
+    private var aiAssistantSection: some View {
+        @Bindable var settings = settings
+        return Section {
+            Toggle("启用 AI 能力", isOn: $settings.aiEnabled)
+
+            if settings.aiEnabled {
+                HStack(spacing: 8) {
+                    SecureField(
+                        "DeepSeek API Key (sk-...)",
+                        text: $settings.aiAPIKey
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .textContentType(.password)
+                    .onChange(of: settings.aiAPIKey) { _, _ in
+                        aiConnectionMessage = nil
+                    }
+
+                    Button("粘贴") {
+                        if let pasted = UIPasteboard.general.string?
+                            .trimmingCharacters(in: .whitespacesAndNewlines),
+                           !pasted.isEmpty {
+                            settings.aiAPIKey = pasted
+                            aiConnectionMessage = nil
+                        }
+                    }
+                    .font(.footnote.weight(.medium))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    if !settings.aiAPIKey.isEmpty {
+                        Button("清除", role: .destructive) {
+                            settings.aiAPIKey = ""
+                            aiConnectionMessage = nil
+                        }
+                        .font(.footnote)
+                        .buttonStyle(.borderless)
+                    }
+                }
+
+                LabeledContent("接口地址") {
+                    TextField(
+                        AIConfiguration.defaultBaseURL,
+                        text: $settings.aiBaseURL
+                    )
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .foregroundStyle(.secondary)
+                    .onChange(of: settings.aiBaseURL) { _, _ in
+                        aiConnectionMessage = nil
+                    }
+                }
+
+                Picker("预设模型", selection: aiModelPresetBinding) {
+                    Text("DeepSeek V4.1 Flash（推荐）").tag(AIConfiguration.defaultModel)
+                    Text("DeepSeek V4 Pro（深度）").tag(AIConfiguration.proModel)
+                    if settings.aiModel != AIConfiguration.defaultModel
+                        && settings.aiModel != AIConfiguration.proModel {
+                        Text("自定义").tag("__custom__")
+                    }
+                }
+
+                LabeledContent("模型 ID") {
+                    TextField(
+                        AIConfiguration.defaultModel,
+                        text: $settings.aiModel
+                    )
+                    .multilineTextAlignment(.trailing)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .foregroundStyle(.secondary)
+                    .onChange(of: settings.aiModel) { _, _ in
+                        aiConnectionMessage = nil
+                    }
+                }
+
+                Toggle(
+                    "外语歌词无中文译文时自动翻译",
+                    isOn: $settings.aiAutoTranslateLyrics
+                )
+
+                Button {
+                    Task { await testAIConnection() }
+                } label: {
+                    HStack {
+                        Label("测试 DeepSeek 连接", systemImage: "sparkles")
+                        Spacer()
+                        if isTestingAI {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(isTestingAI || settings.aiConfiguration == nil)
+
+                if let aiConnectionMessage {
+                    Label(
+                        aiConnectionMessage,
+                        systemImage: aiConnectionSucceeded
+                            ? "checkmark.circle.fill"
+                            : "exclamationmark.triangle.fill"
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(aiConnectionSucceeded ? .green : .orange)
+                }
+
+                if !session.isDemoMode, session.client != nil {
+                    Button {
+                        showAIInsightCacheClearConfirmation = true
+                    } label: {
+                        HStack {
+                            Text("清除本机 AI 赏析缓存")
+                                .foregroundStyle(
+                                    cachedAIInsightsCount > 0 ? .red : .secondary
+                                )
+                            Spacer()
+                            Text("\(cachedAIInsightsCount) 条")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(cachedAIInsightsCount == 0)
+                }
+
+                if settings.aiBaseURL != AIConfiguration.defaultBaseURL
+                    || settings.aiModel != AIConfiguration.defaultModel {
+                    Button("恢复 DeepSeek 默认参数") {
+                        settings.resetAIPreferences()
+                        aiConnectionMessage = nil
+                    }
+                }
+            }
+        } header: {
+            Text("AI 助手（DeepSeek）")
+        } footer: {
+            Text("默认使用 DeepSeek V4（deepseek-flash，基于 V4.1-Flash，也可切换 deepseek-v4-pro；已针对 V4 自动关闭默认思考模式以保证响应速度与 JSON 稳定）。API Key 仅保存在本机系统 Keychain，不写入代码也不上传至 Navidrome；翻译与赏析结果会自动缓存在本机。")
+        }
+    }
+
+    private var aiModelPresetBinding: Binding<String> {
+        Binding(
+            get: {
+                if settings.aiModel == AIConfiguration.defaultModel
+                    || settings.aiModel == AIConfiguration.proModel {
+                    return settings.aiModel
+                }
+                return "__custom__"
+            },
+            set: { newValue in
+                if newValue != "__custom__" {
+                    settings.aiModel = newValue
+                    aiConnectionMessage = nil
+                }
+            }
+        )
+    }
+
+    private func testAIConnection() async {
+        guard let configuration = settings.aiConfiguration, !isTestingAI else {
+            return
+        }
+        isTestingAI = true
+        aiConnectionMessage = nil
+        defer { isTestingAI = false }
+        do {
+            try await DeepSeekService().testConnection(configuration: configuration)
+            aiConnectionSucceeded = true
+            aiConnectionMessage = "连接成功，DeepSeek 服务可用。"
+        } catch is CancellationError {
+            return
+        } catch {
+            aiConnectionSucceeded = false
+            aiConnectionMessage = error.localizedDescription
+        }
+    }
+
     private func refreshCachedLyricsCount() {
         guard let client = session.client, !session.isDemoMode else {
             cachedLyricsCount = 0
@@ -374,5 +580,14 @@ struct SettingsView: View {
         }
         let accountKey = NaviLyricsStore.accountCacheKey(for: client)
         cachedLyricsCount = LyricsDiskCache.shared.cachedCount(accountKey: accountKey)
+    }
+
+    private func refreshCachedAIInsightsCount() {
+        guard let client = session.client, !session.isDemoMode else {
+            cachedAIInsightsCount = 0
+            return
+        }
+        let accountKey = NaviLyricsStore.accountCacheKey(for: client)
+        cachedAIInsightsCount = AIMusicInsightCache.shared.cachedCount(accountKey: accountKey)
     }
 }

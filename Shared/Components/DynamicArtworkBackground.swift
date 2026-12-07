@@ -9,6 +9,7 @@ struct DynamicArtworkBackground: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
     @State private var palette: ArtworkPalette?
 
     private var activePalette: ArtworkPalette {
@@ -18,8 +19,8 @@ struct DynamicArtworkBackground: View {
     var body: some View {
         TimelineView(
             .animation(
-                minimumInterval: 1.0 / 24.0,
-                paused: reduceMotion || !isAnimating
+                minimumInterval: 1.0 / 10.0,
+                paused: reduceMotion || !isAnimating || scenePhase != .active
             )
         ) { timeline in
             let phase = reduceMotion

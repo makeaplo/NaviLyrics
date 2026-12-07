@@ -79,32 +79,208 @@ nonisolated enum LyricParser {
             in: line,
             range: NSRange(line.startIndex..., in: line)
         )
-        guard let lastMatch = matches.last else { return [] }
+        guard !matches.isEmpty else { return [] }
 
-        let textStart = NSMaxRange(lastMatch.range)
-        let text = storage.substring(from: textStart)
-            .trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return [] }
-
-        return matches.compactMap { match in
-            guard let minutes = integer(in: match.range(at: 1), from: storage) else {
-                return nil
+        // Only leading contiguous `[mm:ss.xx]` tags are line-start timestamps
+        // (supporting repeated-chorus lines like `[00:10.00][00:40.00]副歌`).
+        // Any timestamps appearing after lyric text are inline word timestamps
+        // (Enhanced LRC, e.g. `[00:35.00]爱[00:35.67]你[00:36.36]`).
+        var leadingMatches: [NSTextCheckingResult] = []
+        var cursor = 0
+        for match in matches {
+            let prefix = storage.substring(
+                with: NSRange(location: cursor, length: match.range.location - cursor)
+            )
+            if prefix.trimmingCharacters(in: .whitespaces).isEmpty {
+                leadingMatches.append(match)
+                cursor = NSMaxRange(match.range)
+            } else {
+                break
             }
-            let rawSeconds = storage.substring(with: match.range(at: 2))
-                .replacingOccurrences(of: ":", with: ".")
-            guard let seconds = Double(rawSeconds) else { return nil }
-            let time = Double(minutes) * 60 + seconds
-            guard time.isFinite else { return nil }
-            return LyricLine(time: time, text: text)
         }
+        guard let lastLeading = leadingMatches.last else { return [] }
+
+        let rawContent = storage.substring(from: NSMaxRange(lastLeading.range))
+            .trimmingCharacters(in: .whitespaces)
+        guard !rawContent.isEmpty else { return [] }
+
+        let lineTimes: [TimeInterval] = leadingMatches.compactMap { match in
+            parseTimestamp(match: match, in: storage)
+        }
+        guard !lineTimes.isEmpty else { return [] }
+
+        if lineTimes.count == 1 {
+            let enhanced = parseEnhancedLine(
+                startTime: lineTimes[0],
+                rawText: rawContent,
+                fallbackEndTime: nil
+            )
+            return enhanced.text.isEmpty ? [] : [enhanced]
+        }
+
+        let cleanText = stripInlineTimestamps(from: rawContent)
+        guard !cleanText.isEmpty else { return [] }
+        return lineTimes.map { LyricLine(time: $0, text: cleanText) }
     }
+
+    /// Parses Enhanced LRC word/syllable timestamps embedded inside a lyric line, supporting
+    /// both `[mm:ss.xx]` (e.g. `爱[00:35.67]你[00:36.36]`) and `<mm:ss.xx>` (e.g. `<00:12.00>City <00:12.50>lights`).
+    static func parseEnhancedLine(
+        startTime: TimeInterval,
+        rawText: String,
+        fallbackEndTime: TimeInterval?
+    ) -> LyricLine {
+        guard let inlineTimestampExpression else {
+            return LyricLine(
+                time: startTime,
+                duration: fallbackEndTime.map { max($0 - startTime, 0.05) },
+                text: rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let storage = trimmed as NSString
+        let matches = inlineTimestampExpression.matches(
+            in: trimmed,
+            range: NSRange(location: 0, length: storage.length)
+        )
+        guard !matches.isEmpty else {
+            return LyricLine(
+                time: startTime,
+                duration: fallbackEndTime.map { max($0 - startTime, 0.05) },
+                text: trimmed
+            )
+        }
+
+        struct Segment {
+            let text: String
+            let startTime: TimeInterval
+            let explicitEndTime: TimeInterval?
+        }
+
+        var segments: [Segment] = []
+        var cursor = 0
+        var activeStart = startTime
+        var latestTimestamp = startTime
+
+        for match in matches {
+            let matchStart = match.range.location
+            let timestamp = parseTimestamp(match: match, in: storage) ?? activeStart
+            if timestamp > latestTimestamp {
+                latestTimestamp = timestamp
+            }
+
+            if matchStart > cursor {
+                let piece = storage.substring(
+                    with: NSRange(location: cursor, length: matchStart - cursor)
+                )
+                if !piece.isEmpty {
+                    // Text before an inline timestamp ends at that timestamp
+                    // (e.g. `爱[00:35.67]你[00:36.36]` -> "爱" is startTime...35.67, "你" is 35.67...36.36).
+                    segments.append(
+                        Segment(
+                            text: piece,
+                            startTime: activeStart,
+                            explicitEndTime: max(timestamp, activeStart)
+                        )
+                    )
+                }
+            }
+
+            activeStart = timestamp
+            cursor = NSMaxRange(match.range)
+        }
+
+        if cursor < storage.length {
+            let trailingPiece = storage.substring(from: cursor)
+            if !trailingPiece.isEmpty {
+                segments.append(
+                    Segment(
+                        text: trailingPiece,
+                        startTime: activeStart,
+                        explicitEndTime: fallbackEndTime.map { max($0, activeStart) }
+                    )
+                )
+            }
+        }
+
+        let fullText = segments.map(\.text).joined()
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fullText.isEmpty else {
+            return LyricLine(time: startTime, text: "")
+        }
+
+        var syllables: [LyricSyllable] = []
+        syllables.reserveCapacity(segments.count)
+        for index in segments.indices {
+            let segment = segments[index]
+            let endTime: TimeInterval
+            if let explicit = segment.explicitEndTime, explicit > segment.startTime {
+                endTime = explicit
+            } else if index + 1 < segments.count {
+                endTime = max(segments[index + 1].startTime, segment.startTime + 0.05)
+            } else if let fallbackEndTime, fallbackEndTime > segment.startTime {
+                endTime = fallbackEndTime
+            } else {
+                endTime = segment.startTime + max(Double(segment.text.count) * 0.28, 0.25)
+            }
+            syllables.append(
+                LyricSyllable(
+                    text: segment.text,
+                    startTime: segment.startTime,
+                    endTime: max(endTime, segment.startTime + 0.02)
+                )
+            )
+        }
+
+        let resolvedStart = syllables.first?.startTime ?? startTime
+        let resolvedEnd = max(
+            syllables.last?.endTime ?? latestTimestamp,
+            latestTimestamp,
+            fallbackEndTime ?? resolvedStart + 0.2
+        )
+        return LyricLine(
+            time: min(startTime, resolvedStart),
+            duration: max(resolvedEnd - min(startTime, resolvedStart), 0.05),
+            text: fullText,
+            syllables: syllables
+        )
+    }
+
+    private static func stripInlineTimestamps(from raw: String) -> String {
+        guard let inlineTimestampExpression else {
+            return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let range = NSRange(raw.startIndex..., in: raw)
+        return inlineTimestampExpression
+            .stringByReplacingMatches(in: raw, options: [], range: range, withTemplate: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func parseTimestamp(
+        match: NSTextCheckingResult,
+        in storage: NSString
+    ) -> TimeInterval? {
+        guard let minutes = integer(in: match.range(at: 1), from: storage) else {
+            return nil
+        }
+        let rawSeconds = storage.substring(with: match.range(at: 2))
+            .replacingOccurrences(of: ":", with: ".")
+        guard let seconds = Double(rawSeconds) else { return nil }
+        let time = Double(minutes) * 60 + seconds
+        return time.isFinite ? time : nil
+    }
+
+    private static let inlineTimestampExpression: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"[\[<](\d+):(\d+(?:[.:]\d+)?)[\]>]"#
+    )
 
     private static func inferringDurations(in lines: [LyricLine]) -> [LyricLine] {
         lines.enumerated().map { index, line in
             let nextLineTime = index + 1 < lines.count
                 ? lines[index + 1].time
                 : nil
-            let inferredDuration = nextLineTime.flatMap { nextTime in
+            let inferredDuration = line.duration ?? nextLineTime.flatMap { nextTime in
                 let duration = nextTime - line.time
                 return duration > 0 ? duration : nil
             } ?? estimatedLastLineDuration(for: line.text)

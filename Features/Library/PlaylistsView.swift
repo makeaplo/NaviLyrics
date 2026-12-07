@@ -174,6 +174,7 @@ struct PlaylistDetailView: View {
     @State private var loadRevision = 0
     @State private var requestRevision = UUID()
     @State private var showSongPicker = false
+    @State private var showAIInsight = false
     @State private var operationErrorMessage: String?
     @State private var updatingSongIndex: Int?
     @State private var isMutatingPlaylist = false
@@ -285,6 +286,12 @@ struct PlaylistDetailView: View {
                     }
                     .disabled(isMutatingPlaylist)
                 } else {
+                    Button {
+                        showAIInsight = true
+                    } label: {
+                        Label("AI 歌单解读", systemImage: "sparkles")
+                    }
+
                     Menu {
                         Button {
                             withAnimation { editMode = .active }
@@ -338,6 +345,23 @@ struct PlaylistDetailView: View {
         }
         .task(id: loadRevision) { await load() }
         .refreshable { await load() }
+        .sheet(isPresented: $showAIInsight) {
+            AIMusicInsightSheet(
+                target: .playlist(
+                    id: playlist.id,
+                    name: playlist.name,
+                    songCount: displayedSongCount,
+                    sampleTracks: songs.map {
+                        $0.artist.isEmpty ? $0.title : "\($0.title) - \($0.artist)"
+                    }
+                ),
+                artworkURL: client.coverURL(
+                    coverArt: playlist.coverArt,
+                    size: 400
+                ),
+                accountKey: NaviLyricsStore.accountCacheKey(for: client)
+            )
+        }
         .sheet(isPresented: $showSongPicker) {
             PlaylistSongPickerView(
                 client: client,

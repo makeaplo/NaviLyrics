@@ -199,6 +199,54 @@ final class AppSettings {
         }
     }
 
+    // MARK: AI 助手（DeepSeek）
+
+    var aiEnabled: Bool = true {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(aiEnabled, forKey: "ai.enabled")
+        }
+    }
+    var aiBaseURL: String = AIConfiguration.defaultBaseURL {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(aiBaseURL, forKey: "ai.baseURL")
+        }
+    }
+    var aiModel: String = AIConfiguration.defaultModel {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(aiModel, forKey: "ai.model")
+        }
+    }
+    var aiAutoTranslateLyrics: Bool = true {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(aiAutoTranslateLyrics, forKey: "ai.autoTranslateLyrics")
+        }
+    }
+    var aiAPIKey: String = "" {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            let trimmed = aiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                aiKeyStore.delete()
+            } else {
+                _ = aiKeyStore.save(trimmed)
+            }
+        }
+    }
+
+    var aiConfiguration: AIConfiguration? {
+        guard aiEnabled else { return nil }
+        let config = AIConfiguration(
+            baseURL: aiBaseURL,
+            model: aiModel,
+            apiKey: aiAPIKey
+        )
+        return config.isUsable ? config : nil
+    }
+
     // MARK: 服务器
 
     var serverURL = ""
@@ -210,13 +258,21 @@ final class AppSettings {
 
     private let defaults: UserDefaults
     private let credentialStore: any PasswordCredentialStore
+    private let aiKeyStore: any PasswordCredentialStore
+    private var isLoadingAIPreferences = false
     private static let securePasswordFlag = "connection.passwordSavedSecurely"
 
-    init(defaults: UserDefaults = .standard, credentialStore: any PasswordCredentialStore = PasswordKeychain()) {
+    init(
+        defaults: UserDefaults = .standard,
+        credentialStore: any PasswordCredentialStore = PasswordKeychain(),
+        aiKeyStore: any PasswordCredentialStore = AIAPIKeyKeychain()
+    ) {
         self.defaults = defaults
         self.credentialStore = credentialStore
+        self.aiKeyStore = aiKeyStore
         load()
         loadLyricsPreferences()
+        loadAIPreferences()
     }
 
     func save() {
@@ -395,6 +451,34 @@ final class AppSettings {
         }
     }
 
+    func resetAIPreferences() {
+        aiBaseURL = AIConfiguration.defaultBaseURL
+        aiModel = AIConfiguration.defaultModel
+        aiAutoTranslateLyrics = true
+    }
+
+    private func loadAIPreferences() {
+        isLoadingAIPreferences = true
+        defer { isLoadingAIPreferences = false }
+        loadBoolean("ai.enabled", into: &aiEnabled)
+        if let savedBaseURL = defaults.string(forKey: "ai.baseURL"),
+           !savedBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            aiBaseURL = savedBaseURL
+        }
+        if let savedModel = defaults.string(forKey: "ai.model")?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !savedModel.isEmpty {
+            if AIConfiguration.legacyModels.contains(savedModel.lowercased()) {
+                aiModel = AIConfiguration.defaultModel
+                defaults.set(aiModel, forKey: "ai.model")
+            } else {
+                aiModel = savedModel
+            }
+        }
+        loadBoolean("ai.autoTranslateLyrics", into: &aiAutoTranslateLyrics)
+        aiAPIKey = aiKeyStore.load() ?? ""
+    }
+
     private func loadBoolean(_ key: String, into value: inout Bool) {
         guard defaults.object(forKey: key) != nil else { return }
         value = defaults.bool(forKey: key)
@@ -429,6 +513,58 @@ struct PasswordKeychain: PasswordCredentialStore {
     @discardableResult
     func save(_ password: String) -> Bool {
         guard let data = password.data(using: .utf8) else { return false }
+        let attributes = [kSecValueData as String: data]
+        let status = SecItemUpdate(
+            Self.baseQuery as CFDictionary,
+            attributes as CFDictionary
+        )
+        if status == errSecSuccess {
+            return true
+        }
+        if status == errSecItemNotFound {
+            var item = Self.baseQuery
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] =
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    func delete() {
+        SecItemDelete(Self.baseQuery as CFDictionary)
+    }
+
+    private static var baseQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+}
+
+struct AIAPIKeyKeychain: PasswordCredentialStore {
+    private static let service = "com.makeapp.NaviLyrics.ai"
+    private static let account = "deepseek-api-key"
+
+    func load() -> String? {
+        var query = Self.baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item)
+                == errSecSuccess,
+              let data = item as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    @discardableResult
+    func save(_ apiKey: String) -> Bool {
+        guard let data = apiKey.data(using: .utf8) else { return false }
         let attributes = [kSecValueData as String: data]
         let status = SecItemUpdate(
             Self.baseQuery as CFDictionary,

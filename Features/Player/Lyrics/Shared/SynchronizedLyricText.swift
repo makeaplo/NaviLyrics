@@ -40,6 +40,7 @@ struct SynchronizedLyricText: View {
 
     @Environment(\.accessibilityReduceMotion) private var accessibilityReduceMotion
     @Environment(\.effectiveLyricsRefreshRate) private var effectiveLyricsRefreshRate
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(PlayerStore.self) private var player
     @Environment(AppSettings.self) private var settings
 
@@ -364,7 +365,7 @@ struct SynchronizedLyricText: View {
         TimelineView(
             .animation(
                 minimumInterval: effectiveLyricsRefreshRate.minimumInterval,
-                paused: !player.isPlaying
+                paused: !player.isPlaying || scenePhase != .active
             )
         ) { context in
             let playbackTime = player.estimatedProgress(at: context.date)

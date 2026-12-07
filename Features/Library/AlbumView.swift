@@ -12,6 +12,7 @@ struct AlbumView: View {
     @State private var errorMessage: String?
     @State private var loadRevision = 0
     @State private var requestRevision = UUID()
+    @State private var showAIInsight = false
 
     var body: some View {
         List {
@@ -55,6 +56,31 @@ struct AlbumView: View {
         .listStyle(.insetGrouped)
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showAIInsight = true
+                } label: {
+                    Label("AI 专辑导赏", systemImage: "sparkles")
+                }
+            }
+        }
+        .sheet(isPresented: $showAIInsight) {
+            AIMusicInsightSheet(
+                target: .album(
+                    id: album.id,
+                    title: album.title,
+                    artist: album.artist,
+                    year: album.year,
+                    trackTitles: songs.map(\.title)
+                ),
+                artworkURL: client.coverURL(
+                    coverArt: album.coverArt,
+                    size: 400
+                ),
+                accountKey: NaviLyricsStore.accountCacheKey(for: client)
+            )
+        }
         .task(id: loadRevision) { await load() }
         .refreshable { await load() }
     }

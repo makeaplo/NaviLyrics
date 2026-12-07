@@ -9,8 +9,8 @@ struct LyricsRefreshRate: Equatable, Sendable {
         1.0 / Double(max(framesPerSecond, 1))
     }
 
-    static let standard = LyricsRefreshRate(framesPerSecond: 60)
-    static let efficient = LyricsRefreshRate(framesPerSecond: 30)
+    static let standard = LyricsRefreshRate(framesPerSecond: 40)
+    static let efficient = LyricsRefreshRate(framesPerSecond: 24)
 }
 
 private struct EffectiveLyricsRefreshRateKey: EnvironmentKey {

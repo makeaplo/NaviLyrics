@@ -14,6 +14,7 @@ struct PlayerView: View {
     @State private var handledLyricsReloadRevision = 0
     @State private var showQueue = false
     @State private var showMoreActions = false
+    @State private var showSongInsight = false
     @State private var showPlaylistPicker = false
     @State private var exportedLRCURL: IdentifiableURL?
     @State private var favoriteHapticTrigger = 0
@@ -65,7 +66,7 @@ struct PlayerView: View {
             prefetchNextLyrics()
         }
         .alert(
-            "在线歌词提示",
+            "歌词提示",
             isPresented: Binding(
                 get: { lyricsStore?.onlineFetchNotice != nil },
                 set: { isPresented in
@@ -85,6 +86,27 @@ struct PlayerView: View {
             PlayerQueueView()
                 .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $showSongInsight) {
+            if let song = player.currentSong,
+               let client = session.client {
+                let excerpt = (lyricsStore?.lyrics ?? [])
+                    .map(\.text)
+                    .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    .prefix(20)
+                    .joined(separator: "\n")
+                AIMusicInsightSheet(
+                    target: .song(
+                        id: song.id,
+                        title: song.title,
+                        artist: song.artist,
+                        album: song.album,
+                        lyricsExcerpt: excerpt.isEmpty ? nil : excerpt
+                    ),
+                    artworkURL: song.artworkURL,
+                    accountKey: NaviLyricsStore.accountCacheKey(for: client)
+                )
+            }
+        }
         .sheet(isPresented: $showMoreActions) {
             if let song = player.currentSong {
                 PlayerMoreActionsSheet(
@@ -94,7 +116,16 @@ struct PlayerView: View {
                     canOpenQueue: !player.queue.isEmpty,
                     canFetchOnlineLyrics: !session.isDemoMode,
                     isFetchingOnlineLyrics: lyricsStore?.isFetchingOnlineLyrics == true,
+                    hasLyrics: !(lyricsStore?.lyrics.isEmpty ?? true),
+                    isTranslatingWithAI: lyricsStore?.isTranslatingWithAI == true,
                     canExportLRC: !(lyricsStore?.exportableLRC?.isEmpty ?? true),
+                    onShowSongInsight: {
+                        showMoreActions = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            showSongInsight = true
+                        }
+                    },
                     onAddToPlaylist: {
                         showMoreActions = false
                         Task { @MainActor in
@@ -114,6 +145,10 @@ struct PlayerView: View {
                             try? await Task.sleep(for: .milliseconds(260))
                             showQueue = true
                         }
+                    },
+                    onTranslateWithAI: {
+                        showMoreActions = false
+                        translateLyricsWithAIManually()
                     },
                     onFetchOnlineLyrics: {
                         showMoreActions = false
@@ -322,6 +357,21 @@ struct PlayerView: View {
                         onInterfaceVisibilityChange: { _ in },
                         onInitialFocusPrepared: {}
                     )
+                    .overlay(alignment: .top) {
+                        if lyricsStore.isTranslatingWithAI {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("DeepSeek 正在意境翻译…")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                            .padding(.top, 6)
+                            .transition(.opacity)
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -517,6 +567,7 @@ struct PlayerView: View {
         }
         updateHighlight(at: player.estimatedProgress())
         store.prefetch(for: player.nextSong)
+        triggerAutoTranslationIfNeeded(for: song, in: store)
     }
 
     private func prefetchNextLyrics() {
@@ -576,6 +627,51 @@ struct PlayerView: View {
         let songID = song.id
         Task {
             await store.loadFromOnlineLyrics(for: song)
+            guard player.currentSong?.id == songID else { return }
+            updateHighlight(at: player.estimatedProgress())
+            triggerAutoTranslationIfNeeded(for: song, in: store)
+        }
+    }
+
+    private func triggerAutoTranslationIfNeeded(
+        for song: NowPlayingSong,
+        in store: NaviLyricsStore
+    ) {
+        guard settings.aiAutoTranslateLyrics,
+              settings.lyricsTranslationEnabled,
+              let aiConfig = settings.aiConfiguration,
+              DeepSeekService.needsChineseTranslation(lines: store.lyrics) else {
+            return
+        }
+        let songID = song.id
+        Task {
+            await store.translateLyricsWithAI(
+                for: song,
+                configuration: aiConfig,
+                isAutomatic: true
+            )
+            guard player.currentSong?.id == songID else { return }
+            updateHighlight(at: player.estimatedProgress())
+        }
+    }
+
+    private func translateLyricsWithAIManually() {
+        guard let song = player.currentSong,
+              let store = lyricsStore,
+              !store.lyrics.isEmpty else {
+            return
+        }
+        guard let aiConfig = settings.aiConfiguration else {
+            store.presentNotice("尚未配置 DeepSeek API Key。请前往「设置 → AI 助手（DeepSeek）」填入 API Key 后即可逐行意境翻译。")
+            return
+        }
+        let songID = song.id
+        Task {
+            await store.translateLyricsWithAI(
+                for: song,
+                configuration: aiConfig,
+                isAutomatic: false
+            )
             guard player.currentSong?.id == songID else { return }
             updateHighlight(at: player.estimatedProgress())
         }
@@ -1070,10 +1166,14 @@ private struct PlayerMoreActionsSheet: View {
     let canOpenQueue: Bool
     let canFetchOnlineLyrics: Bool
     let isFetchingOnlineLyrics: Bool
+    let hasLyrics: Bool
+    let isTranslatingWithAI: Bool
     let canExportLRC: Bool
+    let onShowSongInsight: () -> Void
     let onAddToPlaylist: () -> Void
     let onOpenAlbum: () -> Void
     let onOpenQueue: () -> Void
+    let onTranslateWithAI: () -> Void
     let onFetchOnlineLyrics: () -> Void
     let onExportLRC: () -> Void
     let onReloadServerLyrics: () -> Void
@@ -1102,6 +1202,10 @@ private struct PlayerMoreActionsSheet: View {
                 }
 
                 Section {
+                    Button(action: onShowSongInsight) {
+                        Label("AI 歌曲赏析", systemImage: "sparkles")
+                    }
+
                     Button(action: onAddToPlaylist) {
                         Label("加入播放列表", systemImage: "text.badge.plus")
                     }
@@ -1119,6 +1223,18 @@ private struct PlayerMoreActionsSheet: View {
                 }
 
                 Section(lyricsHeader) {
+                    if hasLyrics {
+                        Button(action: onTranslateWithAI) {
+                            Label(
+                                isTranslatingWithAI
+                                    ? "正在由 DeepSeek 翻译歌词…"
+                                    : "AI 意境翻译成简体中文",
+                                systemImage: "character.bubble"
+                            )
+                        }
+                        .disabled(isTranslatingWithAI)
+                    }
+
                     if canFetchOnlineLyrics {
                         Button(action: onFetchOnlineLyrics) {
                             Label(

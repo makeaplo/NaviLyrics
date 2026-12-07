@@ -204,7 +204,6 @@ struct RootView: View {
                 }
             }
             .scaleEffect(isPlayerPresented ? 0.965 : 1)
-            .blur(radius: isPlayerPresented ? 2 : 0)
             .accessibilityHidden(isPlayerPresented)
             .allowsHitTesting(!isPlayerPresented)
             .clipShape(

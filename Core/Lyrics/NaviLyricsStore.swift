@@ -81,6 +81,7 @@ final class NaviLyricsStore {
     private(set) var lyrics: [LyricLine] = []
     private(set) var isLoading = false
     private(set) var isFetchingOnlineLyrics = false
+    private(set) var isTranslatingWithAI = false
     private(set) var errorMessage: String?
     private(set) var onlineFetchNotice: String?
     private(set) var lyricsOrigin: LyricsOrigin?
@@ -91,6 +92,7 @@ final class NaviLyricsStore {
     var allowsExternalFallback: Bool
     private let externalProvider: (any ExternalLyricsProvider)?
     private let diskCache: LyricsDiskCache?
+    private let aiService: any AIMusicService
     private var activeLoadID = UUID()
     private var prefetchKey: CacheKey?
     private var prefetchTask: Task<Void, Never>?
@@ -99,12 +101,14 @@ final class NaviLyricsStore {
         client: SubsonicClient,
         allowsExternalFallback: Bool = true,
         externalProvider: (any ExternalLyricsProvider)? = LRCLIBLyricsProvider(),
-        diskCache: LyricsDiskCache? = .shared
+        diskCache: LyricsDiskCache? = .shared,
+        aiService: any AIMusicService = DeepSeekService()
     ) {
         self.client = client
         self.allowsExternalFallback = allowsExternalFallback
         self.externalProvider = externalProvider
         self.diskCache = client.isDemoMode ? nil : diskCache
+        self.aiService = aiService
     }
 
     static func accountCacheKey(for client: SubsonicClient) -> String {
@@ -188,6 +192,192 @@ final class NaviLyricsStore {
 
     func dismissOnlineFetchNotice() {
         onlineFetchNotice = nil
+    }
+
+    func presentNotice(_ message: String) {
+        onlineFetchNotice = message
+    }
+
+    /// Translates the currently displayed lyrics line-by-line into context-aware
+    /// Simplified Chinese using DeepSeek, preserving word-by-word syllables and
+    /// writing the result back to local memory & disk cache.
+    func translateLyricsWithAI(
+        for song: NowPlayingSong,
+        configuration: AIConfiguration,
+        isAutomatic: Bool = false
+    ) async {
+        guard !lyrics.isEmpty, !isTranslatingWithAI else { return }
+
+        let initialLoadID = activeLoadID
+        let sourceLines = lyrics
+        let sourceOrigin = lyricsOrigin ?? .navidrome
+        isTranslatingWithAI = true
+        if !isAutomatic {
+            onlineFetchNotice = nil
+        }
+        defer {
+            isTranslatingWithAI = false
+        }
+
+        do {
+            let translations = try await aiService.translateLyrics(
+                song: song,
+                lines: sourceLines,
+                configuration: configuration
+            )
+            try Task.checkCancellation()
+            guard activeLoadID == initialLoadID else { return }
+
+            var appliedCount = 0
+            let updatedLines = sourceLines.enumerated().map { index, line -> LyricLine in
+                if let translated = translations[index]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !translated.isEmpty {
+                    appliedCount += 1
+                    return line.attachingTranslation(translated)
+                }
+                return line
+            }
+            guard appliedCount > 0 else {
+                if !isAutomatic {
+                    onlineFetchNotice = "AI 未返回新的简体中文译文，已保留当前歌词。"
+                }
+                return
+            }
+
+            let formattedLRC = LRCFormatter.format(
+                lines: updatedLines,
+                title: song.title,
+                artist: song.artist,
+                album: song.album
+            )
+            let key = CacheKey(connectionID: client.connectionID, songID: song.id)
+            let outcome = CachedOutcome.lyrics(
+                lines: updatedLines,
+                origin: sourceOrigin,
+                exportableLRC: formattedLRC,
+                fromLocalCache: loadedFromLocalCache
+            )
+            LyricsPrefetchCache.shared.store(outcome, for: key)
+
+            if let diskCache {
+                let accountKey = Self.accountCacheKey(for: client)
+                let existingRecord = await Self.loadDiskRecord(
+                    diskCache: diskCache,
+                    accountKey: accountKey,
+                    songID: song.id
+                )
+                let persistedTracks = Self.makePersistedTracksWithTranslations(
+                    from: updatedLines,
+                    existingTracks: existingRecord?.structuredTracks,
+                    song: song
+                )
+                await Self.saveDiskRecord(
+                    CachedLyricsRecord(
+                        songID: song.id,
+                        origin: sourceOrigin,
+                        rawLRC: formattedLRC,
+                        structuredTracks: persistedTracks,
+                        savedAt: Date()
+                    ),
+                    diskCache: diskCache,
+                    accountKey: accountKey
+                )
+            }
+
+            guard activeLoadID == initialLoadID else { return }
+            apply(outcome)
+        } catch is CancellationError {
+            return
+        } catch {
+            guard activeLoadID == initialLoadID else { return }
+            if !isAutomatic {
+                onlineFetchNotice = "AI 歌词翻译失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private nonisolated static func makePersistedTracksWithTranslations(
+        from lines: [LyricLine],
+        existingTracks: [SubsonicStructuredLyrics]?,
+        song: NowPlayingSong
+    ) -> [SubsonicStructuredLyrics] {
+        let translationLines = lines.compactMap { line -> SubsonicStructuredLyricLine? in
+            guard let translation = line.translation?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !translation.isEmpty else {
+                return nil
+            }
+            return SubsonicStructuredLyricLine(
+                start: Int((max(line.time, 0) * 1_000).rounded()),
+                value: translation
+            )
+        }
+        let translationTrack = SubsonicStructuredLyrics(
+            displayArtist: song.artist,
+            displayTitle: song.title,
+            lang: "zho",
+            kind: "translation",
+            synced: true,
+            line: translationLines,
+            cueLine: nil
+        )
+
+        if var tracks = existingTracks, !tracks.isEmpty {
+            tracks.removeAll { $0.kind?.lowercased() == "translation" }
+            if !translationLines.isEmpty {
+                tracks.append(translationTrack)
+            }
+            return tracks
+        }
+
+        let mainTrack: SubsonicStructuredLyrics
+        if lines.contains(where: \.isSyllableSynced) {
+            let cueLines = lines.map { line -> SubsonicStructuredCueLine in
+                let startMS = Int((max(line.time, 0) * 1_000).rounded())
+                let endMS: Int? = line.duration.map {
+                    Int((max(line.time + $0, line.time) * 1_000).rounded())
+                }
+                let cues = line.syllables.map { syllable in
+                    SubsonicStructuredCue(
+                        start: Int((max(syllable.startTime, 0) * 1_000).rounded()),
+                        end: Int((max(syllable.endTime, syllable.startTime) * 1_000).rounded()),
+                        value: syllable.text
+                    )
+                }
+                return SubsonicStructuredCueLine(
+                    start: startMS,
+                    end: endMS,
+                    value: line.text,
+                    cue: cues.isEmpty ? nil : cues
+                )
+            }
+            mainTrack = SubsonicStructuredLyrics(
+                displayArtist: song.artist,
+                displayTitle: song.title,
+                lang: nil,
+                kind: "main",
+                synced: true,
+                line: nil,
+                cueLine: cueLines
+            )
+        } else {
+            let mainLines = lines.map { line in
+                SubsonicStructuredLyricLine(
+                    start: Int((max(line.time, 0) * 1_000).rounded()),
+                    value: line.text
+                )
+            }
+            mainTrack = SubsonicStructuredLyrics(
+                displayArtist: song.artist,
+                displayTitle: song.title,
+                lang: nil,
+                kind: "main",
+                synced: true,
+                line: mainLines,
+                cueLine: nil
+            )
+        }
+
+        return translationLines.isEmpty ? [mainTrack] : [mainTrack, translationTrack]
     }
 
     /// Explicitly fetches lyrics from the online provider (LRCLIB), even when local cache
@@ -535,17 +725,25 @@ final class NaviLyricsStore {
             let safeRaw = String(
                 raw.prefix(Self.maximumRawLyricCharacterCount)
             )
-            let parsedLyrics = LyricParser.parseLRC(
+            let yrcLyrics = LyricParser.parseYRC(
                 safeRaw,
                 maxLines: Self.maximumLyricLineCount
             )
-            if parsedLyrics.isEmpty {
-                loadedLyrics = makeUntimedLyrics(
-                    from: safeRaw,
-                    songDuration: songDuration
-                )
+            if !yrcLyrics.isEmpty {
+                loadedLyrics = yrcLyrics
             } else {
-                loadedLyrics = parsedLyrics
+                let parsedLyrics = LyricParser.parseLRC(
+                    safeRaw,
+                    maxLines: Self.maximumLyricLineCount
+                )
+                if parsedLyrics.isEmpty {
+                    loadedLyrics = makeUntimedLyrics(
+                        from: safeRaw,
+                        songDuration: songDuration
+                    )
+                } else {
+                    loadedLyrics = parsedLyrics
+                }
             }
         case let .structured(tracks):
             loadedLyrics = makeStructuredLyrics(
@@ -884,16 +1082,17 @@ final class NaviLyricsStore {
             .prefix(Self.maximumLyricLineCount)
         let safeTimedLines = Array(timedLines)
         if !safeTimedLines.isEmpty {
-            return safeTimedLines.enumerated().map { index, item in
+            return safeTimedLines.enumerated().compactMap { index, item in
                 let start = TimeInterval(item.0) / 1_000
                 let end = index + 1 < safeTimedLines.count
                     ? TimeInterval(safeTimedLines[index + 1].0) / 1_000
                     : max(songDuration, start + 2)
-                return LyricLine(
-                    time: start,
-                    duration: max(end - start, 0.05),
-                    text: item.1
+                let parsed = LyricParser.parseEnhancedLine(
+                    startTime: start,
+                    rawText: item.1,
+                    fallbackEndTime: end
                 )
+                return parsed.text.isEmpty ? nil : parsed
             }
         }
 

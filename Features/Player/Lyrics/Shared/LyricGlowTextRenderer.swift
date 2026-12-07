@@ -301,21 +301,33 @@ nonisolated struct LyricGlowTextRenderer: TextRenderer {
             )
         }
 
+        let effectiveGlowStrength = state.glowStrength * effectsStrength
+        let effectiveBlurRadius = state.unplayedBlurRadius * CGFloat(effectsStrength)
+        let isFullyCompleted = playbackTime >= timing.endTime
+            && effectiveGlowStrength <= 0.001
+            && effectiveBlurRadius <= 0.001
+        if isFullyCompleted, revealMask != nil {
+            // Fast path: glyph is already fully revealed with no active glow/blur.
+            // Skip offscreen drawLayer + clipToLayer passes to drastically cut GPU heat.
+            runContext.draw(run)
+            return
+        }
+
         drawUnplayed(
             run,
-            blurRadius:
-                state.unplayedBlurRadius
-                * CGFloat(effectsStrength),
+            blurRadius: effectiveBlurRadius,
             effectsStrength: effectsStrength,
             in: &runContext
         )
-        guard let revealMask else { return }
+        guard let revealMask,
+              playbackTime >= timing.startTime || effectiveGlowStrength > 0.001 else {
+            return
+        }
 
         drawPlayed(
             run,
             revealMask: revealMask,
-            glowStrength:
-                state.glowStrength * effectsStrength,
+            glowStrength: effectiveGlowStrength,
             in: &runContext
         )
     }
@@ -493,21 +505,12 @@ nonisolated struct LyricGlowTextRenderer: TextRenderer {
         in context: inout GraphicsContext
     ) {
         let baseOpacity = style.glowOpacity * strength
-
+        // Single blended glow pass keeps the Apple Music bloom while halving GPU blur passes per glyph.
         drawGlowLayer(
             for: run,
             revealMask: revealMask,
-            radius: style.glowRadius
-                * Metrics.outerGlowRadiusMultiplier,
-            opacity: min(baseOpacity * Metrics.outerGlowOpacityMultiplier, 1),
-            in: &context
-        )
-        drawGlowLayer(
-            for: run,
-            revealMask: revealMask,
-            radius: style.glowRadius
-                * Metrics.innerGlowRadiusMultiplier,
-            opacity: min(baseOpacity, 1),
+            radius: style.glowRadius * 0.72,
+            opacity: min(baseOpacity * 0.85, 1),
             in: &context
         )
     }

@@ -469,21 +469,15 @@ struct AppleMusicLyricsView: View {
                                                 movementOffset: movementOffset,
                                                 viewportHeight: viewportHeight
                                             )
+                                        let distanceBlur = Self.lyricDistanceBlurRadius(
+                                            forPixelDistance: distance,
+                                            lyricStride: lyricStride,
+                                            intensity: activeBlurIntensity * activeDistanceBlurScale,
+                                            focusProgress: focusColorProgress
+                                        )
+                                        let combinedBlur = max(distanceBlur, focusBlurRadius)
                                         return content
-                                            .blur(
-                                                radius:
-                                                    Self.lyricDistanceBlurRadius(
-                                                        forPixelDistance:
-                                                            distance,
-                                                        lyricStride:
-                                                            lyricStride,
-                                                        intensity:
-                                                            activeBlurIntensity
-                                                                * activeDistanceBlurScale,
-                                                        focusProgress:
-                                                            focusColorProgress
-                                                    )
-                                            )
+                                            .blur(radius: combinedBlur)
                                             .opacity(
                                                 Self.lyricOpacity(
                                                     forPixelDistance: distance,
@@ -496,7 +490,6 @@ struct AppleMusicLyricsView: View {
                                             )
                                             .offset(y: movementOffset)
                                     }
-                                    .blur(radius: focusBlurRadius)
                                     .animation(
                                         focusEffectAnimation,
                                         value: focusBlurRadius

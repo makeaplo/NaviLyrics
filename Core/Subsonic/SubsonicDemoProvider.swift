@@ -180,7 +180,26 @@ final class SubsonicDemoState {
     }
 
     static func sampleLyrics(artist: String, title: String) -> SubsonicLyricsResult {
-        .structured([
+        if title == "City Rain" {
+            // Untranslated English demo track so AI translation can be tested in Demo Mode.
+            return .structured([
+                SubsonicStructuredLyrics(
+                    displayArtist: artist,
+                    displayTitle: title,
+                    lang: "en",
+                    kind: "main",
+                    synced: true,
+                    line: [
+                        SubsonicStructuredLyricLine(start: 0, value: "Neon reflections melt into the midnight rain"),
+                        SubsonicStructuredLyricLine(start: 7_000, value: "Subway windows blur the avenues we used to know"),
+                        SubsonicStructuredLyricLine(start: 14_000, value: "Every distant siren fades into a gentle refrain"),
+                        SubsonicStructuredLyricLine(start: 21_000, value: "Stay beneath the awning till the morning starts to glow"),
+                    ],
+                    cueLine: nil
+                ),
+            ])
+        }
+        return .structured([
             SubsonicStructuredLyrics(
                 displayArtist: artist,
                 displayTitle: title,
