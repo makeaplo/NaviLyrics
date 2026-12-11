@@ -248,6 +248,97 @@ final class PlayerRegressionTests: XCTestCase {
         try file.write(from: buffer)
     }
 
+    @MainActor
+    func testRestoringRawHTTPFLACStartsCleanlyFromZeroWithoutColdSeekDesync() throws {
+        let suite = "FLACRestore.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let account = LibraryIdentity.account(serverURL: "https://music.example", username: "alice")
+        defaults.set(try JSONSerialization.data(withJSONObject: [
+            "serverURL": account,
+            "queue": [[
+                "id": "flac-1",
+                "title": "Lossless Track",
+                "artist": "Artist",
+                "album": "Album",
+                "duration": 230,
+                "suffix": "flac",
+                "bitRate": 1788,
+            ]],
+            "queueIndex": 0,
+            "progress": 95,
+        ]), forKey: "lastPlaybackState.v3." + account)
+
+        let client = SubsonicClient(
+            baseURL: URL(string: "https://music.example")!,
+            username: "alice",
+            password: "secret"
+        )
+        let player = PlayerStore(defaults: defaults)
+        defer { player.reset() }
+        XCTAssertTrue(player.restoreLastPlayback(for: account, using: client))
+        XCTAssertEqual(player.currentSong?.id, "flac-1")
+        XCTAssertEqual(player.progress, 0)
+        XCTAssertEqual(player.estimatedProgress(), 0)
+        XCTAssertFalse(player.isRestoringPlayback)
+        XCTAssertTrue(player.canTogglePlayback)
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    @MainActor
+    func testShuffleTogglePreservesExactOccurrenceForDuplicateSongsAndSurvivesRestart() throws {
+        let suite = "ShuffleDuplicate.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let account = LibraryIdentity.account(serverURL: "https://music.example", username: "alice")
+        let client = SubsonicClient(
+            baseURL: URL(string: "https://music.example")!,
+            username: "alice",
+            password: "secret"
+        )
+
+        func makeTrack(_ id: String) -> NowPlayingSong {
+            NowPlayingSong(
+                id: id,
+                title: id,
+                artist: "Artist",
+                album: "Album",
+                duration: 180,
+                streamURL: URL(fileURLWithPath: "/nonexistent-\(id).m4a"),
+                artworkURL: nil,
+                suffix: "m4a"
+            )
+        }
+
+        let firstPlayer = PlayerStore(defaults: defaults)
+        defer { firstPlayer.reset() }
+        _ = firstPlayer.restoreLastPlayback(for: account, using: client)
+        firstPlayer.load(
+            queue: [makeTrack("A"), makeTrack("B"), makeTrack("A"), makeTrack("C")],
+            startingAt: 2, // Second "A", right before "C"
+            autoplay: false
+        )
+        XCTAssertEqual(firstPlayer.queueIndex, 2)
+        XCTAssertEqual(firstPlayer.nextSong?.id, "C")
+
+        firstPlayer.setShuffleEnabled(true)
+        XCTAssertEqual(firstPlayer.queueIndex, 0)
+        XCTAssertEqual(firstPlayer.currentSong?.id, "A")
+        firstPlayer.persistPlaybackState(force: true)
+
+        // Simulate app restart and then turn off shuffle -> must restore exact order and index 2 (second A).
+        let restoredPlayer = PlayerStore(defaults: defaults)
+        defer { restoredPlayer.reset() }
+        XCTAssertTrue(restoredPlayer.isShuffleEnabled)
+        XCTAssertTrue(restoredPlayer.restoreLastPlayback(for: account, using: client))
+        XCTAssertEqual(restoredPlayer.currentSong?.id, "A")
+
+        restoredPlayer.setShuffleEnabled(false)
+        XCTAssertEqual(restoredPlayer.queue.map(\.id), ["A", "B", "A", "C"])
+        XCTAssertEqual(restoredPlayer.queueIndex, 2)
+        XCTAssertEqual(restoredPlayer.nextSong?.id, "C")
+    }
+
     @MainActor private func song(_ id: String, duration: TimeInterval = 180) -> NowPlayingSong {
         NowPlayingSong(id: id, title: id, artist: "Artist", album: "Album", duration: duration,
                        streamURL: URL(string: "navi-demo://song/\(id)")!, artworkURL: nil)

@@ -22,10 +22,29 @@ nonisolated final class AIMusicInsightCache: Sendable {
         }
     }
 
-    func load(accountKey: String, targetKey: String) -> AIMusicInsight? {
+    func load(
+        accountKey: String,
+        legacyAccountKey: String? = nil,
+        targetKey: String
+    ) -> AIMusicInsight? {
         let url = fileURL(accountKey: accountKey, targetKey: targetKey)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(AIMusicInsight.self, from: data)
+        if let data = try? Data(contentsOf: url),
+           let insight = try? JSONDecoder().decode(AIMusicInsight.self, from: data) {
+            return insight
+        }
+        guard let legacyAccountKey,
+              legacyAccountKey != accountKey else {
+            return nil
+        }
+        let legacyURL = fileURL(accountKey: legacyAccountKey, targetKey: targetKey)
+        guard let data = try? Data(contentsOf: legacyURL),
+              let insight = try? JSONDecoder().decode(AIMusicInsight.self, from: data) else {
+            return nil
+        }
+        // Migrate pre-upgrade cache entry once to the canonical account directory.
+        save(insight, accountKey: accountKey, targetKey: targetKey)
+        try? FileManager.default.removeItem(at: legacyURL)
+        return insight
     }
 
     func save(_ insight: AIMusicInsight, accountKey: String, targetKey: String) {

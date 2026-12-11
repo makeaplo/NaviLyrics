@@ -6,6 +6,8 @@ import Foundation
 final class PlaybackPersistenceStore {
     struct RestoredSnapshot {
         let queue: [NowPlayingSong]
+        let queueEntryIDs: [UUID]
+        let originalQueue: [(entryID: UUID, song: NowPlayingSong)]
         let queueIndex: Int
         let progress: TimeInterval
         let queueRevision: String
@@ -61,6 +63,9 @@ final class PlaybackPersistenceStore {
         let queueIndex: Int
         let progress: TimeInterval
         let queueRevision: String?
+        let queueEntryIDs: [UUID]?
+        let originalQueue: [PersistedSong]?
+        let originalQueueEntryIDs: [UUID]?
     }
 
     private nonisolated struct PersistedPlaybackCursor: Codable, Sendable {
@@ -134,8 +139,31 @@ final class PlaybackPersistenceStore {
 
         let restoredQueue = state.queue.map { $0.makeNowPlayingSong(using: client) }
         guard restoredQueue.indices.contains(resolvedIndex) else { return nil }
+        let restoredEntryIDs: [UUID] = {
+            if let ids = state.queueEntryIDs, ids.count == restoredQueue.count {
+                return ids
+            }
+            return restoredQueue.map { _ in UUID() }
+        }()
+        let restoredOriginalQueue: [(entryID: UUID, song: NowPlayingSong)] = {
+            guard let persistedOriginal = state.originalQueue,
+                  !persistedOriginal.isEmpty else {
+                return []
+            }
+            let songs = persistedOriginal.map { $0.makeNowPlayingSong(using: client) }
+            let ids: [UUID]
+            if let persistedIDs = state.originalQueueEntryIDs,
+               persistedIDs.count == songs.count {
+                ids = persistedIDs
+            } else {
+                ids = songs.map { _ in UUID() }
+            }
+            return zip(ids, songs).map { (entryID: $0, song: $1) }
+        }()
         return RestoredSnapshot(
             queue: restoredQueue,
+            queueEntryIDs: restoredEntryIDs,
+            originalQueue: restoredOriginalQueue,
             queueIndex: resolvedIndex,
             progress: resolvedProgress.isFinite ? resolvedProgress : 0,
             queueRevision: state.queueRevision ?? UUID().uuidString
@@ -145,11 +173,19 @@ final class PlaybackPersistenceStore {
     func saveSnapshot(
         account: String,
         queue: [NowPlayingSong],
+        queueEntryIDs: [UUID] = [],
+        originalQueue: [(entryID: UUID, song: NowPlayingSong)] = [],
         queueIndex: Int,
         resolvedDuration: TimeInterval,
         progress: TimeInterval,
         queueRevision: String
     ) {
+        let persistedOriginal: [PersistedSong]? = originalQueue.isEmpty
+            ? nil
+            : originalQueue.map { PersistedSong(song: $0.song) }
+        let persistedOriginalIDs: [UUID]? = originalQueue.isEmpty
+            ? nil
+            : originalQueue.map(\.entryID)
         let state = PersistedPlaybackState(
             serverURL: account,
             queue: queue.enumerated().map { index, song in
@@ -160,7 +196,10 @@ final class PlaybackPersistenceStore {
             },
             queueIndex: queueIndex,
             progress: progress,
-            queueRevision: queueRevision
+            queueRevision: queueRevision,
+            queueEntryIDs: queueEntryIDs.count == queue.count ? queueEntryIDs : nil,
+            originalQueue: persistedOriginal,
+            originalQueueEntryIDs: persistedOriginalIDs
         )
         guard let data = try? JSONEncoder().encode(state) else { return }
         defaults.set(data, forKey: Self.playbackStateKey + account)

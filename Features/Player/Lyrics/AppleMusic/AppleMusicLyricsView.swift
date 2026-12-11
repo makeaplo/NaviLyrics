@@ -2413,7 +2413,7 @@ struct AppleMusicLyricsView: View {
         )
         browsingGeneration += 1
         isBrowsingLyrics = false
-        player.seek(to: line.time)
+        player.seek(to: line.time, source: "lyricTap")
     }
 
     private func holdSeekFeedbackUntilFocusCompletes(

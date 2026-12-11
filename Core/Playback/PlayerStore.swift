@@ -53,17 +53,23 @@ final class PlayerStore {
     private var playbackFailureObserver: NSObjectProtocol?
     private var audioSessionObservers: [NSObjectProtocol] = []
     private var itemStatusObservation: NSKeyValueObservation?
+    private var itemDurationObservation: NSKeyValueObservation?
     private var timeControlStatusObservation: NSKeyValueObservation?
     private var currentItemObservation: NSKeyValueObservation?
+    private var lastDiagnosticHeartbeatAt: Date = .distantPast
     private var restoreTimeoutTask: Task<Void, Never>?
     private var audioSessionActivationTask: Task<Void, Never>?
     private var demoProgressTask: Task<Void, Never>?
+    private var flacSwapSeekTask: Task<Void, Never>?
+    private var remoteSeekCoalesceTask: Task<Void, Never>?
+    private var isPlayingLocalALAC = false
     private let persistence: PlaybackPersistenceStore
     private let remoteController = NowPlayingRemoteController()
     private var persistenceServerURL: String?
     private var queueRevision = UUID().uuidString
     private var isQueueSnapshotDirty = false
-    private var originalQueue: [NowPlayingSong] = []
+    private var queueEntryIDs: [UUID] = []
+    private var originalQueueEntries: [(entryID: UUID, song: NowPlayingSong)] = []
     private var lastPersistedProgress: TimeInterval = -.infinity
     private(set) var isRestoringPlayback = false
     private var playsAfterRestore = false
@@ -113,30 +119,43 @@ final class PlayerStore {
         guard isShuffleEnabled != enabled else { return }
         isShuffleEnabled = enabled
         persistence.saveShuffleEnabled(enabled)
+        ensureQueueEntryIDsAligned()
 
         if enabled {
             if queue.count > 1 {
-                originalQueue = queue
+                let entries = zip(queueEntryIDs, queue).map { (entryID: $0, song: $1) }
+                originalQueueEntries = entries
                 if let currentIndex = queueIndex,
-                   queue.indices.contains(currentIndex) {
-                    let current = queue[currentIndex]
-                    var remaining = queue
+                   entries.indices.contains(currentIndex) {
+                    let current = entries[currentIndex]
+                    var remaining = entries
                     remaining.remove(at: currentIndex)
                     remaining.shuffle()
-                    queue = [current] + remaining
+                    let shuffled = [current] + remaining
+                    queue = shuffled.map(\.song)
+                    queueEntryIDs = shuffled.map(\.entryID)
                     queueIndex = 0
                 } else {
-                    queue.shuffle()
+                    let shuffled = entries.shuffled()
+                    queue = shuffled.map(\.song)
+                    queueEntryIDs = shuffled.map(\.entryID)
                 }
                 markQueueSnapshotDirty()
                 persistPlaybackState(force: true)
             }
-        } else if !originalQueue.isEmpty {
-            let restored = originalQueue
-            originalQueue = []
-            queue = restored
-            if let currentID = currentSong?.id,
-               let restoredIndex = restored.firstIndex(where: { $0.id == currentID }) {
+        } else if !originalQueueEntries.isEmpty {
+            let currentEntryID: UUID? = queueIndex.flatMap {
+                queueEntryIDs.indices.contains($0) ? queueEntryIDs[$0] : nil
+            }
+            let restored = originalQueueEntries
+            originalQueueEntries = []
+            queue = restored.map(\.song)
+            queueEntryIDs = restored.map(\.entryID)
+            if let currentEntryID,
+               let restoredIndex = restored.firstIndex(where: { $0.entryID == currentEntryID }) {
+                queueIndex = restoredIndex
+            } else if let currentID = currentSong?.id,
+                      let restoredIndex = restored.firstIndex(where: { $0.song.id == currentID }) {
                 queueIndex = restoredIndex
             } else if let currentIndex = queueIndex {
                 queueIndex = min(currentIndex, max(restored.count - 1, 0))
@@ -153,8 +172,9 @@ final class PlayerStore {
         persistPlaybackState(force: true)
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
-        originalQueue = []
+        originalQueueEntries = []
         queue = [song]
+        queueEntryIDs = [UUID()]
         queueIndex = 0
         markQueueSnapshotDirty()
         loadCurrentSong(song, autoplay: autoplay)
@@ -170,17 +190,21 @@ final class PlayerStore {
         persistPlaybackState(force: true)
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
-        if isShuffleEnabled, queue.count > 1 {
-            originalQueue = queue
-            let selected = queue[index]
-            var remaining = queue
+        let entries = queue.map { (entryID: UUID(), song: $0) }
+        if isShuffleEnabled, entries.count > 1 {
+            originalQueueEntries = entries
+            let selected = entries[index]
+            var remaining = entries
             remaining.remove(at: index)
             remaining.shuffle()
-            self.queue = [selected] + remaining
+            let shuffled = [selected] + remaining
+            self.queue = shuffled.map(\.song)
+            self.queueEntryIDs = shuffled.map(\.entryID)
             queueIndex = 0
         } else {
-            originalQueue = []
-            self.queue = queue
+            originalQueueEntries = []
+            self.queue = entries.map(\.song)
+            self.queueEntryIDs = entries.map(\.entryID)
             queueIndex = index
         }
         markQueueSnapshotDirty()
@@ -211,17 +235,24 @@ final class PlayerStore {
             return
         }
 
+        ensureQueueEntryIDsAligned()
         let insertionIndex = afterCurrent
             ? currentIndex + 1
             : queue.count
+        let newEntries = songs.map { (entryID: UUID(), song: $0) }
         queue.insert(contentsOf: songs, at: insertionIndex)
-        if !originalQueue.isEmpty {
+        queueEntryIDs.insert(contentsOf: newEntries.map(\.entryID), at: insertionIndex)
+        if !originalQueueEntries.isEmpty {
+            let currentEntryID = queueEntryIDs[currentIndex]
             if afterCurrent,
-               let currentID = currentSong?.id,
-               let originalIndex = originalQueue.firstIndex(where: { $0.id == currentID }) {
-                originalQueue.insert(contentsOf: songs, at: originalIndex + 1)
+               let originalIndex = originalQueueEntries.firstIndex(where: { $0.entryID == currentEntryID }) {
+                originalQueueEntries.insert(contentsOf: newEntries, at: originalIndex + 1)
+            } else if afterCurrent,
+                      let currentID = currentSong?.id,
+                      let originalIndex = originalQueueEntries.firstIndex(where: { $0.song.id == currentID }) {
+                originalQueueEntries.insert(contentsOf: newEntries, at: originalIndex + 1)
             } else {
-                originalQueue.append(contentsOf: songs)
+                originalQueueEntries.append(contentsOf: newEntries)
             }
         }
         markQueueSnapshotDirty()
@@ -238,11 +269,16 @@ final class PlayerStore {
         isRestoringPlayback = restoring
         playsAfterRestore = false
         restoreTimeoutTask?.cancel()
+        flacSwapSeekTask?.cancel()
+        flacSwapSeekTask = nil
+        remoteSeekCoalesceTask?.cancel()
+        remoteSeekCoalesceTask = nil
         playbackGeneration &+= 1
         let generation = playbackGeneration
 
         tearDownPlayer()
         currentSong = song
+        isPlayingLocalALAC = false
         remoteController.prepareArtwork(
             for: song,
             shouldLoadRemote: song.streamURL.scheme != "navi-demo"
@@ -278,7 +314,22 @@ final class PlayerStore {
             return
         }
 
-        let item = AVPlayerItem(url: song.streamURL)
+        let resolvedURL: URL
+        if Self.isStreamingFLAC(song),
+           let cachedALAC = LosslessFLACCache.shared.cachedALACURL(for: song.id) {
+            resolvedURL = cachedALAC
+            isPlayingLocalALAC = true
+        } else {
+            resolvedURL = song.streamURL
+            isPlayingLocalALAC = false
+            if Self.isStreamingFLAC(song) {
+                LosslessFLACCache.shared.prepareLosslessFile(
+                    songID: song.id,
+                    streamURL: song.streamURL
+                )
+            }
+        }
+        let item = Self.makePlayerItem(url: resolvedURL)
         let newPlayer = AVQueuePlayer(items: [item])
         newPlayer.actionAtItemEnd = .pause
         newPlayer.automaticallyWaitsToMinimizeStalling = true
@@ -287,6 +338,20 @@ final class PlayerStore {
         player = newPlayer
         installPlayerObservers(for: newPlayer, instanceGeneration: instanceGeneration)
         installItemObservers(for: item, generation: generation)
+        PlaybackDiagnosticsLog.shared.record(
+            category: "Player",
+            event: "loadCurrentSong",
+            fields: [
+                "songID": song.id,
+                "title": song.title,
+                "suffix": song.suffix ?? "nil",
+                "bitRate": song.bitRate.map(String.init) ?? "nil",
+                "songDuration": PlaybackDiagnosticsLog.fmtSeconds(song.duration),
+                "autoplay": "\(autoplay)",
+                "restoring": "\(restoring)",
+                "localALAC": "\(isPlayingLocalALAC)",
+            ]
+        )
         updateRemoteCommandAvailability()
         updateNowPlayingInfo(force: true)
 
@@ -314,14 +379,48 @@ final class PlayerStore {
             return false
         }
 
-        isRestoringPlayback = true
-        originalQueue = []
+        originalQueueEntries = restored.originalQueue
         queue = restored.queue
+        queueEntryIDs = restored.queueEntryIDs
         queueIndex = restored.queueIndex
         queueRevision = restored.queueRevision
         isQueueSnapshotDirty = false
+
+        let restoredSong = restored.queue[restored.queueIndex]
+        let skipsColdFLACSeek = Self.avoidsColdRestoreSeek(for: restoredSong)
+        PlaybackDiagnosticsLog.shared.record(
+            category: "Player",
+            event: "restoreLastPlayback",
+            fields: [
+                "songID": restoredSong.id,
+                "title": restoredSong.title,
+                "suffix": restoredSong.suffix ?? "nil",
+                "savedProgress": PlaybackDiagnosticsLog.fmtSeconds(restored.progress),
+                "songDuration": PlaybackDiagnosticsLog.fmtSeconds(restoredSong.duration),
+                "skipColdFLACSeek": "\(skipsColdFLACSeek)",
+                "queueIndex": "\(restored.queueIndex)/\(restored.queue.count)",
+            ]
+        )
+        if skipsColdFLACSeek {
+            // Avoid seeking an unbuffered raw HTTP FLAC stream during cold restore:
+            // AVPlayer's timeline can advance to the target offset while CoreAudio
+            // decodes from 0:00, causing lyrics & progress bar to finish early.
+            loadCurrentSong(
+                restoredSong,
+                autoplay: false,
+                restoring: false
+            )
+            progress = 0
+            lastObservedProgress = 0
+            lastPersistedProgress = 0
+            seekRevision &+= 1
+            updateNowPlayingInfo(force: true)
+            return true
+        }
+
+        isRestoringPlayback = true
         loadCurrentSong(
-            restored.queue[restored.queueIndex],
+            restoredSong,
             autoplay: false,
             restoring: true
         )
@@ -339,6 +438,34 @@ final class PlayerStore {
             scheduleRestoreTimeout(generation: generation)
         }
         return true
+    }
+
+    private static func isStreamingFLAC(_ song: NowPlayingSong) -> Bool {
+        song.streamURL.scheme != "navi-demo"
+            && !song.streamURL.isFileURL
+            && song.suffix?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "flac"
+    }
+
+    private static func avoidsColdRestoreSeek(for song: NowPlayingSong) -> Bool {
+        isStreamingFLAC(song)
+            && LosslessFLACCache.shared.cachedALACURL(for: song.id) == nil
+    }
+
+    private static func makePlayerItem(url: URL) -> AVPlayerItem {
+        if url.isFileURL {
+            let asset = AVURLAsset(
+                url: url,
+                options: [AVURLAssetPreferPreciseDurationAndTimingKey: true]
+            )
+            return AVPlayerItem(asset: asset)
+        }
+        return AVPlayerItem(url: url)
+    }
+
+    private func ensureQueueEntryIDsAligned() {
+        if queueEntryIDs.count != queue.count {
+            queueEntryIDs = queue.map { _ in UUID() }
+        }
     }
 
     func persistPlaybackState(force: Bool = false) {
@@ -360,9 +487,12 @@ final class PlayerStore {
         }
 
         if force || isQueueSnapshotDirty {
+            ensureQueueEntryIDsAligned()
             persistence.saveSnapshot(
                 account: serverURL,
                 queue: queue,
+                queueEntryIDs: queueEntryIDs,
+                originalQueue: originalQueueEntries,
                 queueIndex: queueIndex,
                 resolvedDuration: duration,
                 progress: currentProgress,
@@ -482,17 +612,15 @@ final class PlayerStore {
             return
         }
 
-        var removedIDs: [String] = []
+        ensureQueueEntryIDsAligned()
+        var removedEntryIDs: Set<UUID> = []
         for offset in validOffsets.sorted(by: >) {
-            removedIDs.append(queue[offset].id)
+            removedEntryIDs.insert(queueEntryIDs[offset])
             queue.remove(at: offset)
+            queueEntryIDs.remove(at: offset)
         }
-        if !originalQueue.isEmpty {
-            for removedID in removedIDs {
-                if let originalOffset = originalQueue.firstIndex(where: { $0.id == removedID }) {
-                    originalQueue.remove(at: originalOffset)
-                }
-            }
+        if !originalQueueEntries.isEmpty {
+            originalQueueEntries.removeAll { removedEntryIDs.contains($0.entryID) }
         }
         let removedBeforeCurrent = validOffsets.filter {
             $0 < currentIndex
@@ -513,13 +641,16 @@ final class PlayerStore {
             return
         }
 
+        ensureQueueEntryIDsAligned()
         let item = queue.remove(at: source)
+        let entryID = queueEntryIDs.remove(at: source)
         var insertionIndex = destination
         if source < destination {
             insertionIndex -= 1
         }
         insertionIndex = min(max(insertionIndex, 0), queue.count)
         queue.insert(item, at: insertionIndex)
+        queueEntryIDs.insert(entryID, at: insertionIndex)
 
         var adjustedCurrentIndex = currentIndex
         if source < currentIndex {
@@ -547,14 +678,12 @@ final class PlayerStore {
               let currentIndex = queueIndex else {
             return
         }
-        let removedIDs = queue.dropFirst(currentIndex + 1).map(\.id)
+        ensureQueueEntryIDsAligned()
+        let removedEntryIDs = Set(queueEntryIDs.dropFirst(currentIndex + 1))
         queue = Array(queue.prefix(currentIndex + 1))
-        if !originalQueue.isEmpty {
-            for removedID in removedIDs {
-                if let originalOffset = originalQueue.firstIndex(where: { $0.id == removedID }) {
-                    originalQueue.remove(at: originalOffset)
-                }
-            }
+        queueEntryIDs = Array(queueEntryIDs.prefix(currentIndex + 1))
+        if !originalQueueEntries.isEmpty {
+            originalQueueEntries.removeAll { removedEntryIDs.contains($0.entryID) }
         }
         markQueueSnapshotDirty()
         persistPlaybackState(force: true)
@@ -599,6 +728,18 @@ final class PlayerStore {
         isPlaying = true
         isBuffering = player.currentItem != nil
             && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+        PlaybackDiagnosticsLog.shared.record(
+            category: "Player",
+            event: "play",
+            fields: [
+                "songID": currentSong.id,
+                "progress": PlaybackDiagnosticsLog.fmtSeconds(progress),
+                "itemTime": Self.optionalSeconds(player.currentItem?.currentTime().seconds),
+                "duration": PlaybackDiagnosticsLog.fmtSeconds(duration),
+                "itemDuration": Self.optionalSeconds(player.currentItem?.duration.seconds),
+                "loaded": Self.timeRangesSummary(player.currentItem?.loadedTimeRanges),
+            ]
+        )
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
         activateAudioSessionAndStart(player: player, generation: playbackGeneration)
@@ -614,6 +755,16 @@ final class PlayerStore {
         player?.pause()
         isPlaying = false
         isBuffering = false
+        PlaybackDiagnosticsLog.shared.record(
+            category: "Player",
+            event: "pause",
+            fields: [
+                "songID": currentSong?.id ?? "nil",
+                "progress": PlaybackDiagnosticsLog.fmtSeconds(progress),
+                "itemTime": Self.optionalSeconds(player?.currentItem?.currentTime().seconds),
+                "duration": PlaybackDiagnosticsLog.fmtSeconds(duration),
+            ]
+        )
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
     }
@@ -650,13 +801,19 @@ final class PlayerStore {
         pendingSeekTarget = nil
         shouldResumeAfterInterruption = false
         restoreTimeoutTask?.cancel()
+        flacSwapSeekTask?.cancel()
+        flacSwapSeekTask = nil
+        remoteSeekCoalesceTask?.cancel()
+        remoteSeekCoalesceTask = nil
         audioSessionActivationTask?.cancel()
         audioSessionActivationTask = nil
         playbackGeneration &+= 1
         tearDownPlayer()
+        isPlayingLocalALAC = false
         currentSong = nil
         queue = []
-        originalQueue = []
+        queueEntryIDs = []
+        originalQueueEntries = []
         queueIndex = nil
         isQueueSnapshotDirty = false
         duration = 0
@@ -675,8 +832,8 @@ final class PlayerStore {
         isPlaying ? pause() : play()
     }
 
-    func seek(to time: TimeInterval) {
-        guard currentSong != nil,
+    func seek(to time: TimeInterval, source: String = "app") {
+        guard let currentSong,
               time.isFinite else {
             return
         }
@@ -686,10 +843,161 @@ final class PlayerStore {
         playsAfterRestore = false
         pendingRestoreProgress = nil
         restoreTimeoutTask?.cancel()
-        performSeek(to: target, finishesRestore: false)
+        remoteSeekCoalesceTask?.cancel()
+        remoteSeekCoalesceTask = nil
+        flacSwapSeekTask?.cancel()
+        flacSwapSeekTask = nil
+
+        if Self.isStreamingFLAC(currentSong), !isPlayingLocalALAC {
+            seekStreamingFLACViaLosslessCache(
+                song: currentSong,
+                target: target,
+                source: source
+            )
+            return
+        }
+        performSeek(to: target, finishesRestore: false, source: source)
     }
 
-    private func performSeek(to target: TimeInterval, finishesRestore: Bool) {
+    private func seekFromRemote(to time: TimeInterval) {
+        guard currentSong != nil, time.isFinite else { return }
+        let upperBound = duration > 0 ? duration : max(time, 0)
+        let target = min(max(time, 0), upperBound)
+        progress = target
+        lastObservedProgress = target
+        pendingSeekTarget = target
+        remoteSeekCoalesceTask?.cancel()
+        let generation = playbackGeneration
+        remoteSeekCoalesceTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(120))
+            } catch {
+                return
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.playbackGeneration == generation else {
+                return
+            }
+            self.remoteSeekCoalesceTask = nil
+            self.seek(to: target, source: "remote")
+        }
+    }
+
+    /// Swaps a streaming raw HTTP FLAC track to its local bit-perfect ALAC (`.m4a`)
+    /// copy before seeking, eliminating AVPlayer HTTP raw-FLAC VBR byte-offset drift.
+    private func seekStreamingFLACViaLosslessCache(
+        song: NowPlayingSong,
+        target: TimeInterval,
+        source: String
+    ) {
+        progress = target
+        lastObservedProgress = target
+        pendingSeekTarget = target
+        seekRevision &+= 1
+        let generation = playbackGeneration
+        let revision = seekRevision
+        let wasPlaying = isPlaying
+
+        if let cachedALAC = LosslessFLACCache.shared.cachedALACURL(for: song.id) {
+            swapCurrentItemToLocalALAC(
+                cachedALAC,
+                song: song,
+                target: target,
+                resumePlaying: wasPlaying,
+                source: source
+            )
+            return
+        }
+
+        PlaybackDiagnosticsLog.shared.record(
+            category: "AudioCache",
+            event: "awaitingLocalALACForSeek",
+            fields: [
+                "songID": song.id,
+                "target": PlaybackDiagnosticsLog.fmtSeconds(target),
+                "source": source,
+            ]
+        )
+        let prepareTask = LosslessFLACCache.shared.prepareLosslessFile(
+            songID: song.id,
+            streamURL: song.streamURL
+        )
+        flacSwapSeekTask = Task { @MainActor [weak self] in
+            let localURL = await prepareTask.value
+            guard let self,
+                  !Task.isCancelled,
+                  self.playbackGeneration == generation,
+                  self.seekRevision == revision,
+                  self.currentSong?.id == song.id else {
+                return
+            }
+            self.flacSwapSeekTask = nil
+            if let localURL {
+                self.swapCurrentItemToLocalALAC(
+                    localURL,
+                    song: song,
+                    target: target,
+                    resumePlaying: self.isPlaying,
+                    source: source
+                )
+            } else {
+                self.performSeek(to: target, finishesRestore: false, source: source)
+            }
+        }
+    }
+
+    private func swapCurrentItemToLocalALAC(
+        _ localURL: URL,
+        song: NowPlayingSong,
+        target: TimeInterval,
+        resumePlaying: Bool,
+        source: String
+    ) {
+        let generation = playbackGeneration
+        let item = Self.makePlayerItem(url: localURL)
+        let newPlayer = AVQueuePlayer(items: [item])
+        newPlayer.actionAtItemEnd = .pause
+        newPlayer.automaticallyWaitsToMinimizeStalling = true
+
+        tearDownPlayer()
+        isPlayingLocalALAC = true
+        playerInstanceGeneration &+= 1
+        let instanceGeneration = playerInstanceGeneration
+        player = newPlayer
+        installPlayerObservers(for: newPlayer, instanceGeneration: instanceGeneration)
+        installItemObservers(for: item, generation: generation)
+
+        PlaybackDiagnosticsLog.shared.record(
+            category: "AudioCache",
+            event: "swappedToLocalALAC",
+            fields: [
+                "songID": song.id,
+                "target": PlaybackDiagnosticsLog.fmtSeconds(target),
+                "resumePlaying": "\(resumePlaying)",
+                "source": source,
+            ]
+        )
+
+        isPlaying = resumePlaying
+        isBuffering = resumePlaying
+        performSeek(
+            to: target,
+            finishesRestore: false,
+            source: "\(source)+alac",
+            startPlaybackAfterSeek: resumePlaying
+        )
+        updateNowPlayingInfo(force: true)
+    }
+
+    private func performSeek(
+        to target: TimeInterval,
+        finishesRestore: Bool,
+        source: String = "app",
+        startPlaybackAfterSeek: Bool = false
+    ) {
+        let beforeItemTime = player?.currentItem?.currentTime().seconds
+        let beforeProgress = progress
         progress = target
         lastObservedProgress = target
         seekRevision &+= 1
@@ -698,13 +1006,30 @@ final class PlayerStore {
             let generation = playbackGeneration
             let revision = seekRevision
             let cmTime = CMTime(seconds: target, preferredTimescale: 600)
-            let tolerance = CMTime(seconds: 0.2, preferredTimescale: 600)
-            player.seek(to: cmTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] completed in
+            PlaybackDiagnosticsLog.shared.record(
+                category: "Player",
+                event: "seekStart",
+                fields: [
+                    "source": source,
+                    "localALAC": "\(isPlayingLocalALAC)",
+                    "target": PlaybackDiagnosticsLog.fmtSeconds(target),
+                    "beforeProgress": PlaybackDiagnosticsLog.fmtSeconds(beforeProgress),
+                    "beforeItemTime": Self.optionalSeconds(beforeItemTime),
+                    "finishesRestore": "\(finishesRestore)",
+                    "seekable": Self.timeRangesSummary(player.currentItem?.seekableTimeRanges),
+                ]
+            )
+            player.seek(to: cmTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] completed in
                 Task { @MainActor [weak self] in
                     guard let self, self.playbackGeneration == generation,
                           self.seekRevision == revision else { return }
                     self.pendingSeekTarget = nil
                     if finishesRestore, !completed {
+                        PlaybackDiagnosticsLog.shared.record(
+                            category: "Player",
+                            event: "seekRestoreFailed",
+                            fields: ["target": PlaybackDiagnosticsLog.fmtSeconds(target)]
+                        )
                         self.playbackErrorMessage = "恢复播放位置失败，请重试。"
                         self.updateNowPlayingInfo(force: true)
                         return
@@ -716,11 +1041,31 @@ final class PlayerStore {
                         }
                         return completed ? target : self.estimatedProgress()
                     }()
+                    PlaybackDiagnosticsLog.shared.record(
+                        category: "Player",
+                        event: "seekDone",
+                        fields: [
+                            "source": source,
+                            "localALAC": "\(self.isPlayingLocalALAC)",
+                            "completed": "\(completed)",
+                            "target": PlaybackDiagnosticsLog.fmtSeconds(target),
+                            "actualItemTime": Self.optionalSeconds(actualItemTime),
+                            "position": PlaybackDiagnosticsLog.fmtSeconds(position),
+                            "itemDuration": Self.optionalSeconds(self.player?.currentItem?.duration.seconds),
+                            "loaded": Self.timeRangesSummary(self.player?.currentItem?.loadedTimeRanges),
+                        ]
+                    )
                     self.progress = position
                     self.lastObservedProgress = position
                     if finishesRestore {
                         self.finishPlaybackRestore(at: position)
                     } else {
+                        if startPlaybackAfterSeek, self.isPlaying, let activePlayer = self.player {
+                            self.activateAudioSessionAndStart(
+                                player: activePlayer,
+                                generation: generation
+                            )
+                        }
                         self.updateNowPlayingInfo(force: true)
                         self.persistPlaybackState(force: true)
                     }
@@ -778,13 +1123,33 @@ final class PlayerStore {
 
     private func recordPlaybackProgress(_ seconds: TimeInterval) {
         guard seconds.isFinite, pendingSeekTarget == nil, !isRestoringPlayback else { return }
-        let next = max(seconds, 0)
+        let clampedLow = max(seconds, 0)
+        let next = duration > 0 ? min(clampedLow, duration) : clampedLow
         if isPlaying, let previous = lastObservedProgress {
             let delta = next - previous
             if delta > 0, delta <= 2 { accumulatedPlaybackTime += delta }
         }
         lastObservedProgress = next
         progress = next
+        if isPlaying, !isDemoPlayback {
+            let now = Date()
+            if now.timeIntervalSince(lastDiagnosticHeartbeatAt) >= 5 {
+                lastDiagnosticHeartbeatAt = now
+                PlaybackDiagnosticsLog.shared.record(
+                    category: "Sync",
+                    event: "heartbeat",
+                    fields: [
+                        "songID": currentSong?.id ?? "nil",
+                        "rawTime": PlaybackDiagnosticsLog.fmtSeconds(seconds),
+                        "progress": PlaybackDiagnosticsLog.fmtSeconds(next),
+                        "duration": PlaybackDiagnosticsLog.fmtSeconds(duration),
+                        "itemDuration": Self.optionalSeconds(player?.currentItem?.duration.seconds),
+                        "rate": String(format: "%.2f", player?.rate ?? 0),
+                        "loaded": Self.timeRangesSummary(player?.currentItem?.loadedTimeRanges),
+                    ]
+                )
+            }
+        }
         recordQualifiedPlayIfNeeded()
         persistPlaybackState()
         updateNowPlayingInfo()
@@ -822,6 +1187,9 @@ final class PlayerStore {
             options: [.initial, .new]
         ) { [weak self] player, _ in
             let status = player.timeControlStatus
+            let waitingReason = player.reasonForWaitingToPlay?.rawValue ?? "none"
+            let rate = player.rate
+            let itemTime = player.currentItem?.currentTime().seconds
             let hasItem = player.currentItem != nil
             Task { @MainActor [weak self] in
                 guard let self,
@@ -832,6 +1200,17 @@ final class PlayerStore {
                     self.isPlaying
                     && hasItem
                     && status == .waitingToPlayAtSpecifiedRate
+                PlaybackDiagnosticsLog.shared.record(
+                    category: "AVPlayer",
+                    event: "timeControlStatus",
+                    fields: [
+                        "status": Self.timeControlStatusName(status),
+                        "waiting": waitingReason,
+                        "rate": String(format: "%.2f", rate),
+                        "itemTime": Self.optionalSeconds(itemTime),
+                        "progress": PlaybackDiagnosticsLog.fmtSeconds(self.progress),
+                    ]
+                )
             }
         }
 
@@ -929,6 +1308,35 @@ final class PlayerStore {
                 )
             }
         }
+
+        itemDurationObservation = item.observe(
+            \.duration,
+            options: [.new]
+        ) { [weak self] item, _ in
+            let updatedDuration = item.duration.seconds
+            let currentTime = item.currentTime().seconds
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.playbackGeneration == generation,
+                      updatedDuration.isFinite,
+                      updatedDuration > 0 else {
+                    return
+                }
+                let previousDuration = self.duration
+                if abs(previousDuration - updatedDuration) >= 0.5 {
+                    PlaybackDiagnosticsLog.shared.record(
+                        category: "AVPlayer",
+                        event: "itemDurationChanged",
+                        fields: [
+                            "songID": self.currentSong?.id ?? "nil",
+                            "prevDuration": PlaybackDiagnosticsLog.fmtSeconds(previousDuration),
+                            "newDuration": PlaybackDiagnosticsLog.fmtSeconds(updatedDuration),
+                            "itemTime": Self.optionalSeconds(currentTime),
+                        ]
+                    )
+                }
+            }
+        }
     }
 
     private func clearItemObservers() {
@@ -942,6 +1350,8 @@ final class PlayerStore {
         playbackFailureObserver = nil
         itemStatusObservation?.invalidate()
         itemStatusObservation = nil
+        itemDurationObservation?.invalidate()
+        itemDurationObservation = nil
     }
 
     /// Prebuffers the upcoming song inside `AVQueuePlayer` once the current track is ready
@@ -982,7 +1392,20 @@ final class PlayerStore {
             player.actionAtItemEnd = .pause
             return
         }
-        let nextItem = AVPlayerItem(url: desiredNext.streamURL)
+        let nextURL: URL
+        if Self.isStreamingFLAC(desiredNext),
+           let cachedALAC = LosslessFLACCache.shared.cachedALACURL(for: desiredNext.id) {
+            nextURL = cachedALAC
+        } else {
+            nextURL = desiredNext.streamURL
+            if Self.isStreamingFLAC(desiredNext) {
+                LosslessFLACCache.shared.prepareLosslessFile(
+                    songID: desiredNext.id,
+                    streamURL: desiredNext.streamURL
+                )
+            }
+        }
+        let nextItem = Self.makePlayerItem(url: nextURL)
         nextItem.preferredForwardBufferDuration = 5
         if player.canInsert(nextItem, after: currentItem) {
             player.insert(nextItem, after: currentItem)
@@ -1011,6 +1434,14 @@ final class PlayerStore {
         preloadedNextSongID = nil
         queueIndex = index
         currentSong = song
+        isPlayingLocalALAC = (item.asset as? AVURLAsset)?.url.isFileURL == true
+            && Self.isStreamingFLAC(song)
+        if Self.isStreamingFLAC(song), !isPlayingLocalALAC {
+            LosslessFLACCache.shared.prepareLosslessFile(
+                songID: song.id,
+                streamURL: song.streamURL
+            )
+        }
         duration = song.duration
         progress = 0
         playbackErrorMessage = nil
@@ -1053,6 +1484,16 @@ final class PlayerStore {
     ) {
         switch status {
         case .readyToPlay:
+            PlaybackDiagnosticsLog.shared.record(
+                category: "AVPlayer",
+                event: "itemReadyToPlay",
+                fields: [
+                    "songID": currentSong?.id ?? "nil",
+                    "songDuration": PlaybackDiagnosticsLog.fmtSeconds(duration),
+                    "itemDuration": Self.optionalSeconds(itemDuration),
+                    "seekable": Self.timeRangesSummary(player?.currentItem?.seekableTimeRanges),
+                ]
+            )
             if itemDuration.isFinite, itemDuration > 0 {
                 duration = itemDuration
                 if let song = currentSong, song.duration != itemDuration {
@@ -1067,8 +1508,8 @@ final class PlayerStore {
                         queue[index] = resolved
                         markQueueSnapshotDirty()
                     }
-                    if let originalIndex = originalQueue.firstIndex(where: { $0.id == resolved.id }) {
-                        originalQueue[originalIndex] = resolved
+                    for originalIndex in originalQueueEntries.indices where originalQueueEntries[originalIndex].song.id == resolved.id {
+                        originalQueueEntries[originalIndex].song = resolved
                     }
                 }
             }
@@ -1086,6 +1527,15 @@ final class PlayerStore {
     }
 
     private func handlePlaybackFailure(message: String?) {
+        PlaybackDiagnosticsLog.shared.record(
+            category: "Player",
+            event: "playbackFailure",
+            fields: [
+                "songID": currentSong?.id ?? "nil",
+                "message": message ?? "unknown",
+                "progress": PlaybackDiagnosticsLog.fmtSeconds(progress),
+            ]
+        )
         isPlaying = false
         isBuffering = false
         // Keep the saved position intact if preparation or the restoring seek failed.
@@ -1138,6 +1588,17 @@ final class PlayerStore {
 
     private func finishCurrentSong() {
         guard currentSong != nil, !hasCompletedCurrentPlay else { return }
+        PlaybackDiagnosticsLog.shared.record(
+            category: "Player",
+            event: "didPlayToEnd",
+            fields: [
+                "songID": currentSong?.id ?? "nil",
+                "progress": PlaybackDiagnosticsLog.fmtSeconds(progress),
+                "itemTime": Self.optionalSeconds(player?.currentItem?.currentTime().seconds),
+                "duration": PlaybackDiagnosticsLog.fmtSeconds(duration),
+                "itemDuration": Self.optionalSeconds(player?.currentItem?.duration.seconds),
+            ]
+        )
         hasCompletedCurrentPlay = true
         if hasQualifiedCurrentPlay { emitPlaybackEvent(.completed) }
 
@@ -1230,6 +1691,7 @@ final class PlayerStore {
         pendingSeekTarget = nil
         lastObservedProgress = target
         lastPersistedProgress = target
+        seekRevision &+= 1
         syncPreloadedNextItem()
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
@@ -1243,7 +1705,7 @@ final class PlayerStore {
         guard isRestoringPlayback, let saved = pendingRestoreProgress,
               pendingSeekTarget == nil, player?.currentItem?.status == .readyToPlay else { return }
         let target = duration > 0 ? min(saved, duration) : saved
-        performSeek(to: target, finishesRestore: true)
+        performSeek(to: target, finishesRestore: true, source: "restore")
     }
 
     private func scheduleRestoreTimeout(
@@ -1391,6 +1853,107 @@ final class PlayerStore {
         }
     }
 
+    // MARK: 诊断快照
+
+    func makeDiagnosticSnapshot(
+        lyrics: [LyricLine] = [],
+        lyricsOrigin: String = "none",
+        lyricsFromCache: Bool = false,
+        lyricsAdvanceTime: TimeInterval = 0,
+        highlightedLyricID: LyricLine.ID? = nil
+    ) -> PlaybackDiagnosticsLog.LivePlaybackSnapshot? {
+        guard let song = currentSong else { return nil }
+        let item = player?.currentItem
+        let rawItemDuration = item?.duration.seconds
+        let resolvedItemDuration = rawItemDuration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        let rawItemTime = item?.currentTime().seconds
+        let resolvedItemTime = rawItemTime.flatMap { $0.isFinite ? $0 : nil }
+
+        let highlightedIndex = highlightedLyricID.flatMap { id in
+            lyrics.firstIndex(where: { $0.id == id })
+        }
+        let highlightedLine = highlightedIndex.map { lyrics[$0] }
+        let nextLine: LyricLine? = {
+            if let idx = highlightedIndex, idx + 1 < lyrics.count {
+                return lyrics[idx + 1]
+            }
+            return highlightedIndex == nil ? lyrics.first : nil
+        }()
+
+        let itemStatusName: String = {
+            guard let status = item?.status else { return "noItem" }
+            switch status {
+            case .unknown: return "unknown"
+            case .readyToPlay: return "readyToPlay"
+            case .failed: return "failed"
+            @unknown default: return "other"
+            }
+        }()
+
+        return PlaybackDiagnosticsLog.LivePlaybackSnapshot(
+            songID: song.id,
+            title: song.title,
+            artist: song.artist,
+            suffix: song.suffix ?? "",
+            bitRate: song.bitRate,
+            isDemo: isDemoPlayback,
+            isPlaying: isPlaying,
+            isBuffering: isBuffering,
+            isRestoring: isRestoringPlayback,
+            playerRate: player?.rate ?? 0,
+            timeControlStatus: player.map { Self.timeControlStatusName($0.timeControlStatus) } ?? "noPlayer",
+            waitingReason: player?.reasonForWaitingToPlay?.rawValue ?? "none",
+            itemStatus: itemStatusName,
+            songDuration: duration,
+            itemDuration: resolvedItemDuration,
+            storeProgress: progress,
+            itemCurrentTime: resolvedItemTime,
+            loadedRangeSummary: Self.timeRangesSummary(item?.loadedTimeRanges),
+            seekableRangeSummary: Self.timeRangesSummary(item?.seekableTimeRanges),
+            queueCount: queue.count,
+            queueIndex: queueIndex,
+            repeatMode: repeatMode.rawValue,
+            isShuffleEnabled: isShuffleEnabled,
+            seekRevision: seekRevision,
+            playbackError: playbackErrorMessage,
+            lyricsOrigin: lyricsOrigin,
+            lyricsFromCache: lyricsFromCache,
+            lyricsCount: lyrics.count,
+            lyricsSyllableSynced: lyrics.contains(where: \.isSyllableSynced),
+            lyricsAdvanceTime: lyricsAdvanceTime,
+            highlightedLyricTime: highlightedLine?.time,
+            highlightedLyricText: highlightedLine?.text,
+            nextLyricTime: nextLine?.time,
+            nextLyricText: nextLine?.text
+        )
+    }
+
+    private static func optionalSeconds(_ value: TimeInterval?) -> String {
+        guard let value, value.isFinite else { return "nil" }
+        return PlaybackDiagnosticsLog.fmtSeconds(value)
+    }
+
+    private static func timeControlStatusName(_ status: AVPlayer.TimeControlStatus) -> String {
+        switch status {
+        case .paused: "paused"
+        case .waitingToPlayAtSpecifiedRate: "waiting"
+        case .playing: "playing"
+        @unknown default: "other"
+        }
+    }
+
+    private static func timeRangesSummary(_ ranges: [NSValue]?) -> String {
+        guard let ranges, !ranges.isEmpty else { return "[]" }
+        let formatted = ranges.prefix(3).compactMap { value -> String? in
+            let range = value.timeRangeValue
+            let start = range.start.seconds
+            let dur = range.duration.seconds
+            guard start.isFinite, dur.isFinite else { return nil }
+            return String(format: "%.1f..%.1f", start, start + dur)
+        }
+        return "[\(formatted.joined(separator: ","))]"
+    }
+
     // MARK: 锁屏与耳机遥控
 
     func refreshNowPlayingInfo() {
@@ -1417,7 +1980,7 @@ final class PlayerStore {
                 togglePlayPause: { [weak self] in self?.togglePlayPause() },
                 previousTrack: { [weak self] in self?.playPrevious() },
                 nextTrack: { [weak self] in self?.playNext() },
-                seek: { [weak self] position in self?.seek(to: position) },
+                seek: { [weak self] position in self?.seekFromRemote(to: position) },
                 setRepeatMode: { [weak self] mode in self?.setRepeatMode(mode) },
                 setShuffleEnabled: { [weak self] enabled in self?.setShuffleEnabled(enabled) }
             )
@@ -1449,6 +2012,8 @@ final class PlayerStore {
 
     isolated deinit {
         restoreTimeoutTask?.cancel()
+        flacSwapSeekTask?.cancel()
+        remoteSeekCoalesceTask?.cancel()
         audioSessionActivationTask?.cancel()
         demoProgressTask?.cancel()
         tearDownPlayer()

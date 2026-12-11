@@ -212,11 +212,11 @@ build/NaviLyrics-iOS18-LiveContainer.ipa
 
 ## 测试状态
 
-工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 14 个文件、100 个测试方法。覆盖歌词解析（含 Enhanced LRC 逐字时间戳）/双语译文识别/本地缓存与 LRCLIB 回退预取、DeepSeek V4 AI 翻译/赏析与 Keychain 配置、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发与快速切换取消保护、队列排序、播放模式与游标持久化、无缝预缓冲、音质徽章、封面取色、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败与 OpenSubsonic 歌单排序。
+工程 Scheme 包含 `NaviLyricsTests` Unit Test Target，共 15 个文件、108 个测试方法。覆盖歌词解析（含 Enhanced LRC 逐字时间戳）/双语译文识别/安全重加载与本地缓存回退/账号隔离迁移、DeepSeek V4 AI 翻译/赏析与 Keychain 配置、脱敏诊断日志与快照导出、FLAC 无损转封装 ALAC 精确拖动与 LRU 缓存、分页、推荐目录缓存与增量拉取、账号隔离、收藏并发与快速切换取消保护、队列排序与重复曲目随机恢复、播放模式与游标持久化、FLAC 冷启动同步、无缝预缓冲、音质徽章、封面取色、播放事件、进度恢复、媒体时长、搜索分页、封面订阅取消、密码存储失败与 OpenSubsonic 歌单排序。
 
-截至 2026-12-07：
+截至 2026-12-12：
 
-- Xcode 27.1（27A9275）配合 iOS 27.0 iPhone 17 Pro Max Simulator 完整执行全部 **100 项单元测试**，全部通过（0 failures，`TEST SUCCEEDED`），且主 App 与测试 Target 在 Swift 6 严格并发下零错误、零警告。
+- Xcode 27.1（27A9275）配合 iOS 27.0 iPhone 17 Pro Max Simulator 完整执行全部 **108 项单元测试**，全部通过（0 failures，`TEST SUCCEEDED`），且主 App 与测试 Target 在 Swift 6 严格并发下零错误、零警告。
 - 无签名的 iOS Release 构建通过（`BUILD SUCCEEDED`）。
 - 当前没有 UI Test Target 或覆盖率门禁，远端 CI 仍待推送验证。
 
@@ -237,6 +237,7 @@ xcodebuild \
 ```text
 App/                     应用入口、根导航和全局状态装配
 Core/AI/                 DeepSeek OpenAI 兼容服务与本机 AI 赏析缓存
+Core/Diagnostics/        脱敏播放与歌词同步诊断日志与报告生成
 Core/Subsonic/           Navidrome/OpenSubsonic 客户端与会话
 Core/Playback/           播放器、队列、设置、历史和行为
 Core/Lyrics/             歌词模型、解析、时间线和对齐

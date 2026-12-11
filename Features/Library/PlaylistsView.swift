@@ -359,7 +359,8 @@ struct PlaylistDetailView: View {
                     coverArt: playlist.coverArt,
                     size: 400
                 ),
-                accountKey: NaviLyricsStore.accountCacheKey(for: client)
+                accountKey: NaviLyricsStore.accountCacheKey(for: client),
+                legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client)
             )
         }
         .sheet(isPresented: $showSongPicker) {

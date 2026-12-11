@@ -94,6 +94,9 @@ final class NaviLyricsStore {
     private let diskCache: LyricsDiskCache?
     private let aiService: any AIMusicService
     private var activeLoadID = UUID()
+    private var activeOnlineFetchID: UUID?
+    private var activeTranslationID: UUID?
+    private var currentLoadedSongID: String?
     private var prefetchKey: CacheKey?
     private var prefetchTask: Task<Void, Never>?
 
@@ -112,6 +115,15 @@ final class NaviLyricsStore {
     }
 
     static func accountCacheKey(for client: SubsonicClient) -> String {
+        LibraryIdentity.account(
+            serverURL: client.baseURL.absoluteString,
+            username: client.username
+        )
+    }
+
+    /// Pre-upgrade lowercased key retained solely for one-time read migration
+    /// so existing on-device caches remain usable without losing case-sensitive isolation.
+    static func legacyAccountCacheKey(for client: SubsonicClient) -> String {
         let host = client.baseURL.absoluteString
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
@@ -141,32 +153,39 @@ final class NaviLyricsStore {
     func load(for song: NowPlayingSong, forceReload: Bool = false) async {
         let loadID = UUID()
         activeLoadID = loadID
+        activeOnlineFetchID = nil
+        isFetchingOnlineLyrics = false
+
+        let isSameSongReload = forceReload
+            && currentLoadedSongID == song.id
+            && !lyrics.isEmpty
+        if !isSameSongReload {
+            activeTranslationID = nil
+            isTranslatingWithAI = false
+        }
+
         let key = CacheKey(connectionID: client.connectionID, songID: song.id)
 
-        if forceReload {
-            LyricsPrefetchCache.shared.remove(for: key)
-            if let diskCache {
-                let accountKey = Self.accountCacheKey(for: client)
-                let songID = song.id
-                await Self.removeDiskRecord(
-                    diskCache: diskCache,
-                    accountKey: accountKey,
-                    songID: songID
-                )
-            }
-        } else if let cached = LyricsPrefetchCache.shared.cached(for: key) {
-            apply(cached)
+        if !forceReload,
+           let cached = LyricsPrefetchCache.shared.cached(for: key) {
+            apply(cached, songID: song.id)
             isLoading = false
             return
         }
 
-        isLoading = true
-        lyrics = []
-        errorMessage = nil
-        onlineFetchNotice = nil
-        lyricsOrigin = nil
-        loadedFromLocalCache = false
-        exportableLRC = nil
+        let preserveExistingCacheOnEmpty = forceReload
+        if !isSameSongReload {
+            isLoading = true
+            lyrics = []
+            errorMessage = nil
+            onlineFetchNotice = nil
+            lyricsOrigin = nil
+            loadedFromLocalCache = false
+            exportableLRC = nil
+            currentLoadedSongID = nil
+        } else {
+            onlineFetchNotice = nil
+        }
         defer {
             if activeLoadID == loadID {
                 isLoading = false
@@ -177,16 +196,34 @@ final class NaviLyricsStore {
             let outcome = try await fetchAndParse(
                 song: song,
                 key: key,
-                bypassDiskCache: forceReload
+                bypassDiskCache: forceReload,
+                preserveExistingCacheOnEmpty: preserveExistingCacheOnEmpty
             )
             try Task.checkCancellation()
             guard activeLoadID == loadID else { return }
-            apply(outcome)
+            switch outcome {
+            case .lyrics:
+                if isSameSongReload {
+                    activeTranslationID = nil
+                    isTranslatingWithAI = false
+                }
+                apply(outcome, songID: song.id)
+            case let .empty(message):
+                if isSameSongReload {
+                    onlineFetchNotice = "重新加载歌词未匹配到新内容，已保留当前歌词。"
+                } else {
+                    apply(.empty(message), songID: song.id)
+                }
+            }
         } catch is CancellationError {
             return
         } catch {
             guard activeLoadID == loadID else { return }
-            errorMessage = "歌词获取失败：\(error.localizedDescription)"
+            if isSameSongReload {
+                onlineFetchNotice = "重新加载歌词失败：\(error.localizedDescription)，已保留当前歌词。"
+            } else {
+                errorMessage = "歌词获取失败：\(error.localizedDescription)"
+            }
         }
     }
 
@@ -209,6 +246,8 @@ final class NaviLyricsStore {
         guard !lyrics.isEmpty, !isTranslatingWithAI else { return }
 
         let initialLoadID = activeLoadID
+        let translationID = UUID()
+        activeTranslationID = translationID
         let sourceLines = lyrics
         let sourceOrigin = lyricsOrigin ?? .navidrome
         isTranslatingWithAI = true
@@ -216,7 +255,10 @@ final class NaviLyricsStore {
             onlineFetchNotice = nil
         }
         defer {
-            isTranslatingWithAI = false
+            if activeTranslationID == translationID {
+                activeTranslationID = nil
+                isTranslatingWithAI = false
+            }
         }
 
         do {
@@ -226,7 +268,10 @@ final class NaviLyricsStore {
                 configuration: configuration
             )
             try Task.checkCancellation()
-            guard activeLoadID == initialLoadID else { return }
+            guard activeLoadID == initialLoadID,
+                  activeTranslationID == translationID else {
+                return
+            }
 
             var appliedCount = 0
             let updatedLines = sourceLines.enumerated().map { index, line -> LyricLine in
@@ -261,9 +306,11 @@ final class NaviLyricsStore {
 
             if let diskCache {
                 let accountKey = Self.accountCacheKey(for: client)
+                let legacyAccountKey = Self.legacyAccountCacheKey(for: client)
                 let existingRecord = await Self.loadDiskRecord(
                     diskCache: diskCache,
                     accountKey: accountKey,
+                    legacyAccountKey: legacyAccountKey,
                     songID: song.id
                 )
                 let persistedTracks = Self.makePersistedTracksWithTranslations(
@@ -284,12 +331,18 @@ final class NaviLyricsStore {
                 )
             }
 
-            guard activeLoadID == initialLoadID else { return }
-            apply(outcome)
+            guard activeLoadID == initialLoadID,
+                  activeTranslationID == translationID else {
+                return
+            }
+            apply(outcome, songID: song.id)
         } catch is CancellationError {
             return
         } catch {
-            guard activeLoadID == initialLoadID else { return }
+            guard activeLoadID == initialLoadID,
+                  activeTranslationID == translationID else {
+                return
+            }
             if !isAutomatic {
                 onlineFetchNotice = "AI 歌词翻译失败：\(error.localizedDescription)"
             }
@@ -390,11 +443,14 @@ final class NaviLyricsStore {
         }
 
         let loadID = UUID()
+        let fetchID = UUID()
         activeLoadID = loadID
+        activeOnlineFetchID = fetchID
         isFetchingOnlineLyrics = true
         onlineFetchNotice = nil
         defer {
-            if activeLoadID == loadID {
+            if activeOnlineFetchID == fetchID {
+                activeOnlineFetchID = nil
                 isFetchingOnlineLyrics = false
             }
         }
@@ -402,7 +458,8 @@ final class NaviLyricsStore {
         do {
             guard let external = try await externalProvider.fetchLyrics(for: song) else {
                 try Task.checkCancellation()
-                guard activeLoadID == loadID else { return }
+                guard activeLoadID == loadID,
+                      activeOnlineFetchID == fetchID else { return }
                 if lyrics.isEmpty {
                     errorMessage = "LRCLIB 未匹配到该歌曲的歌词"
                 } else {
@@ -416,7 +473,8 @@ final class NaviLyricsStore {
                 songDuration: song.duration
             )
             try Task.checkCancellation()
-            guard activeLoadID == loadID else { return }
+            guard activeLoadID == loadID,
+                  activeOnlineFetchID == fetchID else { return }
             guard !parsed.isEmpty else {
                 if lyrics.isEmpty {
                     errorMessage = "在线歌词解析失败"
@@ -448,12 +506,16 @@ final class NaviLyricsStore {
                     accountKey: accountKey
                 )
             }
-            guard activeLoadID == loadID else { return }
-            apply(outcome)
+            guard activeLoadID == loadID,
+                  activeOnlineFetchID == fetchID else { return }
+            activeTranslationID = nil
+            isTranslatingWithAI = false
+            apply(outcome, songID: song.id)
         } catch is CancellationError {
             return
         } catch {
-            guard activeLoadID == loadID else { return }
+            guard activeLoadID == loadID,
+                  activeOnlineFetchID == fetchID else { return }
             if lyrics.isEmpty {
                 errorMessage = "在线歌词库（LRCLIB）连接失败：\(error.localizedDescription)"
             } else {
@@ -500,7 +562,8 @@ final class NaviLyricsStore {
         }
     }
 
-    private func apply(_ outcome: CachedOutcome) {
+    private func apply(_ outcome: CachedOutcome, songID: String) {
+        currentLoadedSongID = songID
         switch outcome {
         case let .lyrics(loadedLyrics, origin, lrc, fromLocalCache):
             lyrics = loadedLyrics
@@ -508,31 +571,55 @@ final class NaviLyricsStore {
             exportableLRC = lrc
             loadedFromLocalCache = fromLocalCache
             errorMessage = nil
+            PlaybackDiagnosticsLog.shared.record(
+                category: "Lyrics",
+                event: "loaded",
+                fields: [
+                    "songID": songID,
+                    "origin": origin.rawValue,
+                    "fromCache": "\(fromLocalCache)",
+                    "lines": "\(loadedLyrics.count)",
+                    "syllableSynced": "\(loadedLyrics.contains(where: \.isSyllableSynced))",
+                    "firstTime": loadedLyrics.first.map { PlaybackDiagnosticsLog.fmtSeconds($0.time) } ?? "nil",
+                    "lastTime": loadedLyrics.last.map { PlaybackDiagnosticsLog.fmtSeconds($0.time) } ?? "nil",
+                ]
+            )
         case let .empty(message):
             lyrics = []
             lyricsOrigin = nil
             exportableLRC = nil
             loadedFromLocalCache = false
             errorMessage = message
+            PlaybackDiagnosticsLog.shared.record(
+                category: "Lyrics",
+                event: "empty",
+                fields: [
+                    "songID": songID,
+                    "reason": message,
+                ]
+            )
         }
     }
 
     private func fetchAndParse(
         song: NowPlayingSong,
         key: CacheKey,
-        bypassDiskCache: Bool
+        bypassDiskCache: Bool,
+        preserveExistingCacheOnEmpty: Bool = false
     ) async throws -> CachedOutcome {
-        if !bypassDiskCache,
-           let cached = LyricsPrefetchCache.shared.cached(for: key) {
-            return cached
-        }
-        if let existingTask = LyricsPrefetchCache.shared.inFlightTask(for: key) {
-            return try await existingTask.value
+        if !bypassDiskCache {
+            if let cached = LyricsPrefetchCache.shared.cached(for: key) {
+                return cached
+            }
+            if let existingTask = LyricsPrefetchCache.shared.inFlightTask(for: key) {
+                return try await existingTask.value
+            }
         }
 
         let client = client
         let diskCache = diskCache
         let accountKey = Self.accountCacheKey(for: client)
+        let legacyAccountKey = Self.legacyAccountCacheKey(for: client)
         let externalProvider = allowsExternalFallback && !client.isDemoMode
             ? externalProvider
             : nil
@@ -544,6 +631,7 @@ final class NaviLyricsStore {
                let diskRecord = await Self.loadDiskRecord(
                    diskCache: diskCache,
                    accountKey: accountKey,
+                   legacyAccountKey: legacyAccountKey,
                    songID: song.id
                ) {
                 try Task.checkCancellation()
@@ -666,7 +754,9 @@ final class NaviLyricsStore {
 
             return .empty("当前歌曲暂无歌词")
         }
-        LyricsPrefetchCache.shared.setInFlight(task, for: key)
+        if !bypassDiskCache {
+            LyricsPrefetchCache.shared.setInFlight(task, for: key)
+        }
 
         do {
             let outcome = try await withTaskCancellationHandler {
@@ -677,11 +767,22 @@ final class NaviLyricsStore {
                     // only cancel if this key has no active prefetch.
                 }
             }
-            LyricsPrefetchCache.shared.setInFlight(nil, for: key)
-            LyricsPrefetchCache.shared.store(outcome, for: key)
+            if !bypassDiskCache {
+                LyricsPrefetchCache.shared.setInFlight(nil, for: key)
+            }
+            switch outcome {
+            case .lyrics:
+                LyricsPrefetchCache.shared.store(outcome, for: key)
+            case .empty:
+                if !preserveExistingCacheOnEmpty {
+                    LyricsPrefetchCache.shared.store(outcome, for: key)
+                }
+            }
             return outcome
         } catch {
-            LyricsPrefetchCache.shared.setInFlight(nil, for: key)
+            if !bypassDiskCache {
+                LyricsPrefetchCache.shared.setInFlight(nil, for: key)
+            }
             throw error
         }
     }
@@ -690,9 +791,14 @@ final class NaviLyricsStore {
     private nonisolated static func loadDiskRecord(
         diskCache: LyricsDiskCache,
         accountKey: String,
+        legacyAccountKey: String? = nil,
         songID: String
     ) async -> CachedLyricsRecord? {
-        diskCache.load(accountKey: accountKey, songID: songID)
+        diskCache.load(
+            accountKey: accountKey,
+            legacyAccountKey: legacyAccountKey,
+            songID: songID
+        )
     }
 
     @concurrent
@@ -702,15 +808,6 @@ final class NaviLyricsStore {
         accountKey: String
     ) async {
         diskCache.save(record, accountKey: accountKey)
-    }
-
-    @concurrent
-    private nonisolated static func removeDiskRecord(
-        diskCache: LyricsDiskCache,
-        accountKey: String,
-        songID: String
-    ) async {
-        diskCache.remove(accountKey: accountKey, songID: songID)
     }
 
     @concurrent

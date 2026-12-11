@@ -57,6 +57,8 @@ echo "========== 运行单元测试 =========="
   -configuration Debug \
   -destination "$TEST_DESTINATION_RESOLVED" \
   -derivedDataPath "$TEST_DERIVED_DATA" \
+  -parallel-testing-enabled NO \
+  -collect-test-diagnostics never \
   CODE_SIGNING_ALLOWED=NO
 
 echo "========== 构建 iOS Release（无签名） =========="

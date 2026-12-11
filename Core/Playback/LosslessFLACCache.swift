@@ -1,0 +1,255 @@
+import AVFAudio
+import CryptoKit
+import Foundation
+
+/// Downloads streaming FLAC tracks on-device and repackages them into bit-for-bit
+/// lossless ALAC (`.m4a`) with an exact MP4 sample table (`stbl`), completely eliminating
+/// iOS `AVPlayer` HTTP raw-FLAC VBR byte-offset seek drift while keeping 100% lossless audio.
+nonisolated final class LosslessFLACCache: @unchecked Sendable {
+    static let shared = LosslessFLACCache()
+
+    private let rootDirectory: URL
+    private let maxCachedFiles: Int
+    private let lock = NSLock()
+    private var inFlightTasks: [String: Task<URL?, Never>] = [:]
+
+    init(
+        rootDirectory: URL? = nil,
+        maxCachedFiles: Int = 5
+    ) {
+        self.maxCachedFiles = max(maxCachedFiles, 1)
+        if let rootDirectory {
+            self.rootDirectory = rootDirectory
+        } else {
+            let caches = FileManager.default.urls(
+                for: .cachesDirectory,
+                in: .userDomainMask
+            ).first ?? FileManager.default.temporaryDirectory
+            self.rootDirectory = caches
+                .appendingPathComponent("NaviLyrics", isDirectory: true)
+                .appendingPathComponent("LosslessCache", isDirectory: true)
+        }
+    }
+
+    func cachedALACURL(for songID: String) -> URL? {
+        let destination = alacURL(for: songID)
+        guard FileManager.default.fileExists(atPath: destination.path) else {
+            return nil
+        }
+        // Touch modification date for LRU retention.
+        try? FileManager.default.setAttributes(
+            [.modificationDate: Date()],
+            ofItemAtPath: destination.path
+        )
+        return destination
+    }
+
+    /// Starts downloading & losslessly converting a FLAC stream to local `.m4a` (ALAC)
+    /// if not already cached or in flight. Safe to call repeatedly for the same song.
+    @discardableResult
+    func prepareLosslessFile(
+        songID: String,
+        streamURL: URL
+    ) -> Task<URL?, Never> {
+        if let existing = cachedALACURL(for: songID) {
+            return Task { existing }
+        }
+        return lock.withLock {
+            if let existingTask = inFlightTasks[songID] {
+                return existingTask
+            }
+            let task = Task<URL?, Never>(priority: .utility) { [weak self] in
+                guard let self else { return nil }
+                defer {
+                    _ = self.lock.withLock {
+                        self.inFlightTasks.removeValue(forKey: songID)
+                    }
+                }
+                return await self.downloadAndConvertFLAC(
+                    songID: songID,
+                    streamURL: streamURL
+                )
+            }
+            inFlightTasks[songID] = task
+            return task
+        }
+    }
+
+    func cancelPreparation(for songID: String) {
+        let task = lock.withLock { inFlightTasks.removeValue(forKey: songID) }
+        task?.cancel()
+    }
+
+    func clearAll() {
+        let tasks = lock.withLock { () -> [Task<URL?, Never>] in
+            let active = Array(inFlightTasks.values)
+            inFlightTasks.removeAll()
+            return active
+        }
+        tasks.forEach { $0.cancel() }
+        try? FileManager.default.removeItem(at: rootDirectory)
+    }
+
+    /// Converts a local `.flac` file into bit-perfect lossless ALAC (`.m4a`) using
+    /// Apple's native `AVFAudio` / CoreAudio codec so `AVPlayer` has an exact MP4 `stbl` index.
+    static func convertLocalFLACToALAC(
+        sourceURL: URL,
+        destinationURL: URL
+    ) throws {
+        let inputFile = try AVAudioFile(forReading: sourceURL)
+        let sourceFormat = inputFile.fileFormat
+        let sampleRate = sourceFormat.sampleRate > 0 ? sourceFormat.sampleRate : 44_100
+        let channelCount = max(sourceFormat.channelCount, 1)
+        let sourceSettings = sourceFormat.settings
+        let bitDepth = (sourceSettings[AVLinearPCMBitDepthKey] as? Int) ?? 16
+        let clampedBitDepth: Int = switch bitDepth {
+        case ...16: 16
+        case 17...24: 24
+        default: 24
+        }
+
+        let outputSettings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatAppleLossless,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channelCount,
+            AVEncoderBitDepthHintKey: clampedBitDepth,
+        ]
+
+        let directory = destinationURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: directory,
+            withIntermediateDirectories: true
+        )
+        let tempOutputURL = directory
+            .appendingPathComponent("tmp-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: tempOutputURL) }
+
+        let processingFormat = inputFile.processingFormat
+        let chunkCapacity: AVAudioFrameCount = 65_536
+        guard let buffer = AVAudioPCMBuffer(
+            pcmFormat: processingFormat,
+            frameCapacity: chunkCapacity
+        ) else {
+            throw NSError(
+                domain: "LosslessFLACCache",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to allocate PCM buffer"]
+            )
+        }
+
+        // Scope `outputFile` so CoreAudio finalizes and flushes the MP4 `moov`/`stbl`
+        // header atom before we atomically move the `.m4a` into the cache directory.
+        do {
+            let outputFile = try AVAudioFile(
+                forWriting: tempOutputURL,
+                settings: outputSettings,
+                commonFormat: processingFormat.commonFormat,
+                interleaved: processingFormat.isInterleaved
+            )
+            while inputFile.framePosition < inputFile.length {
+                try Task.checkCancellation()
+                buffer.frameLength = 0
+                try inputFile.read(into: buffer, frameCount: chunkCapacity)
+                if buffer.frameLength == 0 {
+                    break
+                }
+                try outputFile.write(from: buffer)
+            }
+            outputFile.close()
+        }
+
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            try FileManager.default.removeItem(at: destinationURL)
+        }
+        try FileManager.default.moveItem(at: tempOutputURL, to: destinationURL)
+    }
+
+    private func downloadAndConvertFLAC(
+        songID: String,
+        streamURL: URL
+    ) async -> URL? {
+        let startTime = Date()
+        let tempFLAC = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flac-\(UUID().uuidString).flac")
+        defer { try? FileManager.default.removeItem(at: tempFLAC) }
+
+        do {
+            let downloadedURL: URL
+            if streamURL.isFileURL {
+                downloadedURL = streamURL
+            } else {
+                var request = URLRequest(url: streamURL)
+                request.timeoutInterval = 45
+                let (tmpURL, response) = try await URLSession.shared.download(for: request)
+                try Task.checkCancellation()
+                guard let http = response as? HTTPURLResponse,
+                      (200..<300).contains(http.statusCode) else {
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    return nil
+                }
+                try FileManager.default.moveItem(at: tmpURL, to: tempFLAC)
+                downloadedURL = tempFLAC
+            }
+
+            try Task.checkCancellation()
+            let destination = alacURL(for: songID)
+            try Self.convertLocalFLACToALAC(
+                sourceURL: downloadedURL,
+                destinationURL: destination
+            )
+            evictOverflowIfNeeded()
+
+            let elapsed = Date().timeIntervalSince(startTime)
+            PlaybackDiagnosticsLog.shared.record(
+                category: "AudioCache",
+                event: "flacConvertedToALAC",
+                fields: [
+                    "songID": songID,
+                    "elapsed": PlaybackDiagnosticsLog.fmtSeconds(elapsed),
+                ]
+            )
+            return destination
+        } catch is CancellationError {
+            return nil
+        } catch {
+            PlaybackDiagnosticsLog.shared.record(
+                category: "AudioCache",
+                event: "flacConvertFailed",
+                fields: [
+                    "songID": songID,
+                    "error": error.localizedDescription,
+                ]
+            )
+            return nil
+        }
+    }
+
+    private func alacURL(for songID: String) -> URL {
+        rootDirectory.appendingPathComponent("\(Self.sha256Hex(songID)).m4a")
+    }
+
+    private func evictOverflowIfNeeded() {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: rootDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        let m4aFiles = urls.filter { $0.pathExtension == "m4a" }
+        guard m4aFiles.count > maxCachedFiles else { return }
+        let sorted = m4aFiles.sorted { lhs, rhs in
+            let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let rDate = (try? rhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return lDate < rDate
+        }
+        for stale in sorted.prefix(m4aFiles.count - maxCachedFiles) {
+            try? FileManager.default.removeItem(at: stale)
+        }
+    }
+
+    private static func sha256Hex(_ input: String) -> String {
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+}

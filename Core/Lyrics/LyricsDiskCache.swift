@@ -32,10 +32,29 @@ nonisolated final class LyricsDiskCache: Sendable {
         }
     }
 
-    func load(accountKey: String, songID: String) -> CachedLyricsRecord? {
+    func load(
+        accountKey: String,
+        legacyAccountKey: String? = nil,
+        songID: String
+    ) -> CachedLyricsRecord? {
         let url = fileURL(accountKey: accountKey, songID: songID)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? JSONDecoder().decode(CachedLyricsRecord.self, from: data)
+        if let data = try? Data(contentsOf: url),
+           let record = try? JSONDecoder().decode(CachedLyricsRecord.self, from: data) {
+            return record
+        }
+        guard let legacyAccountKey,
+              legacyAccountKey != accountKey else {
+            return nil
+        }
+        let legacyURL = fileURL(accountKey: legacyAccountKey, songID: songID)
+        guard let data = try? Data(contentsOf: legacyURL),
+              let record = try? JSONDecoder().decode(CachedLyricsRecord.self, from: data) else {
+            return nil
+        }
+        // Migrate pre-upgrade cache entry once to the canonical account directory.
+        save(record, accountKey: accountKey)
+        try? FileManager.default.removeItem(at: legacyURL)
+        return record
     }
 
     func save(_ record: CachedLyricsRecord, accountKey: String) {

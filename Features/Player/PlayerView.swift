@@ -8,6 +8,7 @@ struct PlayerView: View {
     @Environment(NavidromeSession.self) private var session
     @Environment(FavoritesStore.self) private var favorites
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var lyricsStore: NaviLyricsStore?
     @State private var highlightedLyricID: LyricLine.ID?
     @State private var lyricsReloadRevision = 0
@@ -15,6 +16,8 @@ struct PlayerView: View {
     @State private var showQueue = false
     @State private var showMoreActions = false
     @State private var showSongInsight = false
+    @State private var showDiagnosticReport = false
+    @State private var capturedDiagnosticSnapshot: PlaybackDiagnosticsLog.LivePlaybackSnapshot?
     @State private var showPlaylistPicker = false
     @State private var exportedLRCURL: IdentifiableURL?
     @State private var favoriteHapticTrigger = 0
@@ -65,6 +68,28 @@ struct PlayerView: View {
         .onChange(of: player.nextSong?.id, initial: true) { _, _ in
             prefetchNextLyrics()
         }
+        .onChange(of: player.isRestoringPlayback) { wasRestoring, isRestoring in
+            if wasRestoring && !isRestoring {
+                updateHighlight(at: player.estimatedProgress())
+            }
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            let phaseName: String = switch newPhase {
+            case .active: "active"
+            case .inactive: "inactive"
+            case .background: "background"
+            @unknown default: "other"
+            }
+            PlaybackDiagnosticsLog.shared.record(
+                category: "Lifecycle",
+                event: "scenePhase",
+                fields: [
+                    "phase": phaseName,
+                    "playing": "\(player.isPlaying)",
+                    "progress": PlaybackDiagnosticsLog.fmtSeconds(player.progress),
+                ]
+            )
+        }
         .alert(
             "歌词提示",
             isPresented: Binding(
@@ -103,7 +128,8 @@ struct PlayerView: View {
                         lyricsExcerpt: excerpt.isEmpty ? nil : excerpt
                     ),
                     artworkURL: song.artworkURL,
-                    accountKey: NaviLyricsStore.accountCacheKey(for: client)
+                    accountKey: NaviLyricsStore.accountCacheKey(for: client),
+                    legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client)
                 )
             }
         }
@@ -164,9 +190,20 @@ struct PlayerView: View {
                     onReloadServerLyrics: {
                         showMoreActions = false
                         lyricsReloadRevision &+= 1
+                    },
+                    onReportIssue: {
+                        capturedDiagnosticSnapshot = makeCurrentDiagnosticSnapshot()
+                        showMoreActions = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            showDiagnosticReport = true
+                        }
                     }
                 )
             }
+        }
+        .sheet(isPresented: $showDiagnosticReport) {
+            DiagnosticReportSheet(snapshot: capturedDiagnosticSnapshot)
         }
         .sheet(item: $exportedLRCURL) { item in
             ShareSheet(activityItems: [item.url])
@@ -677,6 +714,18 @@ struct PlayerView: View {
         }
     }
 
+    private func makeCurrentDiagnosticSnapshot() -> PlaybackDiagnosticsLog.LivePlaybackSnapshot? {
+        let loadedLyrics = lyricsStore?.lyrics ?? []
+        let advance = settings.effectiveLyricsAdvanceTime(for: loadedLyrics)
+        return player.makeDiagnosticSnapshot(
+            lyrics: loadedLyrics,
+            lyricsOrigin: lyricsStore?.lyricsOrigin?.rawValue ?? "none",
+            lyricsFromCache: lyricsStore?.loadedFromLocalCache ?? false,
+            lyricsAdvanceTime: advance,
+            highlightedLyricID: highlightedLyricID
+        )
+    }
+
     private func updateHighlight(at time: TimeInterval) {
         guard let store = lyricsStore, !store.lyrics.isEmpty else {
             highlightedLyricID = nil
@@ -695,6 +744,8 @@ struct PlayerView: View {
 
 /// Isolated progress bar + timestamps so 4Hz `player.progress` ticks do not
 /// re-evaluate the parent `PlayerView`, `DynamicArtworkBackground`, or `AppleMusicLyricsView`.
+/// Uses a custom Apple Music-style `DragGesture` scrub bar instead of SwiftUI `Slider`
+/// to avoid the iOS 26/27 `onEditingChanged` bug that fires 120Hz seeks during drag.
 private struct PlayerProgressSection: View {
     @Environment(PlayerStore.self) private var player
     @Environment(\.colorScheme) private var colorScheme
@@ -706,15 +757,7 @@ private struct PlayerProgressSection: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            Slider(
-                value: progressBinding,
-                in: 0...max(player.duration, 1),
-                onEditingChanged: handleScrubbing
-            )
-            .tint(colorScheme == .dark ? .white : .accentColor)
-            .disabled(player.currentSong == nil || player.duration <= 0)
-            .accessibilityLabel("播放进度")
-            .accessibilityValue(timeString(displayedTime))
+            scrubBar
 
             HStack {
                 Text(timeString(displayedTime))
@@ -761,6 +804,12 @@ private struct PlayerProgressSection: View {
             currentTime = time
             onTimeChanged(time)
         }
+        .onChange(of: player.seekRevision) { _, _ in
+            guard !isScrubbing else { return }
+            let synced = player.estimatedProgress()
+            currentTime = synced
+            onTimeChanged(synced)
+        }
         .onChange(of: player.currentSong?.id, initial: true) { _, _ in
             isScrubbing = false
             currentTime = player.progress
@@ -768,35 +817,80 @@ private struct PlayerProgressSection: View {
         }
     }
 
-    private var progressBinding: Binding<TimeInterval> {
-        Binding(
-            get: { min(displayedTime, max(player.duration, 1)) },
-            set: { value in
-                scrubTime = value
-                if isScrubbing {
-                    currentTime = value
-                    onTimeChanged(value)
-                }
+    private var isScrubEnabled: Bool {
+        player.currentSong != nil && player.duration > 0
+    }
+
+    private var progressFraction: Double {
+        guard player.duration > 0 else { return 0 }
+        return min(max(displayedTime / player.duration, 0), 1)
+    }
+
+    private var scrubBar: some View {
+        GeometryReader { proxy in
+            let width = max(proxy.size.width, 1)
+            let trackHeight: CGFloat = isScrubbing ? 9 : 6
+            let filledWidth = max(width * progressFraction, 0)
+
+            ZStack(alignment: .leading) {
+                Capsule(style: .continuous)
+                    .fill(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.24)
+                            : Color.primary.opacity(0.14)
+                    )
+                    .frame(height: trackHeight)
+
+                Capsule(style: .continuous)
+                    .fill(colorScheme == .dark ? Color.white : Color.accentColor)
+                    .frame(width: filledWidth, height: trackHeight)
             }
-        )
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+            .contentShape(Rectangle())
+            .animation(.snappy(duration: 0.16), value: isScrubbing)
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        guard isScrubEnabled else { return }
+                        if !isScrubbing {
+                            isScrubbing = true
+                        }
+                        let fraction = min(max(value.location.x / width, 0), 1)
+                        let target = fraction * player.duration
+                        scrubTime = target
+                        currentTime = target
+                        onTimeChanged(target)
+                    }
+                    .onEnded { value in
+                        guard isScrubEnabled else { return }
+                        let fraction = min(max(value.location.x / width, 0), 1)
+                        let target = fraction * player.duration
+                        isScrubbing = false
+                        scrubTime = target
+                        currentTime = target
+                        onScrubReleased()
+                        player.seek(to: target, source: "slider")
+                        onTimeChanged(target)
+                    }
+            )
+        }
+        .frame(height: 28)
+        .opacity(isScrubEnabled ? 1 : 0.45)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("播放进度")
+        .accessibilityValue(timeString(displayedTime))
+        .accessibilityAdjustableAction { direction in
+            guard isScrubEnabled else { return }
+            let delta: TimeInterval = direction == .increment ? 10 : -10
+            let target = min(max(displayedTime + delta, 0), player.duration)
+            currentTime = target
+            player.seek(to: target, source: "accessibility")
+            onTimeChanged(target)
+        }
     }
 
     private var displayedTime: TimeInterval {
         isScrubbing ? scrubTime : currentTime
-    }
-
-    private func handleScrubbing(_ editing: Bool) {
-        if editing {
-            scrubTime = currentTime
-            isScrubbing = true
-        } else {
-            let target = scrubTime
-            isScrubbing = false
-            currentTime = target
-            onScrubReleased()
-            player.seek(to: target)
-            onTimeChanged(target)
-        }
     }
 
     private func timeString(_ time: TimeInterval) -> String {
@@ -1177,6 +1271,7 @@ private struct PlayerMoreActionsSheet: View {
     let onFetchOnlineLyrics: () -> Void
     let onExportLRC: () -> Void
     let onReloadServerLyrics: () -> Void
+    let onReportIssue: () -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -1255,6 +1350,12 @@ private struct PlayerMoreActionsSheet: View {
 
                     Button(action: onReloadServerLyrics) {
                         Label("重新加载服务器歌词", systemImage: "arrow.clockwise")
+                    }
+                }
+
+                Section("诊断与反馈") {
+                    Button(action: onReportIssue) {
+                        Label("记录异常并导出诊断日志", systemImage: "ladybug")
                     }
                 }
             }

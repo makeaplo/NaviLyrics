@@ -78,7 +78,8 @@ struct AlbumView: View {
                     coverArt: album.coverArt,
                     size: 400
                 ),
-                accountKey: NaviLyricsStore.accountCacheKey(for: client)
+                accountKey: NaviLyricsStore.accountCacheKey(for: client),
+                legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client)
             )
         }
         .task(id: loadRevision) { await load() }

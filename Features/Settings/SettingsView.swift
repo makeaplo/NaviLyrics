@@ -15,6 +15,8 @@ struct SettingsView: View {
     @State private var showHistoryClearConfirmation = false
     @State private var showLyricsCacheClearConfirmation = false
     @State private var showAIInsightCacheClearConfirmation = false
+    @State private var showDiagnosticReport = false
+    @State private var diagnosticLogCount = 0
     @State private var cachedLyricsCount = 0
     @State private var cachedAIInsightsCount = 0
     @State private var isTestingAI = false
@@ -199,6 +201,8 @@ struct SettingsView: View {
 
                 historySection
 
+                diagnosticsSection
+
                 accountActionsSection
             }
             .navigationTitle("设置")
@@ -210,6 +214,12 @@ struct SettingsView: View {
             .onAppear {
                 refreshCachedLyricsCount()
                 refreshCachedAIInsightsCount()
+                diagnosticLogCount = PlaybackDiagnosticsLog.shared.entryCount
+            }
+            .sheet(isPresented: $showDiagnosticReport) {
+                DiagnosticReportSheet(
+                    snapshot: player.makeDiagnosticSnapshot()
+                )
             }
             .confirmationDialog(
                 "清除本机 AI 赏析缓存？",
@@ -264,6 +274,7 @@ struct SettingsView: View {
                 ) {
                     if let client = session.client, !session.isDemoMode {
                         NaviLyricsStore.clearDiskCache(for: client)
+                        LosslessFLACCache.shared.clearAll()
                         AIMusicInsightCache.shared.clearAccount(
                             accountKey: NaviLyricsStore.accountCacheKey(for: client)
                         )
@@ -373,6 +384,31 @@ struct SettingsView: View {
                 .accessibilityValue(
                     String(format: "%+.2f 秒", value.wrappedValue)
                 )
+        }
+    }
+
+    private var diagnosticsSection: some View {
+        Section {
+            Button {
+                showDiagnosticReport = true
+            } label: {
+                HStack {
+                    Label("导出播放与歌词诊断报告", systemImage: "ladybug")
+                    Spacer()
+                    Text("\(diagnosticLogCount) 条")
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Button("清空本机诊断日志", role: .destructive) {
+                PlaybackDiagnosticsLog.shared.clear()
+                diagnosticLogCount = 0
+            }
+            .disabled(diagnosticLogCount == 0)
+        } header: {
+            Text("诊断与问题反馈")
+        } footer: {
+            Text("遇到歌词错位、进度条异常或卡加载时，可直接在此处或播放页「…」菜单生成脱敏诊断报告并复制/隔空投送发给开发者排查。")
         }
     }
 

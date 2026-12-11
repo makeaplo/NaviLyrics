@@ -496,4 +496,194 @@ final class LyricsFallbackAndCacheTests: XCTestCase {
         XCTAssertEqual(store.lyricsOrigin, .navidrome)
         XCTAssertNotNil(store.onlineFetchNotice)
     }
+
+    @MainActor
+    func testForceReloadFailurePreservesExistingLyricsAndDiskCache() async throws {
+        NaviLyricsStore.clearSharedCache()
+        defer { NaviLyricsStore.clearSharedCache() }
+
+        let (diskCache, tempDir) = makeTempDiskCache()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let lock = NSLock()
+        nonisolated(unsafe) var shouldFail = false
+
+        let transport = CountingSubsonicTransport { _ in
+            let failing = lock.withLock { shouldFail }
+            if failing {
+                throw URLError(.notConnectedToInternet)
+            }
+            return ["status": "ok"]
+        }
+        let external = StubExternalProvider { _ in
+            let failing = lock.withLock { shouldFail }
+            if failing {
+                throw URLError(.notConnectedToInternet)
+            }
+            return ExternalLyricsResult(
+                rawLRC: "[00:05.00]Cached online line",
+                isSynced: true,
+                origin: .lrclib
+            )
+        }
+        let client = makeClient(transport)
+        let song = makeSong(id: "preserve-reload-failure")
+        let store = NaviLyricsStore(
+            client: client,
+            allowsExternalFallback: true,
+            externalProvider: external,
+            diskCache: diskCache
+        )
+
+        await store.load(for: song)
+        XCTAssertEqual(store.lyrics.map(\.text), ["Cached online line"])
+        XCTAssertNotNil(
+            diskCache.load(
+                accountKey: NaviLyricsStore.accountCacheKey(for: client),
+                songID: song.id
+            )
+        )
+
+        // Simulate offline / server error during forceReload -> existing lyrics & disk cache stay intact!
+        lock.withLock { shouldFail = true }
+        await store.load(for: song, forceReload: true)
+        XCTAssertEqual(store.lyrics.map(\.text), ["Cached online line"])
+        XCTAssertNotNil(store.onlineFetchNotice)
+        XCTAssertNotNil(
+            diskCache.load(
+                accountKey: NaviLyricsStore.accountCacheKey(for: client),
+                songID: song.id
+            )
+        )
+    }
+
+    @MainActor
+    func testSwitchingSongsDuringOnlineLyricsFetchResetsLoadingState() async throws {
+        NaviLyricsStore.clearSharedCache()
+        defer { NaviLyricsStore.clearSharedCache() }
+
+        let (diskCache, tempDir) = makeTempDiskCache()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let transport = CountingSubsonicTransport { _ in ["status": "ok"] }
+        let external = StubExternalProvider { song in
+            if song.id == "song-A" {
+                try? await Task.sleep(for: .milliseconds(250))
+                return ExternalLyricsResult(
+                    rawLRC: "[00:02.00]Late lyrics for song A",
+                    isSynced: true,
+                    origin: .lrclib
+                )
+            }
+            return nil
+        }
+        let store = NaviLyricsStore(
+            client: makeClient(transport),
+            allowsExternalFallback: false,
+            externalProvider: external,
+            diskCache: diskCache
+        )
+        let songA = makeSong(id: "song-A")
+        let songB = makeSong(id: "song-B")
+
+        let fetchTask = Task {
+            await store.loadFromOnlineLyrics(for: songA)
+        }
+        // Let song A's online fetch start.
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(store.isFetchingOnlineLyrics)
+
+        // Switch to song B (which has no lyrics) while song A's request is still in-flight.
+        await store.load(for: songB)
+        XCTAssertFalse(store.isFetchingOnlineLyrics)
+        XCTAssertTrue(store.lyrics.isEmpty)
+
+        // Wait for song A's stale request to finish and verify it neither re-enables loading nor overwrites song B.
+        await fetchTask.value
+        XCTAssertFalse(store.isFetchingOnlineLyrics)
+        XCTAssertTrue(store.lyrics.isEmpty)
+    }
+
+    @MainActor
+    func testLyricsAndAIInsightCacheKeysFollowLibraryIdentityCaseSensitivityAndMigrateLegacyEntries() {
+        let lyricsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NaviLyrics-IdentityLyrics-\(UUID().uuidString)", isDirectory: true)
+        let aiDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NaviLyrics-IdentityAI-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: lyricsDir)
+            try? FileManager.default.removeItem(at: aiDir)
+        }
+
+        let lyricsCache = LyricsDiskCache(rootDirectory: lyricsDir)
+        let aiCache = AIMusicInsightCache(rootDirectory: aiDir)
+
+        let upperClient = SubsonicClient(
+            baseURL: URL(string: "https://music.example.com:443/")!,
+            username: "Alice",
+            password: "p1"
+        )
+        let lowerClient = SubsonicClient(
+            baseURL: URL(string: "https://music.example.com")!,
+            username: "alice",
+            password: "p2"
+        )
+
+        let upperKey = NaviLyricsStore.accountCacheKey(for: upperClient)
+        let lowerKey = NaviLyricsStore.accountCacheKey(for: lowerClient)
+        XCTAssertEqual(
+            upperKey,
+            LibraryIdentity.account(serverURL: "https://music.example.com", username: "Alice")
+        )
+        XCTAssertNotEqual(upperKey, lowerKey)
+
+        // New saves stay strictly isolated by case-sensitive username.
+        let record = CachedLyricsRecord(
+            songID: "s1",
+            origin: .navidrome,
+            rawLRC: "[00:01.00]Alice lyric",
+            structuredTracks: nil,
+            savedAt: Date()
+        )
+        lyricsCache.save(record, accountKey: upperKey)
+        XCTAssertNotNil(lyricsCache.load(accountKey: upperKey, songID: "s1"))
+        XCTAssertNil(lyricsCache.load(accountKey: lowerKey, songID: "s1"))
+
+        // Pre-upgrade legacy cache entry migrates once to the canonical key and removes legacy file.
+        let legacyKey = NaviLyricsStore.legacyAccountCacheKey(for: lowerClient)
+        let legacyRecord = CachedLyricsRecord(
+            songID: "legacy-song",
+            origin: .lrclib,
+            rawLRC: "[00:02.00]Legacy cached lyric",
+            structuredTracks: nil,
+            savedAt: Date()
+        )
+        lyricsCache.save(legacyRecord, accountKey: legacyKey)
+        let migratedLyric = lyricsCache.load(
+            accountKey: lowerKey,
+            legacyAccountKey: legacyKey,
+            songID: "legacy-song"
+        )
+        XCTAssertEqual(migratedLyric?.rawLRC, "[00:02.00]Legacy cached lyric")
+        XCTAssertNotNil(lyricsCache.load(accountKey: lowerKey, songID: "legacy-song"))
+        XCTAssertNil(lyricsCache.load(accountKey: legacyKey, songID: "legacy-song"))
+
+        // Same one-time migration works for AIMusicInsightCache.
+        let legacyInsight = AIMusicInsight(
+            objectiveNotes: "旧缓存客观",
+            subjectiveNotes: "旧缓存主观",
+            listeningMood: "夜晚",
+            tags: ["测试"],
+            generatedAt: Date()
+        )
+        aiCache.save(legacyInsight, accountKey: legacyKey, targetKey: "album-1")
+        let migratedInsight = aiCache.load(
+            accountKey: lowerKey,
+            legacyAccountKey: legacyKey,
+            targetKey: "album-1"
+        )
+        XCTAssertEqual(migratedInsight?.objectiveNotes, "旧缓存客观")
+        XCTAssertNotNil(aiCache.load(accountKey: lowerKey, targetKey: "album-1"))
+        XCTAssertNil(aiCache.load(accountKey: legacyKey, targetKey: "album-1"))
+    }
 }

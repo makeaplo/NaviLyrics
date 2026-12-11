@@ -4,6 +4,7 @@ struct AIMusicInsightSheet: View {
     let target: AIMusicInsightTarget
     let artworkURL: URL?
     let accountKey: String
+    var legacyAccountKey: String? = nil
 
     @Environment(AppSettings.self) private var settings
     @Environment(\.dismiss) private var dismiss
@@ -176,6 +177,7 @@ struct AIMusicInsightSheet: View {
         if !forceRegenerate,
            let cached = AIMusicInsightCache.shared.load(
                accountKey: accountKey,
+               legacyAccountKey: legacyAccountKey,
                targetKey: target.cacheKey
            ) {
             insight = cached
