@@ -4,12 +4,18 @@ import Foundation
 nonisolated enum LyricsOrigin: String, Codable, Sendable, Equatable {
     case navidrome
     case lrclib
+    case lrclibSelected
 
     var displayLabel: String {
         switch self {
         case .navidrome: "Navidrome 服务器"
         case .lrclib: "LRCLIB 在线歌词"
+        case .lrclibSelected: "LRCLIB · 已选定"
         }
+    }
+
+    var isUserProtectedSelection: Bool {
+        self == .lrclibSelected
     }
 }
 
@@ -19,8 +25,40 @@ nonisolated struct ExternalLyricsResult: Sendable, Equatable {
     let origin: LyricsOrigin
 }
 
+/// A single selectable candidate returned by online lyrics search (e.g. LRCLIB)
+/// for user comparison and manual version picking.
+nonisolated struct ExternalLyricsCandidate: Identifiable, Sendable, Equatable {
+    let id: String
+    let trackName: String
+    let artistName: String
+    let albumName: String
+    let duration: TimeInterval?
+    let isSynced: Bool
+    let rawLRC: String
+    let previewLines: [String]
+}
+
 nonisolated protocol ExternalLyricsProvider: Sendable {
     func fetchLyrics(for song: NowPlayingSong) async throws -> ExternalLyricsResult?
+    func searchCandidates(for song: NowPlayingSong) async throws -> [ExternalLyricsCandidate]
+}
+
+extension ExternalLyricsProvider {
+    nonisolated func searchCandidates(for song: NowPlayingSong) async throws -> [ExternalLyricsCandidate] {
+        guard let single = try await fetchLyrics(for: song) else { return [] }
+        return [
+            ExternalLyricsCandidate(
+                id: "single-\(song.id)",
+                trackName: song.title,
+                artistName: song.artist,
+                albumName: song.album,
+                duration: song.duration > 0 ? song.duration : nil,
+                isSynced: single.isSynced,
+                rawLRC: single.rawLRC,
+                previewLines: LRCLIBLyricsProvider.extractPreviewLines(from: single.rawLRC)
+            )
+        ]
+    }
 }
 
 /// Fetches synced/plain lyrics from the public, keyless LRCLIB API (https://lrclib.net)
@@ -103,6 +141,202 @@ nonisolated struct LRCLIBLyricsProvider: ExternalLyricsProvider {
             duration: duration,
             requiresStrictTitleMatch: true
         )
+    }
+
+    func searchCandidates(for song: NowPlayingSong) async throws -> [ExternalLyricsCandidate] {
+        guard song.streamURL.scheme != "navi-demo" else { return [] }
+        let rawTitle = song.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawTitle.isEmpty else { return [] }
+        let rawArtist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let duration = song.duration.isFinite && song.duration > 0 ? song.duration : nil
+
+        let cleanedTitle = Self.cleanedSearchTitle(rawTitle)
+        let primaryArtist = Self.primaryArtistName(rawArtist)
+
+        var collected: [LRCLIBTrackRecord] = []
+        var firstError: Error?
+
+        // Query 1: Structured track_name + artist_name
+        do {
+            let structured = try await fetchSearchRecords(
+                queryItems: Self.structuredQueryItems(title: cleanedTitle, artist: primaryArtist)
+            )
+            collected.append(contentsOf: structured)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            firstError = error
+        }
+
+        try Task.checkCancellation()
+
+        // Query 2: Free-text combined query when structured returned fewer than 4 options
+        if collected.count < 4, !primaryArtist.isEmpty {
+            do {
+                let combined = try await fetchSearchRecords(
+                    queryItems: [URLQueryItem(name: "q", value: "\(cleanedTitle) \(primaryArtist)")]
+                )
+                collected.append(contentsOf: combined)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+            try Task.checkCancellation()
+        }
+
+        // Query 3: Title-only fallback if still sparse (e.g. English vs Chinese artist tags)
+        if collected.count < 3 {
+            do {
+                let titleOnly = try await fetchSearchRecords(
+                    queryItems: [URLQueryItem(name: "q", value: cleanedTitle)]
+                )
+                collected.append(contentsOf: titleOnly)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if firstError == nil { firstError = error }
+            }
+        }
+
+        if collected.isEmpty, let firstError {
+            throw firstError
+        }
+
+        return Self.rankCandidates(
+            from: collected,
+            title: cleanedTitle,
+            artist: primaryArtist,
+            duration: duration,
+            limit: 12
+        )
+    }
+
+    private func fetchSearchRecords(queryItems: [URLQueryItem]) async throws -> [LRCLIBTrackRecord] {
+        var components = URLComponents(
+            url: Self.searchEndpoint,
+            resolvingAgainstBaseURL: false
+        )
+        components?.queryItems = queryItems
+        guard let url = components?.url else { return [] }
+        guard let (data, statusCode) = try await performGET(url: url),
+              statusCode == 200 else {
+            return []
+        }
+        return try JSONDecoder().decode([LRCLIBTrackRecord].self, from: data)
+    }
+
+    static func rankCandidates(
+        from records: [LRCLIBTrackRecord],
+        title: String,
+        artist: String,
+        duration: TimeInterval?,
+        limit: Int = 12
+    ) -> [ExternalLyricsCandidate] {
+        let normalizedTitle = normalizedCompareKey(cleanedSearchTitle(title))
+        let normalizedArtist = normalizedCompareKey(primaryArtistName(artist))
+
+        var seenKeys: Set<String> = []
+        var scored: [(candidate: ExternalLyricsCandidate, score: Double)] = []
+
+        for (index, record) in records.enumerated() {
+            guard record.instrumental != true else { continue }
+            let synced = record.syncedLyrics?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let plain = record.plainLyrics?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let isSynced = !synced.isEmpty
+            let rawLRC = isSynced ? synced : plain
+            guard !rawLRC.isEmpty else { continue }
+
+            let dedupKey: String = if let id = record.id {
+                "id:\(id)"
+            } else {
+                "meta:\(record.trackName ?? "")|\(record.artistName ?? "")|\(record.albumName ?? "")|\(rawLRC.prefix(64))"
+            }
+            guard seenKeys.insert(dedupKey).inserted else { continue }
+
+            var score = isSynced ? 100.0 : 20.0
+            if let duration, let candidateDuration = record.duration, candidateDuration > 0 {
+                let delta = abs(candidateDuration - duration)
+                score += max(-20.0, 30.0 - delta * 1.5)
+            }
+
+            let candidateTitle = normalizedCompareKey(cleanedSearchTitle(record.trackName ?? ""))
+            if !normalizedTitle.isEmpty {
+                if candidateTitle == normalizedTitle {
+                    score += 45
+                } else if !candidateTitle.isEmpty,
+                          (candidateTitle.contains(normalizedTitle) || normalizedTitle.contains(candidateTitle)) {
+                    score += 20
+                }
+            }
+
+            if !normalizedArtist.isEmpty {
+                let candidateArtist = normalizedCompareKey(record.artistName ?? "")
+                if candidateArtist == normalizedArtist {
+                    score += 35
+                } else if !candidateArtist.isEmpty,
+                          (candidateArtist.contains(normalizedArtist) || normalizedArtist.contains(candidateArtist)) {
+                    score += 15
+                }
+            }
+
+            let candidate = ExternalLyricsCandidate(
+                id: record.id.map { "lrclib-\($0)" } ?? "lrclib-idx-\(index)",
+                trackName: (record.trackName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? title,
+                artistName: (record.artistName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? artist,
+                albumName: (record.albumName?.trimmingCharacters(in: .whitespacesAndNewlines)) ?? "",
+                duration: record.duration.flatMap { $0 > 0 ? $0 : nil },
+                isSynced: isSynced,
+                rawLRC: rawLRC,
+                previewLines: extractPreviewLines(from: rawLRC)
+            )
+            scored.append((candidate, score))
+        }
+
+        return scored
+            .sorted { lhs, rhs in
+                if lhs.score != rhs.score { return lhs.score > rhs.score }
+                return lhs.candidate.id < rhs.candidate.id
+            }
+            .prefix(limit)
+            .map(\.candidate)
+    }
+
+    static func extractPreviewLines(from rawLRC: String, maxLines: Int = 3) -> [String] {
+        let timestampRegex = try? NSRegularExpression(pattern: #"^(\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]\s*)+"#)
+        let inlineTagRegex = try? NSRegularExpression(pattern: #"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>"#)
+        var results: [String] = []
+
+        for rawLine in rawLRC.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            // Skip LRC metadata tags like [ar:...], [ti:...], [al:...], [by:...]
+            if trimmed.hasPrefix("["),
+               let colon = trimmed.firstIndex(of: ":"),
+               let close = trimmed.firstIndex(of: "]"),
+               colon < close {
+                let prefix = String(trimmed[trimmed.index(after: trimmed.startIndex)..<colon])
+                if prefix.allSatisfy(\.isLetter) {
+                    continue
+                }
+            }
+            var display = trimmed
+            if let timestampRegex {
+                let range = NSRange(display.startIndex..., in: display)
+                display = timestampRegex.stringByReplacingMatches(in: display, range: range, withTemplate: "")
+            }
+            if let inlineTagRegex {
+                let range = NSRange(display.startIndex..., in: display)
+                display = inlineTagRegex.stringByReplacingMatches(in: display, range: range, withTemplate: "")
+            }
+            display = display.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !display.isEmpty else { continue }
+            results.append(display)
+            if results.count >= maxLines {
+                break
+            }
+        }
+        return results
     }
 
     private func fetchExact(

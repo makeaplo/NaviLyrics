@@ -22,8 +22,63 @@ final class PlayerStore {
     private(set) var isShuffleEnabled = false
     private(set) var qualifiedPlayEvent: PlaybackHistoryEvent?
     @ObservationIgnored var onPlaybackEvent: ((PlaybackHistoryEvent) -> Void)?
+    @ObservationIgnored var onNowPlayingStarted: ((NowPlayingSong) -> Void)?
+    @ObservationIgnored var shouldPauseOnTrackEnd: (() -> Bool)?
+    @ObservationIgnored var isEndOfTrackSleepTimerActive: (() -> Bool)?
+    @ObservationIgnored var streamingPolicyProvider: (() -> (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool))?
     /// 当前播放进度（秒），由时间观察器持续更新，歌词视图 onChange 依赖
     private(set) var progress: TimeInterval = 0
+    private(set) var activeStreamWasCellular = false
+    private(set) var activeStreamQuality: CellularStreamingQuality = .originalLossless
+
+    /// Audio quality badge reflecting both track metadata and current Wi-Fi / 5G streaming policy.
+    var activeAudioQualityBadge: AudioQualityBadge? {
+        guard let song = currentSong else { return nil }
+        if activeStreamWasCellular, activeStreamQuality.isTranscoded {
+            let params = activeStreamQuality.streamParameters
+            let codec = params.format.uppercased()
+            let bitrate = params.maxBitRate.map { "\($0) kbps" } ?? ""
+            let detail = bitrate.isEmpty ? codec : "\(codec) · \(bitrate)"
+            return AudioQualityBadge(label: "5G 转码 · \(detail)", isLossless: false)
+        }
+        guard let base = song.audioQualityBadge else { return nil }
+        if activeStreamWasCellular {
+            let suffix = song.suffix?.uppercased() ?? ""
+            if base.isLossless, !suffix.isEmpty {
+                return AudioQualityBadge(label: "5G 无损 · \(suffix)", isLossless: true)
+            }
+            return AudioQualityBadge(label: "5G · \(base.label)", isLossless: base.isLossless)
+        }
+        return base
+    }
+
+    private func currentStreamingPolicy() -> (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool) {
+        if let provider = streamingPolicyProvider {
+            return provider()
+        }
+        return (NetworkPathMonitor.shared.isCellular, .originalLossless, true)
+    }
+
+    private func resolvedPlaybackURL(for song: NowPlayingSong, policy: (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool)) -> URL {
+        guard song.streamURL.scheme != "navi-demo" else { return song.streamURL }
+        if policy.isCellular, policy.quality.isTranscoded {
+            let params = policy.quality.streamParameters
+            return SubsonicClient.applyStreamingQuality(
+                to: song.streamURL,
+                format: params.format,
+                maxBitRate: params.maxBitRate
+            )
+        }
+        return song.streamURL
+    }
+
+    private func shouldPrefetchFLAC(for song: NowPlayingSong, policy: (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool)) -> Bool {
+        guard Self.isStreamingFLAC(song) else { return false }
+        if policy.isCellular {
+            return !policy.quality.isTranscoded && !policy.pauseFLACPrefetchOnCellular
+        }
+        return true
+    }
 
     var canTogglePlayback: Bool {
         currentSong != nil && !isRestoringPlayback && (player != nil || isDemoPlayback)
@@ -98,6 +153,10 @@ final class PlayerStore {
     }
 
     // MARK: 控制
+
+    func refreshSleepTimerPreloadState() {
+        syncPreloadedNextItem()
+    }
 
     func cycleRepeatMode() {
         setRepeatMode(repeatMode.next)
@@ -314,15 +373,20 @@ final class PlayerStore {
             return
         }
 
+        let policy = currentStreamingPolicy()
+        activeStreamWasCellular = policy.isCellular
+        activeStreamQuality = policy.isCellular ? policy.quality : .originalLossless
+
         let resolvedURL: URL
-        if Self.isStreamingFLAC(song),
+        if !(policy.isCellular && policy.quality.isTranscoded),
+           Self.isStreamingFLAC(song),
            let cachedALAC = LosslessFLACCache.shared.cachedALACURL(for: song.id) {
             resolvedURL = cachedALAC
             isPlayingLocalALAC = true
         } else {
-            resolvedURL = song.streamURL
+            resolvedURL = resolvedPlaybackURL(for: song, policy: policy)
             isPlayingLocalALAC = false
-            if Self.isStreamingFLAC(song) {
+            if shouldPrefetchFLAC(for: song, policy: policy) {
                 LosslessFLACCache.shared.prepareLosslessFile(
                     songID: song.id,
                     streamURL: song.streamURL
@@ -742,6 +806,7 @@ final class PlayerStore {
         )
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
+        onNowPlayingStarted?(currentSong)
         activateAudioSessionAndStart(player: player, generation: playbackGeneration)
     }
 
@@ -848,7 +913,9 @@ final class PlayerStore {
         flacSwapSeekTask?.cancel()
         flacSwapSeekTask = nil
 
-        if Self.isStreamingFLAC(currentSong), !isPlayingLocalALAC {
+        if !(activeStreamWasCellular && activeStreamQuality.isTranscoded),
+           Self.isStreamingFLAC(currentSong),
+           !isPlayingLocalALAC {
             seekStreamingFLACViaLosslessCache(
                 song: currentSong,
                 target: target,
@@ -1366,6 +1433,9 @@ final class PlayerStore {
         }
 
         let desiredNext: NowPlayingSong? = {
+            if isEndOfTrackSleepTimerActive?() == true {
+                return nil
+            }
             guard let candidate = nextSong,
                   candidate.id != currentSong?.id,
                   candidate.streamURL.scheme != "navi-demo" else {
@@ -1392,13 +1462,15 @@ final class PlayerStore {
             player.actionAtItemEnd = .pause
             return
         }
+        let policy = currentStreamingPolicy()
         let nextURL: URL
-        if Self.isStreamingFLAC(desiredNext),
+        if !(policy.isCellular && policy.quality.isTranscoded),
+           Self.isStreamingFLAC(desiredNext),
            let cachedALAC = LosslessFLACCache.shared.cachedALACURL(for: desiredNext.id) {
             nextURL = cachedALAC
         } else {
-            nextURL = desiredNext.streamURL
-            if Self.isStreamingFLAC(desiredNext) {
+            nextURL = resolvedPlaybackURL(for: desiredNext, policy: policy)
+            if shouldPrefetchFLAC(for: desiredNext, policy: policy) {
                 LosslessFLACCache.shared.prepareLosslessFile(
                     songID: desiredNext.id,
                     streamURL: desiredNext.streamURL
@@ -1434,9 +1506,12 @@ final class PlayerStore {
         preloadedNextSongID = nil
         queueIndex = index
         currentSong = song
+        let policy = currentStreamingPolicy()
+        activeStreamWasCellular = policy.isCellular
+        activeStreamQuality = policy.isCellular ? policy.quality : .originalLossless
         isPlayingLocalALAC = (item.asset as? AVURLAsset)?.url.isFileURL == true
             && Self.isStreamingFLAC(song)
-        if Self.isStreamingFLAC(song), !isPlayingLocalALAC {
+        if !isPlayingLocalALAC, shouldPrefetchFLAC(for: song, policy: policy) {
             LosslessFLACCache.shared.prepareLosslessFile(
                 songID: song.id,
                 streamURL: song.streamURL
@@ -1468,6 +1543,7 @@ final class PlayerStore {
         if autoplay, let player {
             isPlaying = true
             isBuffering = player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            onNowPlayingStarted?(song)
             if player.rate == 0 {
                 activateAudioSessionAndStart(player: player, generation: generation)
             }
@@ -1601,6 +1677,11 @@ final class PlayerStore {
         )
         hasCompletedCurrentPlay = true
         if hasQualifiedCurrentPlay { emitPlaybackEvent(.completed) }
+
+        if shouldPauseOnTrackEnd?() == true {
+            pause()
+            return
+        }
 
         if repeatMode == .one {
             replayCurrentSong()

@@ -6,6 +6,7 @@ struct AlbumView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(FavoritesStore.self) private var favorites
     @Environment(\.playerPresentation) private var playerPresentation
+    @Environment(\.bottomBarClearance) private var bottomBarClearance
 
     @State private var songs: [SubsonicSong] = []
     @State private var isLoading = true
@@ -54,6 +55,7 @@ struct AlbumView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .navigationTitle(album.title)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

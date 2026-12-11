@@ -10,6 +10,8 @@ struct NaviLyricsApp: App {
     @State private var favorites = FavoritesStore()
     @State private var recommendationCache = PersonalizedRecommendationCache()
     @State private var catalog = LibrarySongCatalogStore()
+    @State private var sleepTimer: SleepTimerController
+    @State private var scrobbleSync: ScrobbleSyncStore
 
     init() {
         let settings = AppSettings()
@@ -17,17 +19,78 @@ struct NaviLyricsApp: App {
         let session = NavidromeSession()
         let history = ListeningHistoryStore()
         let behavior = PlaybackBehaviorStore()
-        player.onPlaybackEvent = { [weak session, weak history, weak behavior] event in
+        let sleepTimer = SleepTimerController()
+        let scrobbleSync = ScrobbleSyncStore()
+
+        sleepTimer.onTimerExpired = { [weak player] in
+            player?.pause()
+        }
+        player.shouldPauseOnTrackEnd = { [weak sleepTimer] in
+            sleepTimer?.consumeEndOfTrackStopIfNeeded() ?? false
+        }
+        player.isEndOfTrackSleepTimerActive = { [weak sleepTimer] in
+            sleepTimer?.isEndOfCurrentTrack ?? false
+        }
+        player.streamingPolicyProvider = { [weak settings] in
+            let isCellular = NetworkPathMonitor.shared.isCellular
+            let quality = settings?.cellularStreamingQuality ?? .originalLossless
+            let pausePrefetch = settings?.pauseFLACPrefetchOnCellular ?? true
+            return (isCellular, quality, pausePrefetch)
+        }
+        player.onNowPlayingStarted = { [weak session, weak settings, weak scrobbleSync] song in
+            guard let session,
+                  session.status == .connected,
+                  let client = session.client,
+                  let settings else { return }
+            scrobbleSync?.reportNowPlaying(
+                songID: song.id,
+                using: client,
+                enabled: settings.scrobbleEnabled
+            )
+        }
+        player.onPlaybackEvent = { [weak session, weak history, weak behavior, weak settings, weak scrobbleSync] event in
             guard let session, session.status == .connected else { return }
             let account = session.activeLibraryIdentifier
             history?.record(event, for: account)
             behavior?.record(event, for: account)
+            if event.kind == .qualified,
+               let client = session.client,
+               let settings,
+               let scrobbleSync {
+                Task { @MainActor in
+                    await scrobbleSync.submitPlay(
+                        songID: event.song.id,
+                        playedAt: event.playedAt,
+                        accountKey: account,
+                        using: client,
+                        enabled: settings.scrobbleEnabled
+                    )
+                }
+            }
         }
+        NetworkPathMonitor.shared.onReachabilityRestored = { [weak session, weak settings, weak scrobbleSync] in
+            guard let session,
+                  session.status == .connected,
+                  let client = session.client,
+                  let settings,
+                  let scrobbleSync else { return }
+            let account = session.activeLibraryIdentifier
+            Task { @MainActor in
+                await scrobbleSync.flushPending(
+                    accountKey: account,
+                    using: client,
+                    enabled: settings.scrobbleEnabled
+                )
+            }
+        }
+
         _settings = State(initialValue: settings)
         _player = State(initialValue: player)
         _session = State(initialValue: session)
         _history = State(initialValue: history)
         _behavior = State(initialValue: behavior)
+        _sleepTimer = State(initialValue: sleepTimer)
+        _scrobbleSync = State(initialValue: scrobbleSync)
     }
 
     var body: some Scene {
@@ -41,6 +104,8 @@ struct NaviLyricsApp: App {
                 .environment(favorites)
                 .environment(recommendationCache)
                 .environment(catalog)
+                .environment(sleepTimer)
+                .environment(scrobbleSync)
         }
     }
 }

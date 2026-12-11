@@ -15,6 +15,7 @@ final class NavidromeSession {
     private(set) var status: Status = .checking
     private(set) var client: SubsonicClient?
     private(set) var albums: [SubsonicAlbum] = []
+    private(set) var cachedArtists: [SubsonicArtist] = []
     private(set) var isDemoMode = false
     private(set) var isRefreshing = false
     private(set) var libraryErrorMessage: String?
@@ -22,6 +23,7 @@ final class NavidromeSession {
     private(set) var loadedAlbumCount = 0
     private var loadRevision = UUID()
     private var libraryLoadTask: Task<[SubsonicAlbum], Error>?
+    private var backgroundAlbumSyncTask: Task<Void, Never>?
     private let transport: any SubsonicTransport
 
     init(transport: any SubsonicTransport = URLSessionSubsonicTransport()) {
@@ -30,11 +32,14 @@ final class NavidromeSession {
 
     func cancelLibraryLoading() {
         libraryLoadTask?.cancel()
+        backgroundAlbumSyncTask?.cancel()
     }
 
     private func invalidateLoad() {
         libraryLoadTask?.cancel()
         libraryLoadTask = nil
+        backgroundAlbumSyncTask?.cancel()
+        backgroundAlbumSyncTask = nil
         loadRevision = UUID()
         isRefreshing = false
         loadedAlbumCount = 0
@@ -151,12 +156,34 @@ final class NavidromeSession {
         )
 
         do {
-            let loadedAlbums = try await loadAlbums(using: candidate, revision: revision)
+            // Silent progressive startup: ping + fetch the first 300 albums and enter
+            // the app immediately, then silently stream remaining pages in background.
+            let initialPageSize = 300
+            let firstPageTask = Task<[SubsonicAlbum], Error> {
+                try Task.checkCancellation()
+                guard try await candidate.ping() else {
+                    throw SubsonicError.api(code: nil, message: "服务器没有通过 Navidrome 连接验证")
+                }
+                try Task.checkCancellation()
+                return try await candidate.albumList(size: initialPageSize, offset: 0)
+            }
+            libraryLoadTask = firstPageTask
+            let firstPage = try await withTaskCancellationHandler {
+                do {
+                    return try await firstPageTask.value
+                } catch {
+                    if firstPageTask.isCancelled { throw CancellationError() }
+                    throw error
+                }
+            } onCancel: {
+                firstPageTask.cancel()
+            }
             try Task.checkCancellation()
 
             guard loadRevision == revision else { return false }
             client = candidate
-            albums = loadedAlbums
+            albums = firstPage
+            loadedAlbumCount = firstPage.count
             if savesCredentials {
                 settings.updateConnection(
                     serverURL: url.absoluteString,
@@ -165,6 +192,15 @@ final class NavidromeSession {
                 )
             }
             status = .connected
+
+            if firstPage.count >= initialPageSize {
+                startBackgroundRemainingAlbumsSync(
+                    using: candidate,
+                    initialAlbums: firstPage,
+                    pageSize: initialPageSize,
+                    revision: revision
+                )
+            }
             return true
         } catch is CancellationError {
             guard loadRevision == revision else { return false }
@@ -174,6 +210,36 @@ final class NavidromeSession {
             guard loadRevision == revision else { return false }
             fail("连接失败：\(error.localizedDescription)")
             return false
+        }
+    }
+
+    private func startBackgroundRemainingAlbumsSync(
+        using client: SubsonicClient,
+        initialAlbums: [SubsonicAlbum],
+        pageSize: Int,
+        revision: UUID
+    ) {
+        backgroundAlbumSyncTask?.cancel()
+        backgroundAlbumSyncTask = Task { @MainActor [weak self] in
+            var seen = Set(initialAlbums.map(\.id))
+            var offset = initialAlbums.count
+            while !Task.isCancelled {
+                do {
+                    let page = try await client.albumList(size: pageSize, offset: offset)
+                    try Task.checkCancellation()
+                    guard let self, self.loadRevision == revision else { return }
+                    if page.isEmpty { return }
+                    let additions = page.filter { seen.insert($0.id).inserted }
+                    if additions.isEmpty { return }
+                    self.albums.append(contentsOf: additions)
+                    self.loadedAlbumCount = self.albums.count
+                    if page.count < pageSize { return }
+                    offset += page.count
+                } catch {
+                    // Best-effort silent continuation; first screen stays intact.
+                    return
+                }
+            }
         }
     }
 
@@ -225,10 +291,37 @@ final class NavidromeSession {
         status == .connected && client?.connectionID == candidate.connectionID
     }
 
+    /// Resolves a `SubsonicArtist` by display name (caching the artist index after first fetch)
+    /// so tapping an artist name from the Player jumps straight into `ArtistView`.
+    func resolveArtist(named rawName: String) async -> SubsonicArtist? {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let client else { return nil }
+        let primary = LRCLIBLyricsProvider.primaryArtistName(trimmed)
+        let targetKey = LRCLIBLyricsProvider.normalizedCompareKey(trimmed)
+        let primaryKey = LRCLIBLyricsProvider.normalizedCompareKey(primary)
+
+        if cachedArtists.isEmpty {
+            if let fetched = try? await client.artists() {
+                cachedArtists = fetched
+            }
+        }
+        if let exact = cachedArtists.first(where: {
+            LRCLIBLyricsProvider.normalizedCompareKey($0.name) == targetKey
+                || LRCLIBLyricsProvider.normalizedCompareKey($0.name) == primaryKey
+        }) {
+            return exact
+        }
+        return cachedArtists.first(where: {
+            let key = LRCLIBLyricsProvider.normalizedCompareKey($0.name)
+            return !key.isEmpty && (key.contains(primaryKey) || primaryKey.contains(key))
+        })
+    }
+
     func requireSignIn() {
         invalidateLoad()
         client = nil
         albums = []
+        cachedArtists = []
         isDemoMode = false
         libraryErrorMessage = nil
         status = .signedOut

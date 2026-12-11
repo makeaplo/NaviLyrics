@@ -611,8 +611,12 @@ struct SubsonicClient: Sendable {
         }
     }
 
-    /// 歌曲流 URL（播放用）
-    func streamURL(songID: String) -> URL {
+    /// 歌曲流 URL（播放用），默认原样传输，按需支持蜂窝转码参数。
+    func streamURL(
+        songID: String,
+        format: String = "raw",
+        maxBitRate: Int? = nil
+    ) -> URL {
         if demoState != nil {
             return URL(string: "navi-demo://stream/\(songID)")!
         }
@@ -622,11 +626,55 @@ struct SubsonicClient: Sendable {
         ) else {
             return baseURL
         }
-        comps.queryItems = makeAuthItems() + [
+        var items = makeAuthItems() + [
             URLQueryItem(name: "id", value: songID),
-            URLQueryItem(name: "format", value: "raw"),  // 原样传输，不转码
+            URLQueryItem(name: "format", value: format),
         ]
+        if let maxBitRate, maxBitRate > 0, format != "raw" {
+            items.append(URLQueryItem(name: "maxBitRate", value: "\(maxBitRate)"))
+        }
+        comps.queryItems = items
         return comps.url ?? baseURL
+    }
+
+    /// Rewrites an existing stream URL's `format` and `maxBitRate` query parameters
+    /// so queued tracks dynamically adapt to Wi-Fi vs cellular streaming settings.
+    nonisolated static func applyStreamingQuality(
+        to url: URL,
+        format: String,
+        maxBitRate: Int?
+    ) -> URL {
+        guard url.scheme != "navi-demo",
+              !url.isFileURL,
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        var items = (comps.queryItems ?? []).filter {
+            $0.name != "format" && $0.name != "maxBitRate"
+        }
+        items.append(URLQueryItem(name: "format", value: format))
+        if let maxBitRate, maxBitRate > 0, format != "raw" {
+            items.append(URLQueryItem(name: "maxBitRate", value: "\(maxBitRate)"))
+        }
+        comps.queryItems = items
+        return comps.url ?? url
+    }
+
+    /// OpenSubsonic `scrobble.view`：登记当前正在播放（submission=false）或有效听歌记录（submission=true）。
+    func scrobble(
+        songID: String,
+        timeMilliseconds: Int64? = nil,
+        submission: Bool
+    ) async throws {
+        if demoState != nil { return }
+        var params = [
+            "id": songID,
+            "submission": submission ? "true" : "false",
+        ]
+        if let timeMilliseconds, timeMilliseconds > 0 {
+            params["time"] = "\(timeMilliseconds)"
+        }
+        _ = try await request("scrobble", params: params)
     }
 
     /// 封面 URL

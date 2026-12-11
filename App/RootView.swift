@@ -9,22 +9,18 @@ enum LibraryRoute: Hashable {
 }
 
 enum MainTab: Hashable {
+    case home
     case library
-    case forYou
-    case favorites
     case playlists
+    case search
 }
 
 enum NowPlayingAnimation {
-    static let artworkID = "now-playing-artwork"
-    static let open = Animation.spring(
-        response: 0.46,
-        dampingFraction: 0.88
-    )
-    static let dismiss = Animation.interactiveSpring(
-        response: 0.38,
-        dampingFraction: 0.86
-    )
+    // Critically damped springs (bounce: 0) give silky expansion out of the
+    // MiniPlayer bar and collapse straight back into it with zero bottom-edge overshoot.
+    static let open = Animation.spring(duration: 0.42, bounce: 0)
+    static let dismiss = Animation.spring(duration: 0.36, bounce: 0)
+    static let snapBack = Animation.spring(duration: 0.34, bounce: 0)
 }
 
 struct RootView: View {
@@ -39,10 +35,20 @@ struct RootView: View {
     @Environment(PersonalizedRecommendationCache.self)
     private var recommendationCache
     @Environment(LibrarySongCatalogStore.self) private var catalog
+    @Environment(SleepTimerController.self) private var sleepTimer
+    @Environment(ScrobbleSyncStore.self) private var scrobbleSync
     @State private var isPlayerPresented = false
     @State private var navigationPath = NavigationPath()
-    @State private var selectedTab: MainTab = .library
-    @Namespace private var playerNamespace
+    @State private var homePath = NavigationPath()
+    @State private var libraryPath = NavigationPath()
+    @State private var playlistsPath = NavigationPath()
+    @State private var searchPath = NavigationPath()
+    @State private var selectedTab: MainTab = .home
+    @State private var bottomAccessoryHeight: CGFloat = 0
+    @State private var rootSafeAreaInsets = EdgeInsets()
+    @State private var miniPlayerFrame: CGRect = .zero
+    @State private var isPlayerMounted = false
+    @State private var isPlayerExpanded = false
 
     var body: some View {
         Group {
@@ -80,9 +86,7 @@ struct RootView: View {
                   player.currentSong != nil else {
                 return
             }
-            withAnimation(playerPresentationAnimation(for: true)) {
-                isPlayerPresented = true
-            }
+            isPlayerPresented = true
         }
         .onChange(of: session.status) { _, status in
             if status == .connected {
@@ -92,17 +96,27 @@ struct RootView: View {
                 favorites.activate(serverURL: libraryIdentifier)
                 recommendationCache.activate(serverURL: libraryIdentifier)
                 catalog.activate(serverURL: libraryIdentifier)
+                scrobbleSync.activate(accountKey: libraryIdentifier)
                 if !session.isDemoMode,
                    let client = session.client {
                     player.restoreLastPlayback(
                         for: session.activeLibraryIdentifier,
                         using: client
                     )
+                    Task {
+                        await scrobbleSync.flushPending(
+                            accountKey: libraryIdentifier,
+                            using: client,
+                            enabled: settings.scrobbleEnabled
+                        )
+                    }
                 } else {
                     player.reset()
                 }
             } else {
                 player.reset()
+                sleepTimer.cancel()
+                scrobbleSync.deactivate()
                 ArtworkImageRepository.shared.removeAll()
                 ArtworkPaletteCache.shared.removeAll()
                 NaviLyricsStore.clearSharedCache()
@@ -112,8 +126,14 @@ struct RootView: View {
                 recommendationCache.deactivate()
                 catalog.deactivate()
                 isPlayerPresented = false
+                isPlayerMounted = false
+                isPlayerExpanded = false
                 navigationPath = NavigationPath()
-                selectedTab = .library
+                homePath = NavigationPath()
+                libraryPath = NavigationPath()
+                playlistsPath = NavigationPath()
+                searchPath = NavigationPath()
+                selectedTab = .home
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -121,8 +141,14 @@ struct RootView: View {
                 player.refreshNowPlayingInfo()
                 if session.status == .connected,
                    let client = session.client {
+                    let account = session.activeLibraryIdentifier
                     Task {
                         await favorites.refresh(using: client)
+                        await scrobbleSync.flushPending(
+                            accountKey: account,
+                            using: client,
+                            enabled: settings.scrobbleEnabled
+                        )
                     }
                 }
             } else {
@@ -133,179 +159,448 @@ struct RootView: View {
 
     private var authenticatedContent: some View {
         ZStack {
-            // Keep NavigationStack strictly above BottomAccessory in a VStack so
-            // root tabs and pushed detail lists (albums, playlists, library home)
-            // never get occluded by the floating mini player or tab bar.
-            VStack(spacing: 0) {
-                NavigationStack(path: $navigationPath) {
-                    Group {
+            Group {
+                if #available(iOS 26.1, *) {
+                    liquidGlassTabShell
+                } else {
+                    legacyTabShell
+                }
+            }
+            .accessibilityHidden(isPlayerExpanded)
+            .allowsHitTesting(!isPlayerExpanded)
+        }
+        .background {
+            Color(uiColor: .systemGroupedBackground)
+                .ignoresSafeArea()
+            Color.clear
+                .onGeometryChange(for: EdgeInsets.self) { proxy in
+                    proxy.safeAreaInsets
+                } action: { newInsets in
+                    if rootSafeAreaInsets != newInsets {
+                        rootSafeAreaInsets = newInsets
+                    }
+                }
+        }
+        .overlay {
+            if isPlayerMounted {
+                PlayerMorphOverlay(
+                    isExpanded: $isPlayerExpanded,
+                    safeAreaInsets: rootSafeAreaInsets,
+                    miniPlayerFrame: miniPlayerFrame,
+                    onRequestDismiss: {
+                        isPlayerPresented = false
+                    },
+                    onOpenAlbum: { album in
+                        isPlayerPresented = false
+                        pushToActiveNavigationPath(album)
+                    },
+                    onOpenArtist: { artist in
+                        isPlayerPresented = false
+                        pushToActiveNavigationPath(artist)
+                    }
+                )
+            }
+        }
+        .onChange(of: isPlayerPresented) { _, presented in
+            if presented {
+                if !isPlayerMounted {
+                    isPlayerExpanded = false
+                    isPlayerMounted = true
+                }
+                Task { @MainActor in
+                    guard isPlayerPresented else { return }
+                    withAnimation(reduceMotion ? nil : NowPlayingAnimation.open) {
+                        isPlayerExpanded = true
+                    }
+                }
+            } else if isPlayerMounted {
+                if reduceMotion {
+                    isPlayerExpanded = false
+                    isPlayerMounted = false
+                } else {
+                    withAnimation(NowPlayingAnimation.dismiss, completionCriteria: .logicallyComplete) {
+                        isPlayerExpanded = false
+                    } completion: {
+                        if !isPlayerPresented {
+                            isPlayerMounted = false
+                        }
+                    }
+                }
+            }
+        }
+        .environment(\.playerPresentation, $isPlayerPresented)
+    }
+
+    @available(iOS 26.1, *)
+    private var liquidGlassTabShell: some View {
+        TabView(selection: $selectedTab) {
+            Tab("主页", systemImage: "house.fill", value: MainTab.home) {
+                NavigationStack(path: $homePath) {
+                    applyNavigationDestinations(to: HomeView())
+                }
+            }
+
+            Tab("音乐库", systemImage: "music.note.list", value: MainTab.library) {
+                NavigationStack(path: $libraryPath) {
+                    applyNavigationDestinations(to: ContentView())
+                }
+            }
+
+            Tab("歌单", systemImage: "rectangle.stack", value: MainTab.playlists) {
+                NavigationStack(path: $playlistsPath) {
+                    applyNavigationDestinations(to: Group {
                         if let client = session.client {
-                            switch selectedTab {
-                            case .library:
-                                ContentView()
-                            case .forYou:
-                                ForYouView()
-                            case .favorites:
-                                FavoritesView(client: client)
-                            case .playlists:
-                                PlaylistsView(client: client)
-                            }
+                            PlaylistsView(client: client)
                         } else {
                             ProgressView("正在连接音乐库…")
                         }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .navigationDestination(for: SubsonicAlbum.self) { album in
-                        if let client = session.client {
-                            AlbumView(client: client, album: album)
-                        }
-                    }
-                    .navigationDestination(for: SubsonicArtist.self) { artist in
-                        if let client = session.client {
-                            ArtistView(client: client, artist: artist)
-                        }
-                    }
-                    .navigationDestination(for: SubsonicPlaylist.self) { playlist in
-                        if let client = session.client {
-                            PlaylistDetailView(
-                                playlist: playlist,
-                                client: client
-                            )
-                        }
-                    }
-                    .navigationDestination(for: LibraryRoute.self) { route in
-                        if let client = session.client {
-                            switch route {
-                            case .albums:
-                                AlbumLibraryView(client: client)
-                            case .artists:
-                                ArtistLibraryView(client: client)
-                            case .favorites:
-                                FavoritesView(client: client)
-                            case .playlists:
-                                PlaylistsView(client: client)
-                            case let .history(kind):
-                                SmartSongListView(kind: kind, client: client)
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .toolbarBackground(.hidden, for: .navigationBar)
-
-                BottomAccessory(
-                    selection: $selectedTab,
-                    isPlayerPresented: isPlayerPresented,
-                    namespace: playerNamespace
-                ) {
-                    withAnimation(playerPresentationAnimation(for: true)) {
-                        isPlayerPresented = true
-                    }
+                    })
                 }
             }
-            .scaleEffect(isPlayerPresented ? 0.965 : 1)
-            .accessibilityHidden(isPlayerPresented)
-            .allowsHitTesting(!isPlayerPresented)
-            .clipShape(
-                RoundedRectangle(
-                    cornerRadius: isPlayerPresented ? 18 : 0,
-                    style: .continuous
-                )
-            )
 
-            Color.black
-                .opacity(isPlayerPresented ? 0.18 : 0)
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-
-            if isPlayerPresented {
-                PlayerOverlay(
-                    isPresented: $isPlayerPresented,
-                    namespace: playerNamespace
-                ) { album in
-                    withAnimation(playerPresentationAnimation(for: false)) {
-                        isPlayerPresented = false
-                    }
-                    navigationPath.append(album)
+            Tab("搜索", systemImage: "magnifyingglass", value: MainTab.search, role: .search) {
+                NavigationStack(path: $searchPath) {
+                    applyNavigationDestinations(to: SearchTabView())
                 }
-                .zIndex(1)
-                .transition(playerTransition)
             }
         }
-        .background(
-            Color(uiColor: .systemGroupedBackground)
-                .ignoresSafeArea()
-        )
-        .environment(
-            \.playerPresentation,
-            Binding(
-                get: { isPlayerPresented },
-                set: { presented in
-                    withAnimation(playerPresentationAnimation(for: presented)) {
-                        isPlayerPresented = presented
+        .tabBarMinimizeBehavior(.onScrollDown)
+        .tabViewBottomAccessory(isEnabled: player.currentSong != nil) {
+            LiquidGlassMiniPlayerAccessory {
+                isPlayerPresented = true
+            }
+            .onGeometryChange(for: CGRect.self) { proxy in
+                proxy.frame(in: .global)
+            } action: { newFrame in
+                if newFrame.width > 40, newFrame.height > 20 {
+                    miniPlayerFrame = newFrame
+                }
+            }
+        }
+        .environment(\.bottomBarClearance, 0)
+    }
+
+    private var legacyTabShell: some View {
+        ZStack(alignment: .bottom) {
+            NavigationStack(path: $navigationPath) {
+                applyNavigationDestinations(to: Group {
+                    if let client = session.client {
+                        switch selectedTab {
+                        case .home:
+                            HomeView()
+                        case .library:
+                            ContentView()
+                        case .playlists:
+                            PlaylistsView(client: client)
+                        case .search:
+                            SearchTabView()
+                        }
+                    } else {
+                        ProgressView("正在连接音乐库…")
+                    }
+                })
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .environment(\.bottomBarClearance, bottomAccessoryHeight)
+
+            BottomAccessory(
+                selection: $selectedTab,
+                onFrameChange: { newFrame in
+                    if newFrame.width > 40, newFrame.height > 20 {
+                        miniPlayerFrame = newFrame
                     }
                 }
-            )
-        )
+            ) {
+                isPlayerPresented = true
+            }
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                if abs(bottomAccessoryHeight - newHeight) > 0.5 {
+                    bottomAccessoryHeight = newHeight
+                }
+            }
+        }
+    }
+
+    private func applyNavigationDestinations<Content: View>(to root: Content) -> some View {
+        root
+            .navigationDestination(for: SubsonicAlbum.self) { album in
+                if let client = session.client {
+                    AlbumView(client: client, album: album)
+                        .toolbar(.visible, for: .navigationBar)
+                }
+            }
+            .navigationDestination(for: SubsonicArtist.self) { artist in
+                if let client = session.client {
+                    ArtistView(client: client, artist: artist)
+                        .toolbar(.visible, for: .navigationBar)
+                }
+            }
+            .navigationDestination(for: SubsonicPlaylist.self) { playlist in
+                if let client = session.client {
+                    PlaylistDetailView(
+                        playlist: playlist,
+                        client: client
+                    )
+                    .toolbar(.visible, for: .navigationBar)
+                }
+            }
+            .navigationDestination(for: LibraryRoute.self) { route in
+                if let client = session.client {
+                    Group {
+                        switch route {
+                        case .albums:
+                            AlbumLibraryView(client: client)
+                        case .artists:
+                            ArtistLibraryView(client: client)
+                        case .favorites:
+                            FavoritesView(client: client)
+                        case .playlists:
+                            PlaylistsView(client: client)
+                        case let .history(kind):
+                            SmartSongListView(kind: kind, client: client)
+                        }
+                    }
+                    .toolbar(.visible, for: .navigationBar)
+                }
+            }
+    }
+
+    private func pushToActiveNavigationPath<Value: Hashable>(_ value: Value) {
+        if #available(iOS 26.1, *) {
+            switch selectedTab {
+            case .home: homePath.append(value)
+            case .library: libraryPath.append(value)
+            case .playlists: playlistsPath.append(value)
+            case .search: searchPath.append(value)
+            }
+        } else {
+            navigationPath.append(value)
+        }
     }
 
     private var statusAnimation: Animation? {
         reduceMotion ? nil : .easeInOut(duration: 0.22)
     }
+}
 
-    private func playerPresentationAnimation(
-        for presented: Bool
-    ) -> Animation? {
-        reduceMotion
-            ? nil
-            : (presented
-                ? NowPlayingAnimation.open
-                : NowPlayingAnimation.dismiss)
+@available(iOS 26.1, *)
+private struct LiquidGlassMiniPlayerAccessory: View {
+    @Environment(PlayerStore.self) private var player
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let onOpenPlayer: () -> Void
+    @State private var swipeOffset: CGFloat = 0
+    @State private var skipHapticTrigger = 0
+    @State private var toggleHapticTrigger = 0
+
+    private var isInline: Bool {
+        placement == .inline
     }
 
-    private var playerTransition: AnyTransition {
-        if reduceMotion {
-            return .opacity
+    var body: some View {
+        HStack(spacing: isInline ? 8 : 10) {
+            Button(action: onOpenPlayer) {
+                HStack(spacing: isInline ? 8 : 10) {
+                    LibraryArtwork(
+                        url: player.currentSong?.artworkURL,
+                        size: isInline ? 28 : 34
+                    )
+
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(player.currentSong?.title ?? "")
+                            .font(isInline ? .footnote.weight(.semibold) : .subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        if !isInline {
+                            Text(player.playbackErrorMessage != nil
+                                 ? "播放失败 · 点按重试"
+                                 : (player.isRestoringPlayback ? "正在恢复播放位置…"
+                                    : (player.currentSong?.artist ?? "")))
+                                .font(.caption2)
+                                .foregroundStyle(player.playbackErrorMessage == nil ? Color.secondary : .orange)
+                                .lineLimit(1)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .offset(x: swipeOffset)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .layoutPriority(1)
+            .accessibilityLabel("正在播放：\(player.currentSong?.title ?? "")")
+            .accessibilityHint("打开全屏播放器；左右轻滑可切歌")
+
+            HStack(spacing: 2) {
+                MiniPlayerPlayProgressButton(isInline: isInline) {
+                    toggleHapticTrigger &+= 1
+                    if player.playbackErrorMessage != nil { player.retryPlayback() }
+                    else { player.togglePlayPause() }
+                }
+
+                if !isInline {
+                    Button {
+                        skipHapticTrigger &+= 1
+                        player.playNext()
+                    } label: {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(width: 32, height: 32)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!player.canPlayNext)
+                    .accessibilityLabel("下一首")
+                }
+            }
         }
-        return .asymmetric(
-            insertion: .move(edge: .bottom).combined(with: .opacity),
-            removal: .move(edge: .bottom).combined(with: .opacity)
+        .padding(.horizontal, isInline ? 12 : 14)
+        .padding(.vertical, isInline ? 4 : 6)
+        .simultaneousGesture(horizontalSkipGesture)
+        .sensoryFeedback(.impact(flexibility: .rigid, intensity: 0.65), trigger: skipHapticTrigger)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: toggleHapticTrigger)
+    }
+
+    private var horizontalSkipGesture: some Gesture {
+        DragGesture(minimumDistance: 18)
+            .onChanged { value in
+                guard abs(value.translation.width) > abs(value.translation.height) * 1.4 else { return }
+                swipeOffset = max(min(value.translation.width * 0.35, 24), -24)
+            }
+            .onEnded { value in
+                let width = value.translation.width
+                let isHorizontal = abs(width) > abs(value.translation.height) * 1.4
+                if isHorizontal, width < -48, player.canPlayNext {
+                    skipHapticTrigger &+= 1
+                    player.playNext()
+                } else if isHorizontal, width > 48, player.canPlayPrevious {
+                    skipHapticTrigger &+= 1
+                    player.playPrevious()
+                }
+                withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
+                    swipeOffset = 0
+                }
+            }
+    }
+}
+
+/// Precision circular progress ring integrated directly around the Play/Pause
+/// control so progress reads clearly inside Apple's Liquid Glass pill without
+/// cramping vertical centering or introducing detached horizontal bars.
+/// Isolated so 5Hz playback ticks only redraw this 30pt ring.
+private struct MiniPlayerPlayProgressButton: View {
+    @Environment(PlayerStore.self) private var player
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let isInline: Bool
+    let onTap: () -> Void
+
+    @State private var bufferingRotation: Double = 0
+
+    private var fraction: Double {
+        guard player.duration > 0 else { return 0 }
+        return min(max(player.progress / player.duration, 0), 1)
+    }
+
+    private var isBusy: Bool {
+        player.isBuffering || (player.isRestoringPlayback && player.playbackErrorMessage == nil)
+    }
+
+    private var ringSize: CGFloat { isInline ? 28 : 31 }
+    private var lineWidth: CGFloat { isInline ? 1.8 : 2.1 }
+
+    var body: some View {
+        Button(action: onTap) {
+            ZStack {
+                Circle()
+                    .stroke(Color.primary.opacity(0.15), lineWidth: lineWidth)
+
+                if isBusy {
+                    Circle()
+                        .trim(from: 0.08, to: 0.36)
+                        .stroke(
+                            Color.primary.opacity(0.86),
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(bufferingRotation))
+                        .onAppear {
+                            guard !reduceMotion else { return }
+                            bufferingRotation = 0
+                            withAnimation(.linear(duration: 0.95).repeatForever(autoreverses: false)) {
+                                bufferingRotation = 360
+                            }
+                        }
+                        .onDisappear {
+                            bufferingRotation = 0
+                        }
+                } else if fraction > 0.002 {
+                    Circle()
+                        .trim(from: 0, to: fraction)
+                        .stroke(
+                            player.playbackErrorMessage != nil
+                                ? Color.orange.opacity(0.92)
+                                : Color.primary.opacity(0.9),
+                            style: StrokeStyle(lineWidth: lineWidth, lineCap: .round)
+                        )
+                        .rotationEffect(.degrees(-90))
+                        .animation(reduceMotion ? nil : .linear(duration: 0.2), value: fraction)
+                }
+
+                Image(
+                    systemName: player.playbackErrorMessage != nil
+                        ? "arrow.clockwise"
+                        : (player.isPlaying ? "pause.fill" : "play.fill")
+                )
+                .font(.system(size: isInline ? 11 : 12.5, weight: .bold))
+                .foregroundStyle(player.playbackErrorMessage != nil ? Color.orange : Color.primary)
+                .offset(x: (!player.isPlaying && player.playbackErrorMessage == nil) ? 0.8 : 0)
+            }
+            .frame(width: ringSize, height: ringSize)
+            .frame(width: 34, height: 34)
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!player.canTogglePlayback && player.playbackErrorMessage == nil)
+        .accessibilityLabel(
+            player.playbackErrorMessage != nil
+                ? "重试播放"
+                : (player.isPlaying ? "暂停" : "播放")
         )
+        .accessibilityValue("\(Int((fraction * 100).rounded()))%")
     }
 }
 
 private struct BottomAccessory: View {
     @Environment(PlayerStore.self) private var player
     @Binding var selection: MainTab
-    let isPlayerPresented: Bool
-    let namespace: Namespace.ID
+    let onFrameChange: (CGRect) -> Void
     let onOpenPlayer: () -> Void
 
     var body: some View {
         VStack(spacing: 0) {
-            if !isPlayerPresented, player.currentSong != nil {
+            if player.currentSong != nil {
                 MiniPlayerBar(
-                    namespace: namespace,
                     onOpenPlayer: onOpenPlayer
                 )
-                .padding(.horizontal, 10)
-                .padding(.top, 6)
-                .padding(.bottom, 6)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .global)
+                } action: { newFrame in
+                    onFrameChange(newFrame)
+                }
+                .padding(.horizontal, 12)
+                .padding(.bottom, 8)
             }
 
-            Divider()
-                .opacity(0.45)
-
             MainTabBar(selection: $selection)
+                .overlay(alignment: .top) {
+                    Divider().opacity(0.28)
+                }
                 .background {
                     Rectangle()
-                        .fill(.bar)
+                        .fill(.ultraThinMaterial)
                         .ignoresSafeArea(edges: .bottom)
                 }
-        }
-        .background {
-            Color(uiColor: .systemGroupedBackground)
-                .ignoresSafeArea(edges: .bottom)
         }
     }
 }
@@ -316,24 +611,24 @@ private struct MainTabBar: View {
     var body: some View {
         HStack(spacing: 0) {
             tabButton(
+                .home,
+                title: "主页",
+                systemImage: "house.fill"
+            )
+            tabButton(
                 .library,
                 title: "音乐库",
                 systemImage: "music.note.list"
             )
             tabButton(
-                .forYou,
-                title: "为你",
-                systemImage: "sparkles"
-            )
-            tabButton(
-                .favorites,
-                title: "收藏",
-                systemImage: "heart"
-            )
-            tabButton(
                 .playlists,
                 title: "歌单",
                 systemImage: "rectangle.stack"
+            )
+            tabButton(
+                .search,
+                title: "搜索",
+                systemImage: "magnifyingglass"
             )
         }
         .padding(.top, 6)
@@ -370,7 +665,6 @@ private struct MiniPlayerBar: View {
     @Environment(PlayerStore.self) private var player
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    let namespace: Namespace.ID
     let onOpenPlayer: () -> Void
     @State private var swipeOffset: CGFloat = 0
     @State private var skipHapticTrigger = 0
@@ -384,10 +678,6 @@ private struct MiniPlayerBar: View {
                         LibraryArtwork(
                             url: player.currentSong?.artworkURL,
                             size: 42
-                        )
-                        .matchedGeometryEffect(
-                            id: NowPlayingAnimation.artworkID,
-                            in: namespace
                         )
 
                         VStack(alignment: .leading, spacing: 2) {
@@ -509,84 +799,140 @@ private struct MiniPlayerBar: View {
     }
 }
 
-private struct PlayerOverlay: View {
-    @Binding var isPresented: Bool
-    let namespace: Namespace.ID
+/// Full-bleed Apple Music-style morphing player container:
+/// - Expands smoothly directly out of `miniPlayerFrame` (whether expanded or inline pill).
+/// - Dragging down the top grabber/header stays rock-steady centered like a solid iOS sheet
+///   with zero sideways drift, zero blank top forehead, and zero bottom black strip.
+/// - Releasing past threshold folds smoothly directly back into `miniPlayerFrame`.
+private struct PlayerMorphOverlay: View {
+    @Binding var isExpanded: Bool
+    let safeAreaInsets: EdgeInsets
+    let miniPlayerFrame: CGRect
+    let onRequestDismiss: () -> Void
     let onOpenAlbum: (SubsonicAlbum) -> Void
+    let onOpenArtist: (SubsonicArtist) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var dragOffset: CGFloat = 0
+    @State private var dragOffset: CGSize = .zero
+    @State private var isDraggingToDismiss = false
 
     var body: some View {
-        GeometryReader { proxy in
-            PlayerView(namespace: namespace, onOpenAlbum: onOpenAlbum)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: .top) {
-                    Capsule()
-                        .fill(.white.opacity(0.72))
-                        .frame(width: 38, height: 5)
-                        .padding(.top, 8)
-                        .allowsHitTesting(false)
-                }
-                .scaleEffect(scale(for: proxy.size.height), anchor: .top)
-                .offset(y: dragOffset)
-                .clipShape(
-                    RoundedRectangle(
-                        cornerRadius: cornerRadius,
-                        style: .continuous
-                    )
+        GeometryReader { fullScreen in
+            let screenW = max(fullScreen.size.width, 1)
+            let screenH = max(fullScreen.size.height, 1)
+            let targetPill = resolvedMiniPlayerFrame(screenW: screenW, screenH: screenH)
+
+            let dy = max(dragOffset.height, 0)
+            let dx = dragOffset.width
+            let dragProgress = min(max(dy / max(screenH * 0.55, 1), 0), 1)
+            let separation = min(max(dy / 90, 0), 1)
+
+            // Centered, wide sheet feel during drag (never shrinks into a tiny off-center photo box)
+            let dragWidthTarget = max(targetPill.width, screenW * 0.88)
+            let draggedW = screenW - (screenW - dragWidthTarget) * (dragProgress * 0.45)
+            let draggedH = max(screenH - dy * 0.32, targetPill.height)
+            let draggedTopY = dy * 0.92
+            let draggedCenterX = screenW / 2 + max(min(dx * 0.06, 10), -10)
+            let draggedRadius: CGFloat = reduceMotion ? 0 : min(dy * 0.52, 42)
+
+            let cardW = isExpanded ? draggedW : targetPill.width
+            let cardH = isExpanded ? draggedH : targetPill.height
+            let cardCenterX = isExpanded ? draggedCenterX : targetPill.midX
+            let cardCenterY = isExpanded ? (draggedTopY + draggedH / 2) : targetPill.midY
+            let cardRadius = isExpanded ? draggedRadius : (targetPill.height / 2)
+
+            // Smoothly tighten the top safe-area forehead as the sheet separates from Dynamic Island
+            let maxTopShift = max(safeAreaInsets.top - 14, 0)
+            let contentTopShift = isExpanded ? (maxTopShift * separation) : maxTopShift
+            let contentOpacity = isExpanded ? (1 - dragProgress * 0.12) : 0
+            let contentScale: CGFloat = isExpanded ? 1 : 0.92
+            let cardOpacity: Double = isExpanded ? 1 : 0
+            let dimOpacity: Double = isExpanded ? (0.42 * (1 - dragProgress)) : 0
+
+            ZStack {
+                Color.black
+                    .opacity(dimOpacity)
+                    .allowsHitTesting(false)
+
+                PlayerView(
+                    safeAreaInsets: safeAreaInsets,
+                    contentTopShift: contentTopShift,
+                    contentOpacity: contentOpacity,
+                    contentScale: contentScale,
+                    onDismiss: onRequestDismiss,
+                    onOpenAlbum: onOpenAlbum,
+                    onOpenArtist: onOpenArtist
                 )
-                .overlay(alignment: .top) {
-                    Color.clear
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 108)
-                        .contentShape(Rectangle())
-                        .allowsHitTesting(false)
-                }
-                .simultaneousGesture(dismissGesture(height: proxy.size.height))
-                .onAppear { dragOffset = 0 }
+                // Keep PlayerView's internal layout fixed at physical screen size so
+                // expanding/dragging/collapsing never reflows lyrics or wraps titles.
+                .frame(width: screenW, height: screenH, alignment: .top)
+                .frame(width: cardW, height: cardH, alignment: .top)
+                .clipShape(RoundedRectangle(cornerRadius: cardRadius, style: .continuous))
+                .opacity(cardOpacity)
+                .shadow(
+                    color: .black.opacity(isExpanded && dy > 0 ? 0.34 : 0),
+                    radius: 26,
+                    y: 10
+                )
+                .position(x: cardCenterX, y: cardCenterY)
+                .simultaneousGesture(dismissGesture(screenH: screenH))
+            }
+            .frame(width: screenW, height: screenH)
+        }
+        .ignoresSafeArea()
+        .onChange(of: isExpanded) { _, expanded in
+            if !expanded {
+                dragOffset = .zero
+                isDraggingToDismiss = false
+            }
         }
     }
 
-    private var cornerRadius: CGFloat {
-        guard !reduceMotion else { return 0 }
-        return min(max(dragOffset / 5, 0), 22)
+    private func resolvedMiniPlayerFrame(screenW: CGFloat, screenH: CGFloat) -> CGRect {
+        if miniPlayerFrame.width > 40, miniPlayerFrame.height > 20 {
+            return miniPlayerFrame
+        }
+        let width = max(screenW - 32, 200)
+        let height: CGFloat = 48
+        return CGRect(
+            x: (screenW - width) / 2,
+            y: screenH - safeAreaInsets.bottom - 104,
+            width: width,
+            height: height
+        )
     }
 
-    private func scale(for height: CGFloat) -> CGFloat {
-        guard !reduceMotion else { return 1 }
-        let progress = min(max(dragOffset / max(height * 0.78, 1), 0), 1)
-        return 1 - progress * 0.04
-    }
-
-    private func dismissGesture(height: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .local)
+    private func dismissGesture(screenH: CGFloat) -> some Gesture {
+        DragGesture(minimumDistance: 10, coordinateSpace: .global)
             .onChanged { value in
-                // Allow pull-down dismissal across the entire top grabber + song header band
-                // without interfering with vertical lyric scrolling below.
-                guard value.startLocation.y <= 112,
-                      value.translation.height > 0,
-                      value.translation.height > abs(value.translation.width) * 1.25 else {
-                    return
+                guard isExpanded else { return }
+                if !isDraggingToDismiss {
+                    // Top grabber + song header bar initiates sheet pull-down cleanly
+                    // without interfering with vertical lyric scrolling below.
+                    guard value.startLocation.y <= safeAreaInsets.top + 124,
+                          value.translation.height > 0,
+                          value.translation.height > abs(value.translation.width) * 1.25 else {
+                        return
+                    }
+                    isDraggingToDismiss = true
                 }
-                dragOffset = value.translation.height
+                dragOffset = CGSize(
+                    width: value.translation.width,
+                    height: max(value.translation.height, 0)
+                )
             }
             .onEnded { value in
-                guard dragOffset > 0 else { return }
+                guard isDraggingToDismiss else { return }
+                isDraggingToDismiss = false
                 let translation = max(value.translation.height, 0)
-                let predictedTranslation = max(
-                    value.predictedEndTranslation.height,
-                    0
-                )
-                let shouldDismiss = translation > max(110, height * 0.15)
-                    || predictedTranslation > height * 0.26
+                let predicted = max(value.predictedEndTranslation.height, 0)
+                let shouldDismiss = translation > max(108, screenH * 0.14)
+                    || predicted > screenH * 0.26
 
                 if shouldDismiss {
-                    withAnimation(reduceMotion ? nil : NowPlayingAnimation.dismiss) {
-                        isPresented = false
-                    }
+                    onRequestDismiss()
                 } else {
-                    withAnimation(reduceMotion ? nil : NowPlayingAnimation.dismiss) {
-                        dragOffset = 0
+                    withAnimation(reduceMotion ? nil : NowPlayingAnimation.snapBack) {
+                        dragOffset = .zero
                     }
                 }
             }
@@ -597,9 +943,18 @@ private struct PlayerPresentationKey: EnvironmentKey {
     static let defaultValue = Binding<Bool>.constant(false)
 }
 
+private struct BottomBarClearanceKey: EnvironmentKey {
+    static let defaultValue: CGFloat = 0
+}
+
 extension EnvironmentValues {
     var playerPresentation: Binding<Bool> {
         get { self[PlayerPresentationKey.self] }
         set { self[PlayerPresentationKey.self] = newValue }
+    }
+
+    var bottomBarClearance: CGFloat {
+        get { self[BottomBarClearanceKey.self] }
+        set { self[BottomBarClearanceKey.self] = newValue }
     }
 }

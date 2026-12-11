@@ -4,6 +4,7 @@ struct ArtistView: View {
     let client: SubsonicClient
     let artist: SubsonicArtist
 
+    @Environment(\.bottomBarClearance) private var bottomBarClearance
     @State private var albums: [SubsonicAlbum] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -54,6 +55,8 @@ struct ArtistView: View {
                 }
             }
         }
+        .listStyle(.insetGrouped)
+        .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .navigationTitle(artist.name)
         .navigationBarTitleDisplayMode(.inline)
         .task(id: loadRevision) { await load() }

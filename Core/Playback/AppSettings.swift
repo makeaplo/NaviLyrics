@@ -199,6 +199,43 @@ final class AppSettings {
         }
     }
 
+    // MARK: 播放、音质与同步策略
+
+    var cellularStreamingQuality: CellularStreamingQuality = .originalLossless {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(
+                cellularStreamingQuality.rawValue,
+                forKey: "playback.cellularStreamingQuality"
+            )
+        }
+    }
+    var pauseFLACPrefetchOnCellular: Bool = true {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(
+                pauseFLACPrefetchOnCellular,
+                forKey: "playback.pauseFLACPrefetchOnCellular"
+            )
+        }
+    }
+    var scrobbleEnabled: Bool = true {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(scrobbleEnabled, forKey: "playback.scrobbleEnabled")
+        }
+    }
+
+    func streamingParameters(isCellular: Bool) -> (format: String, maxBitRate: Int?) {
+        guard isCellular else { return ("raw", nil) }
+        return cellularStreamingQuality.streamParameters
+    }
+
+    func shouldPrefetchLosslessFLAC(isCellular: Bool) -> Bool {
+        guard isCellular else { return true }
+        return cellularStreamingQuality == .originalLossless && !pauseFLACPrefetchOnCellular
+    }
+
     // MARK: AI 助手（DeepSeek）
 
     var aiEnabled: Bool = true {
@@ -260,6 +297,7 @@ final class AppSettings {
     private let credentialStore: any PasswordCredentialStore
     private let aiKeyStore: any PasswordCredentialStore
     private var isLoadingAIPreferences = false
+    private var isLoadingPlaybackPreferences = false
     private static let securePasswordFlag = "connection.passwordSavedSecurely"
 
     init(
@@ -272,6 +310,7 @@ final class AppSettings {
         self.aiKeyStore = aiKeyStore
         load()
         loadLyricsPreferences()
+        loadPlaybackPreferences()
         loadAIPreferences()
     }
 
@@ -457,6 +496,23 @@ final class AppSettings {
         aiAutoTranslateLyrics = true
     }
 
+    private func loadPlaybackPreferences() {
+        isLoadingPlaybackPreferences = true
+        defer { isLoadingPlaybackPreferences = false }
+        if let rawValue = defaults.string(forKey: "playback.cellularStreamingQuality"),
+           let value = CellularStreamingQuality(rawValue: rawValue) {
+            cellularStreamingQuality = value
+        }
+        loadBoolean(
+            "playback.pauseFLACPrefetchOnCellular",
+            into: &pauseFLACPrefetchOnCellular
+        )
+        loadBoolean(
+            "playback.scrobbleEnabled",
+            into: &scrobbleEnabled
+        )
+    }
+
     private func loadAIPreferences() {
         isLoadingAIPreferences = true
         defer { isLoadingAIPreferences = false }
@@ -482,6 +538,46 @@ final class AppSettings {
     private func loadBoolean(_ key: String, into value: inout Bool) {
         guard defaults.object(forKey: key) != nil else { return }
         value = defaults.bool(forKey: key)
+    }
+}
+
+nonisolated enum CellularStreamingQuality: String, CaseIterable, Identifiable, Sendable {
+    case originalLossless
+    case aac320
+    case aac192
+    case mp3_320
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .originalLossless: "无损原格式（默认）"
+        case .aac320: "AAC 320 kbps"
+        case .aac192: "AAC 192 kbps"
+        case .mp3_320: "MP3 320 kbps"
+        }
+    }
+
+    var shortSummary: String {
+        switch self {
+        case .originalLossless: "5G 无损"
+        case .aac320: "5G AAC 320k"
+        case .aac192: "5G AAC 192k"
+        case .mp3_320: "5G MP3 320k"
+        }
+    }
+
+    var streamParameters: (format: String, maxBitRate: Int?) {
+        switch self {
+        case .originalLossless: ("raw", nil)
+        case .aac320: ("aac", 320)
+        case .aac192: ("aac", 192)
+        case .mp3_320: ("mp3", 320)
+        }
+    }
+
+    var isTranscoded: Bool {
+        self != .originalLossless
     }
 }
 

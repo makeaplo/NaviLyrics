@@ -42,7 +42,7 @@ struct DynamicArtworkBackground: View {
             }
         }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.9), value: activePalette)
-        .ignoresSafeArea()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityHidden(true)
         .task(id: artworkURL) {
             await loadPalette()

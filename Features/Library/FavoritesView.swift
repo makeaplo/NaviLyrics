@@ -5,6 +5,7 @@ struct FavoritesView: View {
     @Environment(FavoritesStore.self) private var favorites
     @Environment(PlayerStore.self) private var player
     @Environment(\.playerPresentation) private var playerPresentation
+    @Environment(\.bottomBarClearance) private var bottomBarClearance
     @State private var loadRevision = 0
 
     var body: some View {
@@ -71,6 +72,8 @@ struct FavoritesView: View {
                 }
             }
         }
+        .listStyle(.insetGrouped)
+        .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .navigationTitle("我喜欢的歌曲")
         .navigationBarTitleDisplayMode(.inline)
         .task(id: loadRevision) {

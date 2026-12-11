@@ -3,6 +3,11 @@ import SwiftUI
 struct PlaylistsView: View {
     let client: SubsonicClient
 
+    @Environment(FavoritesStore.self) private var favorites
+    @Environment(PlayerStore.self) private var player
+    @Environment(\.playerPresentation) private var playerPresentation
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.bottomBarClearance) private var bottomBarClearance
     @State private var playlists: [SubsonicPlaylist] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -12,9 +17,12 @@ struct PlaylistsView: View {
     @State private var editingPlaylist: SubsonicPlaylist?
     @State private var playlistToDelete: SubsonicPlaylist?
     @State private var operationErrorMessage: String?
+    @State private var headerFeatherProgress: Double = 0
 
     var body: some View {
         List {
+            favoritesHeroSection
+
             if isLoading && playlists.isEmpty {
                 HStack {
                     Spacer()
@@ -69,19 +77,23 @@ struct PlaylistsView: View {
                 }
             }
         }
-        .navigationTitle("播放列表")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showCreatePlaylist = true
-                } label: {
-                    Label("新建播放列表", systemImage: "plus")
-                }
-            }
+        .listStyle(.insetGrouped)
+        .contentMargins(.top, 4, for: .scrollContent)
+        .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
+        .trackTopHeaderFeather($headerFeatherProgress)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            playlistsHeaderBar
+                .background(TopHeaderFeatherBackground(visibility: headerFeatherProgress))
         }
-        .task(id: loadRevision) { await load() }
-        .refreshable { await load() }
+        .task(id: loadRevision) {
+            await favorites.refresh(using: client)
+            await load()
+        }
+        .refreshable {
+            await favorites.refresh(using: client)
+            await load()
+        }
+        .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showCreatePlaylist) {
             PlaylistEditorView(client: client) {
                 loadRevision &+= 1
@@ -129,6 +141,86 @@ struct PlaylistsView: View {
         }
     }
 
+    private var playlistsHeaderBar: some View {
+        HStack(alignment: .center) {
+            Text("歌单")
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(.primary)
+            Spacer()
+            Button {
+                showCreatePlaylist = true
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        Circle()
+                            .fill(
+                                colorScheme == .dark
+                                    ? Color.white.opacity(0.11)
+                                    : Color.black.opacity(0.06)
+                            )
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("新建歌单")
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 6)
+    }
+
+    private var favoritesHeroSection: some View {
+        Section {
+            HStack(spacing: 12) {
+                NavigationLink(value: LibraryRoute.favorites) {
+                    HStack(spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color(red: 1.0, green: 0.37, blue: 0.50), Color.pink, Color(red: 0.72, green: 0.11, blue: 0.31)],
+                                        startPoint: .topLeading,
+                                        endPoint: .bottomTrailing
+                                    )
+                                )
+                                .frame(width: 56, height: 56)
+                            Image(systemName: "heart.fill")
+                                .font(.title2)
+                                .foregroundStyle(.white)
+                        }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("我喜欢的歌曲")
+                                .font(.headline)
+                                .foregroundStyle(.primary)
+                            Text("\(favorites.songs.count) 首收藏歌曲")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if !favorites.songs.isEmpty {
+                    Button {
+                        let queue = favorites.songs.map { client.makeNowPlayingSong(from: $0) }
+                        player.load(queue: queue, startingAt: 0)
+                        playerPresentation.wrappedValue = true
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Color.pink, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("播放我喜欢的歌曲")
+                }
+            }
+            .padding(.vertical, 3)
+        }
+    }
+
     private func load() async {
         let revision = UUID()
         requestRevision = revision
@@ -168,6 +260,7 @@ struct PlaylistDetailView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(FavoritesStore.self) private var favorites
     @Environment(\.playerPresentation) private var playerPresentation
+    @Environment(\.bottomBarClearance) private var bottomBarClearance
     @State private var songs: [SubsonicSong] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -275,6 +368,7 @@ struct PlaylistDetailView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .environment(\.editMode, $editMode)
         .navigationTitle(playlist.name)
         .navigationBarTitleDisplayMode(.inline)

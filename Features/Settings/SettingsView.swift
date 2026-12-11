@@ -2,6 +2,8 @@ import Foundation
 import SwiftUI
 import UIKit
 
+/// Native 2-level drill-down Settings sheet with a fixed `.large` detent so
+/// sheet height stays rock-solid when navigating between subpages of varying length.
 struct SettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
@@ -9,202 +11,120 @@ struct SettingsView: View {
     @Environment(ListeningHistoryStore.self) private var history
     @Environment(PlaybackBehaviorStore.self) private var behavior
     @Environment(PersonalizedRecommendationCache.self) private var recommendationCache
+    @Environment(ScrobbleSyncStore.self) private var scrobbleSync
     @Environment(\.dismiss) private var dismiss
+
     @State private var showSignOutConfirmation = false
-    @State private var showResetConfirmation = false
-    @State private var showHistoryClearConfirmation = false
-    @State private var showLyricsCacheClearConfirmation = false
-    @State private var showAIInsightCacheClearConfirmation = false
-    @State private var showDiagnosticReport = false
-    @State private var diagnosticLogCount = 0
     @State private var cachedLyricsCount = 0
-    @State private var cachedAIInsightsCount = 0
-    @State private var isTestingAI = false
-    @State private var aiConnectionMessage: String?
-    @State private var aiConnectionSucceeded = false
 
     var body: some View {
-        @Bindable var settings = settings
-
         NavigationStack {
-            Form {
-                connectionSection
-
-                aiAssistantSection
-
-                Section("歌词外观") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        LabeledContent(
-                            "字号",
-                            value: "\(Int(settings.lyricsFontSize)) pt"
-                        )
-                        Slider(
-                            value: $settings.lyricsFontSize,
-                            in: 24...48,
-                            step: 1
-                        )
-                        .accessibilityLabel("歌词字号")
-                    }
-
-                    Picker(
-                        "字重",
-                        selection: $settings.lyricsFontWeight
-                    ) {
-                        ForEach(LyricsFontWeight.allCases) { weight in
-                            Text(weight.title).tag(weight)
-                        }
-                    }
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        LabeledContent(
-                            "行间距",
-                            value: "\(Int(settings.lyricsLineSpacing)) pt"
-                        )
-                        Slider(
-                            value: $settings.lyricsLineSpacing,
-                            in: 12...40,
-                            step: 1
-                        )
-                        .accessibilityLabel("歌词行间距")
-                    }
-                }
-
-                Section("歌词内容") {
-                    Toggle(
-                        "显示翻译",
-                        isOn: $settings.lyricsTranslationEnabled
-                    )
-                    if settings.lyricsTranslationEnabled {
-                        Picker(
-                            "翻译显示",
-                            selection:
-                                $settings.lyricsTranslationDisplayMode
-                        ) {
-                            ForEach(
-                                LyricsTranslationDisplayMode.allCases
-                            ) { mode in
-                                Text(mode.title).tag(mode)
+            List {
+                // Top account & server summary card -> Level 2 ConnectionSettingsView
+                Section {
+                    NavigationLink {
+                        ConnectionSettingsView()
+                    } label: {
+                        HStack(spacing: 13) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [Color.pink, Color.purple, Color.indigo],
+                                            startPoint: .topLeading,
+                                            endPoint: .bottomTrailing
+                                        )
+                                    )
+                                    .frame(width: 46, height: 46)
+                                Image(systemName: "waveform.path")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(.white)
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(session.isDemoMode ? "本地开发演示模式" : "\(settings.username) · Navidrome")
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(session.isDemoMode ? Color.orange : Color.green)
+                                        .frame(width: 7, height: 7)
+                                    Text(session.isDemoMode ? "虚拟曲库 · 不连接 NAS" : "连接正常 · 服务器与通道")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
-                    }
-
-                    Toggle(
-                        "显示罗马音",
-                        isOn: $settings.lyricsRomanizationEnabled
-                    )
-                    if settings.lyricsRomanizationEnabled {
-                        Picker(
-                            "罗马音显示",
-                            selection:
-                                $settings.lyricsRomanizationDisplayMode
-                        ) {
-                            ForEach(
-                                LyricsTranslationDisplayMode.allCases
-                            ) { mode in
-                                Text(mode.title).tag(mode)
-                            }
-                        }
+                        .padding(.vertical, 3)
                     }
                 }
 
+                // 4 Focused Drill-Down Categories
                 Section {
-                    Toggle(
-                        "无歌词时自动匹配在线歌词 (LRCLIB)",
-                        isOn: $settings.onlineLyricsFallbackEnabled
-                    )
-
-                    if !session.isDemoMode, session.client != nil {
-                        Button {
-                            showLyricsCacheClearConfirmation = true
-                        } label: {
-                            HStack {
-                                Text("清除本机歌词缓存")
-                                    .foregroundStyle(cachedLyricsCount > 0 ? .red : .secondary)
-                                Spacer()
-                                Text("\(cachedLyricsCount) 首")
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .disabled(cachedLyricsCount == 0)
+                    NavigationLink {
+                        PlaybackSettingsView()
+                    } label: {
+                        SettingsCategoryRow(
+                            title: "播放与音质",
+                            subtitle: playbackSummary,
+                            systemImage: "waveform",
+                            iconColor: .blue
+                        )
                     }
-                } header: {
-                    Text("歌词来源与缓存")
-                } footer: {
-                    Text("优先读取本机缓存与 Navidrome 服务器歌词；服务器暂无歌词时自动查询公开的 LRCLIB 歌词库并回写到本机缓存。Navidrome API 暂不支持直接写回服务器，可在播放页「…」菜单中导出 .lrc 文件。")
+
+                    NavigationLink {
+                        LyricsSettingsView()
+                    } label: {
+                        SettingsCategoryRow(
+                            title: "歌词与显示",
+                            subtitle: lyricsSummary,
+                            systemImage: "text.quote",
+                            iconColor: .pink
+                        )
+                    }
+
+                    NavigationLink {
+                        AISettingsView()
+                    } label: {
+                        SettingsCategoryRow(
+                            title: "AI 助手",
+                            subtitle: aiSummary,
+                            systemImage: "sparkles",
+                            iconColor: .purple
+                        )
+                    }
+
+                    NavigationLink {
+                        StorageDiagnosticsSettingsView()
+                    } label: {
+                        SettingsCategoryRow(
+                            title: "存储、隐私与诊断",
+                            subtitle: "缓存 \(cachedLyricsCount) 首 · 诊断报告",
+                            systemImage: "internaldrive",
+                            iconColor: .gray
+                        )
+                    }
                 }
 
+                // Minimal Account Actions
                 Section {
-                    timingSlider(
-                        title: "逐行歌词",
-                        value: $settings.effectiveLyricsAdvanceTime
-                    )
-                    timingSlider(
-                        title: "逐字歌词",
-                        value: $settings.wordByWordLyricsAdvanceTime
-                    )
-                } header: {
-                    Text("歌词同步")
-                } footer: {
-                    Text("正值会让高亮更早出现，负值会让高亮更晚出现。")
-                }
+                    Button("更换服务器或账号") {
+                        player.reset()
+                        session.requireSignIn()
+                        dismiss()
+                    }
 
-                Section {
-                    Toggle(
-                        "逐字高亮",
-                        isOn: $settings.lyricsWordByWord
-                    )
-                    Toggle(
-                        "普通歌词模拟逐字",
-                        isOn: $settings.lyricsPseudoWordByWord
-                    )
-                    .disabled(!settings.lyricsWordByWord)
-                    Toggle(
-                        "歌词辉光",
-                        isOn: $settings.lyricsGlowEnabled
-                    )
-                    Toggle(
-                        "间奏倒计时",
-                        isOn: $settings.lyricsInterludeCountdownEnabled
-                    )
-                    Toggle(
-                        "高帧率动画",
-                        isOn: $settings.lyricsHighFrameRateEnabled
-                    )
-                } header: {
-                    Text("动画与性能")
+                    Button("退出登录", role: .destructive) {
+                        showSignOutConfirmation = true
+                    }
                 } footer: {
                     Text(
-                        "关闭高帧率后歌词动画降至 24 帧刷新，可进一步降低设备发热与电量消耗。"
+                        session.isDemoMode
+                            ? "演示数据只保存在本次运行中；退出演示不会清除已保存的真实连接。"
+                            : "更换连接会返回登录页并保留当前内容供修改；退出登录会清除账号与本机播放记录。"
                     )
                 }
-
-                Section("歌词交互") {
-                    Toggle(
-                        "滚动后自动跟随播放",
-                        isOn: $settings.lyricsAutoFollow
-                    )
-                    Toggle(
-                        "点击歌词跳转",
-                        isOn: $settings.lyricsTapToSeek
-                    )
-                    Toggle(
-                        "长按歌词分享",
-                        isOn: $settings.lyricsLongPressToShare
-                    )
-                }
-
-                Section {
-                    Button("恢复默认歌词设置") {
-                        showResetConfirmation = true
-                    }
-                }
-
-                historySection
-
-                diagnosticsSection
-
-                accountActionsSection
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("设置")
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
@@ -212,56 +132,7 @@ struct SettingsView: View {
                 }
             }
             .onAppear {
-                refreshCachedLyricsCount()
-                refreshCachedAIInsightsCount()
-                diagnosticLogCount = PlaybackDiagnosticsLog.shared.entryCount
-            }
-            .sheet(isPresented: $showDiagnosticReport) {
-                DiagnosticReportSheet(
-                    snapshot: player.makeDiagnosticSnapshot()
-                )
-            }
-            .confirmationDialog(
-                "清除本机 AI 赏析缓存？",
-                isPresented: $showAIInsightCacheClearConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("清除缓存", role: .destructive) {
-                    if let client = session.client {
-                        AIMusicInsightCache.shared.clearAccount(
-                            accountKey: NaviLyricsStore.accountCacheKey(for: client)
-                        )
-                    }
-                    refreshCachedAIInsightsCount()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("将清除当前音乐库在本机保存的歌曲、专辑与歌单 AI 赏析缓存，下次打开时会重新生成。")
-            }
-            .confirmationDialog(
-                "清除本机歌词缓存？",
-                isPresented: $showLyricsCacheClearConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("清除缓存", role: .destructive) {
-                    if let client = session.client {
-                        NaviLyricsStore.clearDiskCache(for: client)
-                    }
-                    refreshCachedLyricsCount()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("将清除当前音乐库在本机保存的歌词缓存（含已缓存的 LRCLIB 歌词），下次播放时会重新获取。")
-            }
-            .confirmationDialog(
-                "恢复默认歌词设置？",
-                isPresented: $showResetConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("恢复默认设置", role: .destructive) {
-                    settings.resetLyricsPreferences()
-                }
-                Button("取消", role: .cancel) {}
+                refreshCounts()
             }
             .confirmationDialog(
                 session.isDemoMode ? "退出开发演示？" : "退出当前音乐库？",
@@ -278,6 +149,7 @@ struct SettingsView: View {
                         AIMusicInsightCache.shared.clearAccount(
                             accountKey: NaviLyricsStore.accountCacheKey(for: client)
                         )
+                        scrobbleSync.clearPending(for: session.activeLibraryIdentifier)
                     }
                     history.clearCurrentServerHistory()
                     behavior.clearCurrentServerBehavior()
@@ -299,277 +171,409 @@ struct SettingsView: View {
                         : "之后必须重新验证服务器才能使用 NaviLyrics。"
                 )
             }
-            .confirmationDialog(
-                "清除本机播放记录？",
-                isPresented: $showHistoryClearConfirmation,
-                titleVisibility: .visible
-            ) {
-                Button("清除播放记录", role: .destructive) {
-                    history.clearCurrentServerHistory()
-                    behavior.clearCurrentServerBehavior()
-                    recommendationCache.clearCurrentAccount()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("这会清除当前账号在本机的播放历史、偏好记录和推荐缓存，不影响其他账号或服务器上的收藏。")
-            }
         }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
     }
 
-    private var connectionSection: some View {
-        Section("当前音乐库") {
-            if session.isDemoMode {
-                Label("开发演示模式", systemImage: "hammer.fill")
-                    .foregroundStyle(.orange)
-                Text("当前使用本地虚拟音乐库，不连接 NAS，不会修改真实服务器数据。")
-                    .font(.footnote)
+    private var playbackSummary: String {
+        let quality = "Wi-Fi 无损 · \(settings.cellularStreamingQuality.shortSummary)"
+        return settings.scrobbleEnabled ? "\(quality) · 同步记录" : quality
+    }
+
+    private var lyricsSummary: String {
+        let mode = settings.lyricsWordByWord ? "逐字高亮" : "逐行显示"
+        return settings.lyricsTranslationEnabled ? "\(mode) · 显示译文" : mode
+    }
+
+    private var aiSummary: String {
+        guard settings.aiEnabled else { return "已关闭" }
+        if settings.aiConfiguration != nil {
+            return "DeepSeek · \(settings.aiModel)"
+        }
+        return "待填入 API Key"
+    }
+
+    private func refreshCounts() {
+        guard let client = session.client, !session.isDemoMode else {
+            cachedLyricsCount = 0
+            return
+        }
+        let accountKey = NaviLyricsStore.accountCacheKey(for: client)
+        cachedLyricsCount = LyricsDiskCache.shared.cachedCount(accountKey: accountKey)
+    }
+}
+
+private struct SettingsCategoryRow: View {
+    let title: String
+    let subtitle: String
+    let systemImage: String
+    let iconColor: Color
+
+    var body: some View {
+        HStack(spacing: 13) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(iconColor)
+                    .frame(width: 29, height: 29)
+                Image(systemName: systemImage)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
-            }
-            LabeledContent("服务器") {
-                Text(
-                    session.isDemoMode
-                        ? "本地演示数据"
-                        : settings.serverURL
-                )
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.trailing)
-                    .lineLimit(2)
-            }
-            if !session.isDemoMode {
-                LabeledContent("用户名", value: settings.username)
-                Label("连接正常", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-            }
-            if !session.isDemoMode,
-               let warning = settings.credentialStorageWarning {
-                Label(
-                    warning,
-                    systemImage: "exclamationmark.shield.fill"
-                )
-                .font(.footnote)
-                .foregroundStyle(.orange)
+                    .lineLimit(1)
             }
         }
+        .padding(.vertical, 2)
     }
+}
 
-    private var historySection: some View {
-        Section {
-            LabeledContent("已记录歌曲", value: historyCountText)
-            Button("清除本机播放记录", role: .destructive) {
-                showHistoryClearConfirmation = true
-            }
-            .disabled(history.items.isEmpty && behavior.items.isEmpty && !recommendationCache.hasCachedRecommendations)
-        } header: {
-            Text("本机播放记录")
-        } footer: {
-            Text("播放记录只保存在本机，不会上传到 Navidrome。")
-        }
-    }
+// MARK: - Level 2: 服务器与连接
 
-    private var historyCountText: String {
-        String(history.items.count) + " 首"
-    }
+private struct ConnectionSettingsView: View {
+    @Environment(AppSettings.self) private var settings
+    @Environment(NavidromeSession.self) private var session
 
-    private func timingSlider(
-        title: String,
-        value: Binding<TimeInterval>
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            LabeledContent(
-                title,
-                value: String(format: "%+.2f 秒", value.wrappedValue)
-            )
-            Slider(value: value, in: -1...1, step: 0.05)
-                .accessibilityLabel("\(title)时间校准")
-                .accessibilityValue(
-                    String(format: "%+.2f 秒", value.wrappedValue)
-                )
-        }
-    }
-
-    private var diagnosticsSection: some View {
-        Section {
-            Button {
-                showDiagnosticReport = true
-            } label: {
-                HStack {
-                    Label("导出播放与歌词诊断报告", systemImage: "ladybug")
-                    Spacer()
-                    Text("\(diagnosticLogCount) 条")
+    var body: some View {
+        Form {
+            Section("当前音乐库") {
+                if session.isDemoMode {
+                    Label("开发演示模式", systemImage: "hammer.fill")
+                        .foregroundStyle(.orange)
+                    Text("当前使用本地虚拟音乐库，不连接 NAS，不会修改真实服务器数据。")
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-            }
-
-            Button("清空本机诊断日志", role: .destructive) {
-                PlaybackDiagnosticsLog.shared.clear()
-                diagnosticLogCount = 0
-            }
-            .disabled(diagnosticLogCount == 0)
-        } header: {
-            Text("诊断与问题反馈")
-        } footer: {
-            Text("遇到歌词错位、进度条异常或卡加载时，可直接在此处或播放页「…」菜单生成脱敏诊断报告并复制/隔空投送发给开发者排查。")
-        }
-    }
-
-    private var accountActionsSection: some View {
-        Section {
-            Button("更换服务器或账号") {
-                player.reset()
-                session.requireSignIn()
-                dismiss()
-            }
-
-            Button("退出登录", role: .destructive) {
-                showSignOutConfirmation = true
-            }
-        } footer: {
-            Text(
-                session.isDemoMode
-                    ? "演示数据只保存在本次运行中；退出演示不会清除已保存的真实连接。"
-                    : "更换连接会返回登录页并保留当前内容供修改；退出登录会清除账号与播放记录。"
-            )
-        }
-    }
-
-    private var aiAssistantSection: some View {
-        @Bindable var settings = settings
-        return Section {
-            Toggle("启用 AI 能力", isOn: $settings.aiEnabled)
-
-            if settings.aiEnabled {
-                HStack(spacing: 8) {
-                    SecureField(
-                        "DeepSeek API Key (sk-...)",
-                        text: $settings.aiAPIKey
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .textContentType(.password)
-                    .onChange(of: settings.aiAPIKey) { _, _ in
-                        aiConnectionMessage = nil
-                    }
-
-                    Button("粘贴") {
-                        if let pasted = UIPasteboard.general.string?
-                            .trimmingCharacters(in: .whitespacesAndNewlines),
-                           !pasted.isEmpty {
-                            settings.aiAPIKey = pasted
-                            aiConnectionMessage = nil
-                        }
-                    }
-                    .font(.footnote.weight(.medium))
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    if !settings.aiAPIKey.isEmpty {
-                        Button("清除", role: .destructive) {
-                            settings.aiAPIKey = ""
-                            aiConnectionMessage = nil
-                        }
+                LabeledContent("服务器") {
+                    Text(session.isDemoMode ? "本地演示数据" : settings.serverURL)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                        .lineLimit(2)
+                }
+                if !session.isDemoMode {
+                    LabeledContent("用户名", value: settings.username)
+                    Label("连接正常", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                }
+                if !session.isDemoMode,
+                   let warning = settings.credentialStorageWarning {
+                    Label(warning, systemImage: "exclamationmark.shield.fill")
                         .font(.footnote)
-                        .buttonStyle(.borderless)
-                    }
+                        .foregroundStyle(.orange)
                 }
+            }
 
-                LabeledContent("接口地址") {
-                    TextField(
-                        AIConfiguration.defaultBaseURL,
-                        text: $settings.aiBaseURL
-                    )
-                    .multilineTextAlignment(.trailing)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .foregroundStyle(.secondary)
-                    .onChange(of: settings.aiBaseURL) { _, _ in
-                        aiConnectionMessage = nil
-                    }
-                }
-
-                Picker("预设模型", selection: aiModelPresetBinding) {
-                    Text("DeepSeek V4.1 Flash（推荐）").tag(AIConfiguration.defaultModel)
-                    Text("DeepSeek V4 Pro（深度）").tag(AIConfiguration.proModel)
-                    if settings.aiModel != AIConfiguration.defaultModel
-                        && settings.aiModel != AIConfiguration.proModel {
-                        Text("自定义").tag("__custom__")
-                    }
-                }
-
-                LabeledContent("模型 ID") {
-                    TextField(
-                        AIConfiguration.defaultModel,
-                        text: $settings.aiModel
-                    )
-                    .multilineTextAlignment(.trailing)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .foregroundStyle(.secondary)
-                    .onChange(of: settings.aiModel) { _, _ in
-                        aiConnectionMessage = nil
-                    }
-                }
-
-                Toggle(
-                    "外语歌词无中文译文时自动翻译",
-                    isOn: $settings.aiAutoTranslateLyrics
+            Section("当前网络通道") {
+                LabeledContent(
+                    "网络类型",
+                    value: NetworkPathMonitor.shared.isCellular ? "蜂窝移动网络 (5G/LTE)" : "Wi-Fi / 局域网"
                 )
+                LabeledContent(
+                    "可达状态",
+                    value: NetworkPathMonitor.shared.isReachable ? "正常" : "离线"
+                )
+            }
+        }
+        .navigationTitle("服务器与连接")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
 
-                Button {
-                    Task { await testAIConnection() }
-                } label: {
-                    HStack {
-                        Label("测试 DeepSeek 连接", systemImage: "sparkles")
-                        Spacer()
-                        if isTestingAI {
-                            ProgressView()
-                                .controlSize(.small)
+// MARK: - Level 2: 播放与音质
+
+private struct PlaybackSettingsView: View {
+    @Environment(AppSettings.self) private var settings
+    @Environment(NavidromeSession.self) private var session
+    @Environment(ScrobbleSyncStore.self) private var scrobbleSync
+    @State private var isFlushingScrobbles = false
+
+    var body: some View {
+        @Bindable var settings = settings
+        return Form {
+            Section {
+                LabeledContent("Wi-Fi 音质", value: "无损原格式")
+
+                Picker("蜂窝网络 (5G) 音质", selection: $settings.cellularStreamingQuality) {
+                    ForEach(CellularStreamingQuality.allCases) { quality in
+                        Text(quality.title).tag(quality)
+                    }
+                }
+
+                if settings.cellularStreamingQuality == .originalLossless {
+                    Toggle("5G 下暂停后台 FLAC 预下载", isOn: $settings.pauseFLACPrefetchOnCellular)
+                }
+            } header: {
+                Text("音质与流量策略")
+            } footer: {
+                Text("默认 Wi-Fi 与 5G 均播放服务器原格式无损；开启「5G 下暂停后台 FLAC 预下载」可省去后台重复缓冲流量（拖动进度条时再按需处理）。若需更省流量，可将 5G 切换为 AAC/MP3 转码。")
+            }
+
+            Section {
+                Toggle("同步听歌记录到 Navidrome (Scrobble)", isOn: $settings.scrobbleEnabled)
+
+                if settings.scrobbleEnabled, !session.isDemoMode {
+                    LabeledContent("待补传队列", value: "\(scrobbleSync.pendingCount) 条")
+                    if scrobbleSync.pendingCount > 0, let client = session.client {
+                        Button {
+                            Task {
+                                isFlushingScrobbles = true
+                                defer { isFlushingScrobbles = false }
+                                await scrobbleSync.flushPending(
+                                    accountKey: session.activeLibraryIdentifier,
+                                    using: client,
+                                    enabled: settings.scrobbleEnabled
+                                )
+                            }
+                        } label: {
+                            HStack {
+                                Text("立即补传待同步记录")
+                                Spacer()
+                                if isFlushingScrobbles {
+                                    ProgressView().controlSize(.small)
+                                }
+                            }
+                        }
+                        .disabled(isFlushingScrobbles)
+                    }
+                }
+            } header: {
+                Text("播放记录同步")
+            } footer: {
+                Text("开启后会通过 OpenSubsonic scrobble 接口将有效播放同步到 Navidrome，断网时自动排队并在恢复后补传。本机推荐计分与服务端同步保持独立。")
+            }
+        }
+        .navigationTitle("播放与音质")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - Level 2: 歌词与显示
+
+private struct LyricsSettingsView: View {
+    @Environment(AppSettings.self) private var settings
+    @State private var showResetConfirmation = false
+
+    var body: some View {
+        @Bindable var settings = settings
+        return Form {
+            Section("歌词外观") {
+                VStack(alignment: .leading, spacing: 8) {
+                    LabeledContent("字号", value: "\(Int(settings.lyricsFontSize)) pt")
+                    Slider(value: $settings.lyricsFontSize, in: 24...48, step: 1)
+                }
+                Picker("字重", selection: $settings.lyricsFontWeight) {
+                    ForEach(LyricsFontWeight.allCases) { weight in
+                        Text(weight.title).tag(weight)
+                    }
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    LabeledContent("行间距", value: "\(Int(settings.lyricsLineSpacing)) pt")
+                    Slider(value: $settings.lyricsLineSpacing, in: 12...40, step: 1)
+                }
+            }
+
+            Section("翻译与罗马音") {
+                Toggle("显示翻译", isOn: $settings.lyricsTranslationEnabled)
+                if settings.lyricsTranslationEnabled {
+                    Picker("翻译显示", selection: $settings.lyricsTranslationDisplayMode) {
+                        ForEach(LyricsTranslationDisplayMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
                         }
                     }
                 }
-                .disabled(isTestingAI || settings.aiConfiguration == nil)
-
-                if let aiConnectionMessage {
-                    Label(
-                        aiConnectionMessage,
-                        systemImage: aiConnectionSucceeded
-                            ? "checkmark.circle.fill"
-                            : "exclamationmark.triangle.fill"
-                    )
-                    .font(.footnote)
-                    .foregroundStyle(aiConnectionSucceeded ? .green : .orange)
+                Toggle("显示罗马音", isOn: $settings.lyricsRomanizationEnabled)
+                if settings.lyricsRomanizationEnabled {
+                    Picker("罗马音显示", selection: $settings.lyricsRomanizationDisplayMode) {
+                        ForEach(LyricsTranslationDisplayMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
                 }
+                Toggle("无歌词时自动匹配在线歌词 (LRCLIB)", isOn: $settings.onlineLyricsFallbackEnabled)
+            }
 
-                if !session.isDemoMode, session.client != nil {
+            Section {
+                timingSlider(title: "逐行歌词", value: $settings.effectiveLyricsAdvanceTime)
+                timingSlider(title: "逐字歌词", value: $settings.wordByWordLyricsAdvanceTime)
+            } header: {
+                Text("全局蓝牙延迟校准")
+            } footer: {
+                Text("正值让高亮更早出现，负值更晚出现，用于补偿蓝牙耳机整体延迟。单首歌版本不对请直接在播放页挑选 LRCLIB 在线版本。")
+            }
+
+            Section {
+                Toggle("逐字高亮", isOn: $settings.lyricsWordByWord)
+                Toggle("普通歌词模拟逐字", isOn: $settings.lyricsPseudoWordByWord)
+                    .disabled(!settings.lyricsWordByWord)
+                Toggle("歌词辉光", isOn: $settings.lyricsGlowEnabled)
+                Toggle("间奏倒计时", isOn: $settings.lyricsInterludeCountdownEnabled)
+                Toggle("高帧率动画", isOn: $settings.lyricsHighFrameRateEnabled)
+            } header: {
+                Text("动画与性能")
+            } footer: {
+                Text("关闭高帧率后歌词动画降至 24 帧刷新，可进一步降低设备发热与电量消耗。")
+            }
+
+            Section("歌词交互") {
+                Toggle("滚动后自动跟随播放", isOn: $settings.lyricsAutoFollow)
+                Toggle("点击歌词跳转", isOn: $settings.lyricsTapToSeek)
+                Toggle("长按歌词分享", isOn: $settings.lyricsLongPressToShare)
+            }
+
+            Section {
+                Button("恢复默认歌词设置", role: .destructive) {
+                    showResetConfirmation = true
+                }
+            }
+        }
+        .navigationTitle("歌词与显示")
+        .navigationBarTitleDisplayMode(.inline)
+        .confirmationDialog(
+            "恢复默认歌词设置？",
+            isPresented: $showResetConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("恢复默认设置", role: .destructive) {
+                settings.resetLyricsPreferences()
+            }
+            Button("取消", role: .cancel) {}
+        }
+    }
+
+    private func timingSlider(title: String, value: Binding<TimeInterval>) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            LabeledContent(title, value: String(format: "%+.2f 秒", value.wrappedValue))
+            Slider(value: value, in: -1...1, step: 0.05)
+        }
+    }
+}
+
+// MARK: - Level 2: AI 助手（DeepSeek）
+
+private struct AISettingsView: View {
+    @Environment(AppSettings.self) private var settings
+    @State private var isTestingAI = false
+    @State private var aiConnectionMessage: String?
+    @State private var aiConnectionSucceeded = false
+
+    var body: some View {
+        @Bindable var settings = settings
+        return Form {
+            Section {
+                Toggle("启用 AI 能力", isOn: $settings.aiEnabled)
+
+                if settings.aiEnabled {
+                    HStack(spacing: 8) {
+                        SecureField("DeepSeek API Key (sk-...)", text: $settings.aiAPIKey)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .textContentType(.password)
+                            .onChange(of: settings.aiAPIKey) { _, _ in
+                                aiConnectionMessage = nil
+                            }
+
+                        Button("粘贴") {
+                            if let pasted = UIPasteboard.general.string?
+                                .trimmingCharacters(in: .whitespacesAndNewlines),
+                               !pasted.isEmpty {
+                                settings.aiAPIKey = pasted
+                                aiConnectionMessage = nil
+                            }
+                        }
+                        .font(.footnote.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        if !settings.aiAPIKey.isEmpty {
+                            Button("清除", role: .destructive) {
+                                settings.aiAPIKey = ""
+                                aiConnectionMessage = nil
+                            }
+                            .font(.footnote)
+                            .buttonStyle(.borderless)
+                        }
+                    }
+
+                    LabeledContent("接口地址") {
+                        TextField(AIConfiguration.defaultBaseURL, text: $settings.aiBaseURL)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .foregroundStyle(.secondary)
+                            .onChange(of: settings.aiBaseURL) { _, _ in
+                                aiConnectionMessage = nil
+                            }
+                    }
+
+                    Picker("预设模型", selection: aiModelPresetBinding) {
+                        Text("DeepSeek V4.1 Flash（推荐）").tag(AIConfiguration.defaultModel)
+                        Text("DeepSeek V4 Pro（深度）").tag(AIConfiguration.proModel)
+                        if settings.aiModel != AIConfiguration.defaultModel
+                            && settings.aiModel != AIConfiguration.proModel {
+                            Text("自定义").tag("__custom__")
+                        }
+                    }
+
+                    LabeledContent("模型 ID") {
+                        TextField(AIConfiguration.defaultModel, text: $settings.aiModel)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .foregroundStyle(.secondary)
+                            .onChange(of: settings.aiModel) { _, _ in
+                                aiConnectionMessage = nil
+                            }
+                    }
+
+                    Toggle("外语歌词无中文译文时自动翻译", isOn: $settings.aiAutoTranslateLyrics)
+
                     Button {
-                        showAIInsightCacheClearConfirmation = true
+                        Task { await testAIConnection() }
                     } label: {
                         HStack {
-                            Text("清除本机 AI 赏析缓存")
-                                .foregroundStyle(
-                                    cachedAIInsightsCount > 0 ? .red : .secondary
-                                )
+                            Label("测试 DeepSeek 连接", systemImage: "sparkles")
                             Spacer()
-                            Text("\(cachedAIInsightsCount) 条")
-                                .foregroundStyle(.secondary)
+                            if isTestingAI {
+                                ProgressView().controlSize(.small)
+                            }
                         }
                     }
-                    .disabled(cachedAIInsightsCount == 0)
-                }
+                    .disabled(isTestingAI || settings.aiConfiguration == nil)
 
-                if settings.aiBaseURL != AIConfiguration.defaultBaseURL
-                    || settings.aiModel != AIConfiguration.defaultModel {
-                    Button("恢复 DeepSeek 默认参数") {
-                        settings.resetAIPreferences()
-                        aiConnectionMessage = nil
+                    if let aiConnectionMessage {
+                        Label(
+                            aiConnectionMessage,
+                            systemImage: aiConnectionSucceeded
+                                ? "checkmark.circle.fill"
+                                : "exclamationmark.triangle.fill"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(aiConnectionSucceeded ? .green : .orange)
+                    }
+
+                    if settings.aiBaseURL != AIConfiguration.defaultBaseURL
+                        || settings.aiModel != AIConfiguration.defaultModel {
+                        Button("恢复 DeepSeek 默认参数") {
+                            settings.resetAIPreferences()
+                            aiConnectionMessage = nil
+                        }
                     }
                 }
+            } header: {
+                Text("DeepSeek V4 配置")
+            } footer: {
+                Text("API Key 仅保存在本机系统 Keychain，不上传至 Navidrome；翻译、标签与赏析均会自动缓存在本机。")
             }
-        } header: {
-            Text("AI 助手（DeepSeek）")
-        } footer: {
-            Text("默认使用 DeepSeek V4（deepseek-flash，基于 V4.1-Flash，也可切换 deepseek-v4-pro；已针对 V4 自动关闭默认思考模式以保证响应速度与 JSON 稳定）。API Key 仅保存在本机系统 Keychain，不写入代码也不上传至 Navidrome；翻译与赏析结果会自动缓存在本机。")
         }
+        .navigationTitle("AI 助手")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var aiModelPresetBinding: Binding<String> {
@@ -591,9 +595,7 @@ struct SettingsView: View {
     }
 
     private func testAIConnection() async {
-        guard let configuration = settings.aiConfiguration, !isTestingAI else {
-            return
-        }
+        guard let configuration = settings.aiConfiguration, !isTestingAI else { return }
         isTestingAI = true
         aiConnectionMessage = nil
         defer { isTestingAI = false }
@@ -608,22 +610,166 @@ struct SettingsView: View {
             aiConnectionMessage = error.localizedDescription
         }
     }
+}
 
-    private func refreshCachedLyricsCount() {
-        guard let client = session.client, !session.isDemoMode else {
-            cachedLyricsCount = 0
-            return
+// MARK: - Level 2: 存储、隐私与诊断
+
+private struct StorageDiagnosticsSettingsView: View {
+    @Environment(NavidromeSession.self) private var session
+    @Environment(PlayerStore.self) private var player
+    @Environment(ListeningHistoryStore.self) private var history
+    @Environment(PlaybackBehaviorStore.self) private var behavior
+    @Environment(PersonalizedRecommendationCache.self) private var recommendationCache
+
+    @State private var cachedLyricsCount = 0
+    @State private var userSelectedLyricsCount = 0
+    @State private var cachedAIInsightsCount = 0
+    @State private var diagnosticLogCount = 0
+    @State private var showLyricsCacheClearConfirmation = false
+    @State private var showAIInsightCacheClearConfirmation = false
+    @State private var showHistoryClearConfirmation = false
+    @State private var showDiagnosticReport = false
+
+    var body: some View {
+        Form {
+            if !session.isDemoMode, session.client != nil {
+                Section {
+                    Button {
+                        showLyricsCacheClearConfirmation = true
+                    } label: {
+                        HStack {
+                            Text("清除本机歌词缓存")
+                                .foregroundStyle(cachedLyricsCount > 0 ? .red : .secondary)
+                            Spacer()
+                            Text("\(cachedLyricsCount) 首")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(cachedLyricsCount == 0)
+
+                    Button {
+                        showAIInsightCacheClearConfirmation = true
+                    } label: {
+                        HStack {
+                            Text("清除本机 AI 赏析缓存")
+                                .foregroundStyle(cachedAIInsightsCount > 0 ? .red : .secondary)
+                            Spacer()
+                            Text("\(cachedAIInsightsCount) 条")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(cachedAIInsightsCount == 0)
+                } header: {
+                    Text("本机缓存")
+                } footer: {
+                    if userSelectedLyricsCount > 0 {
+                        Text("清除歌词缓存仅清理临时缓存；你在播放页手动选定的 \(userSelectedLyricsCount) 首在线歌词保存在独立用户目录，不会被误删。")
+                    } else {
+                        Text("清除歌词缓存不会影响你在播放页手动选定的歌词版本。")
+                    }
+                }
+            }
+
+            Section {
+                LabeledContent("已记录歌曲", value: "\(history.items.count) 首")
+                Button("清除本机播放记录", role: .destructive) {
+                    showHistoryClearConfirmation = true
+                }
+                .disabled(
+                    history.items.isEmpty
+                        && behavior.items.isEmpty
+                        && !recommendationCache.hasCachedRecommendations
+                )
+            } header: {
+                Text("本机播放记录与推荐")
+            } footer: {
+                Text("清除本机播放历史与推荐缓存不会影响服务器上的收藏。")
+            }
+
+            Section {
+                Button {
+                    showDiagnosticReport = true
+                } label: {
+                    HStack {
+                        Label("导出播放与歌词诊断报告", systemImage: "ladybug")
+                        Spacer()
+                        Text("\(diagnosticLogCount) 条")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Button("清空本机诊断日志", role: .destructive) {
+                    PlaybackDiagnosticsLog.shared.clear()
+                    diagnosticLogCount = 0
+                }
+                .disabled(diagnosticLogCount == 0)
+            } header: {
+                Text("诊断与问题反馈")
+            } footer: {
+                Text("遇到歌词错位、进度条异常或卡加载时，可直接在此导出脱敏诊断报告发给开发者排查。")
+            }
         }
-        let accountKey = NaviLyricsStore.accountCacheKey(for: client)
-        cachedLyricsCount = LyricsDiskCache.shared.cachedCount(accountKey: accountKey)
+        .navigationTitle("存储、隐私与诊断")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { refreshCounts() }
+        .sheet(isPresented: $showDiagnosticReport) {
+            DiagnosticReportSheet(snapshot: player.makeDiagnosticSnapshot())
+        }
+        .confirmationDialog(
+            "清除本机歌词缓存？",
+            isPresented: $showLyricsCacheClearConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("清除缓存", role: .destructive) {
+                if let client = session.client {
+                    NaviLyricsStore.clearDiskCache(for: client)
+                }
+                refreshCounts()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅清理自动下载的临时歌词缓存；手动挑选保存的在线歌词版本会继续保留。")
+        }
+        .confirmationDialog(
+            "清除本机 AI 赏析缓存？",
+            isPresented: $showAIInsightCacheClearConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("清除缓存", role: .destructive) {
+                if let client = session.client {
+                    AIMusicInsightCache.shared.clearAccount(
+                        accountKey: NaviLyricsStore.accountCacheKey(for: client)
+                    )
+                }
+                refreshCounts()
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog(
+            "清除本机播放记录？",
+            isPresented: $showHistoryClearConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("清除播放记录", role: .destructive) {
+                history.clearCurrentServerHistory()
+                behavior.clearCurrentServerBehavior()
+                recommendationCache.clearCurrentAccount()
+            }
+            Button("取消", role: .cancel) {}
+        }
     }
 
-    private func refreshCachedAIInsightsCount() {
+    private func refreshCounts() {
+        diagnosticLogCount = PlaybackDiagnosticsLog.shared.entryCount
         guard let client = session.client, !session.isDemoMode else {
+            cachedLyricsCount = 0
+            userSelectedLyricsCount = 0
             cachedAIInsightsCount = 0
             return
         }
         let accountKey = NaviLyricsStore.accountCacheKey(for: client)
+        cachedLyricsCount = LyricsDiskCache.shared.cachedCount(accountKey: accountKey)
+        userSelectedLyricsCount = UserLyricsOverrideStore.shared.overrideCount(accountKey: accountKey)
         cachedAIInsightsCount = AIMusicInsightCache.shared.cachedCount(accountKey: accountKey)
     }
 }

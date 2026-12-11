@@ -87,11 +87,13 @@ final class NaviLyricsStore {
     private(set) var lyricsOrigin: LyricsOrigin?
     private(set) var loadedFromLocalCache = false
     private(set) var exportableLRC: String?
+    private(set) var isUserSelectedOverride = false
 
     let client: SubsonicClient
     var allowsExternalFallback: Bool
     private let externalProvider: (any ExternalLyricsProvider)?
     private let diskCache: LyricsDiskCache?
+    private let userOverrideStore: UserLyricsOverrideStore?
     private let aiService: any AIMusicService
     private var activeLoadID = UUID()
     private var activeOnlineFetchID: UUID?
@@ -105,12 +107,14 @@ final class NaviLyricsStore {
         allowsExternalFallback: Bool = true,
         externalProvider: (any ExternalLyricsProvider)? = LRCLIBLyricsProvider(),
         diskCache: LyricsDiskCache? = .shared,
+        userOverrideStore: UserLyricsOverrideStore? = .shared,
         aiService: any AIMusicService = DeepSeekService()
     ) {
         self.client = client
         self.allowsExternalFallback = allowsExternalFallback
         self.externalProvider = externalProvider
         self.diskCache = client.isDemoMode ? nil : diskCache
+        self.userOverrideStore = client.isDemoMode ? nil : userOverrideStore
         self.aiService = aiService
     }
 
@@ -304,7 +308,32 @@ final class NaviLyricsStore {
             )
             LyricsPrefetchCache.shared.store(outcome, for: key)
 
-            if let diskCache {
+            if let userOverrideStore, isUserSelectedOverride {
+                let accountKey = Self.accountCacheKey(for: client)
+                let existingOverride = await Self.loadUserOverrideRecord(
+                    store: userOverrideStore,
+                    accountKey: accountKey,
+                    songID: song.id
+                )
+                let persistedTracks = Self.makePersistedTracksWithTranslations(
+                    from: updatedLines,
+                    existingTracks: existingOverride?.structuredTracks,
+                    song: song
+                )
+                await Self.saveUserOverrideRecord(
+                    UserLyricsOverrideRecord(
+                        songID: song.id,
+                        origin: .lrclibSelected,
+                        rawLRC: formattedLRC,
+                        structuredTracks: persistedTracks,
+                        selectedTitle: existingOverride?.selectedTitle,
+                        selectedAlbum: existingOverride?.selectedAlbum,
+                        savedAt: Date()
+                    ),
+                    store: userOverrideStore,
+                    accountKey: accountKey
+                )
+            } else if let diskCache {
                 let accountKey = Self.accountCacheKey(for: client)
                 let legacyAccountKey = Self.legacyAccountCacheKey(for: client)
                 let existingRecord = await Self.loadDiskRecord(
@@ -524,6 +553,149 @@ final class NaviLyricsStore {
         }
     }
 
+    /// Searches LRCLIB for multiple candidate versions of a song so the user can
+    /// compare album/duration/preview lines and pick the exact matching version.
+    func searchOnlineCandidates(for song: NowPlayingSong) async throws -> [ExternalLyricsCandidate] {
+        guard !client.isDemoMode, let externalProvider else {
+            return []
+        }
+        return try await externalProvider.searchCandidates(for: song)
+    }
+
+    /// Applies a candidate manually chosen by the user and persists it into the
+    /// cache-immune `UserLyricsOverrideStore` under `Application Support`.
+    @discardableResult
+    func applySelectedCandidate(
+        _ candidate: ExternalLyricsCandidate,
+        for song: NowPlayingSong
+    ) async -> Bool {
+        let loadID = UUID()
+        activeLoadID = loadID
+        activeOnlineFetchID = nil
+        isFetchingOnlineLyrics = false
+        onlineFetchNotice = nil
+
+        do {
+            let parsed = try await Self.buildLyrics(
+                from: .text(candidate.rawLRC),
+                songDuration: song.duration
+            )
+            try Task.checkCancellation()
+            guard activeLoadID == loadID else { return false }
+            guard !parsed.isEmpty else {
+                onlineFetchNotice = "所选歌词版本内容无法解析，已保留当前歌词。"
+                return false
+            }
+
+            let key = CacheKey(connectionID: client.connectionID, songID: song.id)
+            let outcome = CachedOutcome.lyrics(
+                lines: parsed,
+                origin: .lrclibSelected,
+                exportableLRC: candidate.rawLRC,
+                fromLocalCache: false
+            )
+            LyricsPrefetchCache.shared.store(outcome, for: key)
+
+            if let userOverrideStore {
+                let accountKey = Self.accountCacheKey(for: client)
+                await Self.saveUserOverrideRecord(
+                    UserLyricsOverrideRecord(
+                        songID: song.id,
+                        origin: .lrclibSelected,
+                        rawLRC: candidate.rawLRC,
+                        structuredTracks: nil,
+                        selectedTitle: candidate.trackName,
+                        selectedAlbum: candidate.albumName.isEmpty ? nil : candidate.albumName,
+                        savedAt: Date()
+                    ),
+                    store: userOverrideStore,
+                    accountKey: accountKey
+                )
+            }
+            guard activeLoadID == loadID else { return false }
+            activeTranslationID = nil
+            isTranslatingWithAI = false
+            apply(outcome, songID: song.id)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch {
+            guard activeLoadID == loadID else { return false }
+            onlineFetchNotice = "应用所选歌词失败：\(error.localizedDescription)"
+            return false
+        }
+    }
+
+    /// Removes any user-selected LRCLIB override for this song and reloads lyrics
+    /// directly from the Navidrome server (falling back safely on error).
+    func restoreServerLyrics(for song: NowPlayingSong) async {
+        let loadID = UUID()
+        activeLoadID = loadID
+        activeOnlineFetchID = nil
+        isFetchingOnlineLyrics = false
+        onlineFetchNotice = nil
+
+        let key = CacheKey(connectionID: client.connectionID, songID: song.id)
+        let hadExistingLyrics = !lyrics.isEmpty && currentLoadedSongID == song.id
+
+        do {
+            let outcome = try await fetchAndParse(
+                song: song,
+                key: key,
+                bypassDiskCache: true,
+                bypassUserOverride: true,
+                preserveExistingCacheOnEmpty: true
+            )
+            try Task.checkCancellation()
+            guard activeLoadID == loadID else { return }
+
+            switch outcome {
+            case .lyrics:
+                if let userOverrideStore {
+                    let accountKey = Self.accountCacheKey(for: client)
+                    await Self.removeUserOverrideRecord(
+                        store: userOverrideStore,
+                        accountKey: accountKey,
+                        songID: song.id
+                    )
+                }
+                activeTranslationID = nil
+                isTranslatingWithAI = false
+                apply(outcome, songID: song.id)
+            case let .empty(message):
+                if let userOverrideStore {
+                    let accountKey = Self.accountCacheKey(for: client)
+                    await Self.removeUserOverrideRecord(
+                        store: userOverrideStore,
+                        accountKey: accountKey,
+                        songID: song.id
+                    )
+                }
+                if let diskCache {
+                    let accountKey = Self.accountCacheKey(for: client)
+                    await Self.removeDiskRecord(
+                        diskCache: diskCache,
+                        accountKey: accountKey,
+                        songID: song.id
+                    )
+                }
+                LyricsPrefetchCache.shared.remove(for: key)
+                activeTranslationID = nil
+                isTranslatingWithAI = false
+                apply(.empty(message), songID: song.id)
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            guard activeLoadID == loadID else { return }
+            if hadExistingLyrics {
+                onlineFetchNotice = "恢复服务器原歌词失败：\(error.localizedDescription)，已保留当前歌词。"
+            } else {
+                errorMessage = "恢复服务器原歌词失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
     /// 预热下一首歌词并在后台完成解析，切歌时可直接命中缓存零等待展示。
     func prefetch(for song: NowPlayingSong?) {
         guard let song else {
@@ -568,6 +740,7 @@ final class NaviLyricsStore {
         case let .lyrics(loadedLyrics, origin, lrc, fromLocalCache):
             lyrics = loadedLyrics
             lyricsOrigin = origin
+            isUserSelectedOverride = origin.isUserProtectedSelection
             exportableLRC = lrc
             loadedFromLocalCache = fromLocalCache
             errorMessage = nil
@@ -587,6 +760,7 @@ final class NaviLyricsStore {
         case let .empty(message):
             lyrics = []
             lyricsOrigin = nil
+            isUserSelectedOverride = false
             exportableLRC = nil
             loadedFromLocalCache = false
             errorMessage = message
@@ -605,9 +779,10 @@ final class NaviLyricsStore {
         song: NowPlayingSong,
         key: CacheKey,
         bypassDiskCache: Bool,
+        bypassUserOverride: Bool = false,
         preserveExistingCacheOnEmpty: Bool = false
     ) async throws -> CachedOutcome {
-        if !bypassDiskCache {
+        if !bypassDiskCache && !bypassUserOverride {
             if let cached = LyricsPrefetchCache.shared.cached(for: key) {
                 return cached
             }
@@ -618,6 +793,7 @@ final class NaviLyricsStore {
 
         let client = client
         let diskCache = diskCache
+        let userOverrideStore = userOverrideStore
         let accountKey = Self.accountCacheKey(for: client)
         let legacyAccountKey = Self.legacyAccountCacheKey(for: client)
         let externalProvider = allowsExternalFallback && !client.isDemoMode
@@ -625,6 +801,43 @@ final class NaviLyricsStore {
             : nil
 
         let task = Task<CachedOutcome, Error> {
+            // 0. 最高优先级：用户手动选定的 LRCLIB 歌词（保存在独立用户目录，清缓存不丢失）
+            if !bypassUserOverride,
+               let userOverrideStore,
+               let overrideRecord = await Self.loadUserOverrideRecord(
+                   store: userOverrideStore,
+                   accountKey: accountKey,
+                   songID: song.id
+               ) {
+                try Task.checkCancellation()
+                let sourceResult: SubsonicLyricsResult = {
+                    if let tracks = overrideRecord.structuredTracks, !tracks.isEmpty {
+                        return .structured(tracks)
+                    }
+                    return .text(overrideRecord.rawLRC)
+                }()
+                let parsed = try await Self.buildLyrics(
+                    from: sourceResult,
+                    songDuration: song.duration
+                )
+                if !parsed.isEmpty {
+                    let exportText = overrideRecord.rawLRC.isEmpty
+                        ? LRCFormatter.format(
+                            lines: parsed,
+                            title: song.title,
+                            artist: song.artist,
+                            album: song.album
+                        )
+                        : overrideRecord.rawLRC
+                    return .lyrics(
+                        lines: parsed,
+                        origin: .lrclibSelected,
+                        exportableLRC: exportText,
+                        fromLocalCache: true
+                    )
+                }
+            }
+
             // 1. 优先读取本机持久化歌词缓存（含此前已回写的 Navidrome / LRCLIB 歌词）
             if !bypassDiskCache,
                let diskCache,
@@ -808,6 +1021,42 @@ final class NaviLyricsStore {
         accountKey: String
     ) async {
         diskCache.save(record, accountKey: accountKey)
+    }
+
+    @concurrent
+    private nonisolated static func removeDiskRecord(
+        diskCache: LyricsDiskCache,
+        accountKey: String,
+        songID: String
+    ) async {
+        diskCache.remove(accountKey: accountKey, songID: songID)
+    }
+
+    @concurrent
+    private nonisolated static func loadUserOverrideRecord(
+        store: UserLyricsOverrideStore,
+        accountKey: String,
+        songID: String
+    ) async -> UserLyricsOverrideRecord? {
+        store.load(accountKey: accountKey, songID: songID)
+    }
+
+    @concurrent
+    private nonisolated static func saveUserOverrideRecord(
+        _ record: UserLyricsOverrideRecord,
+        store: UserLyricsOverrideStore,
+        accountKey: String
+    ) async {
+        store.save(record, accountKey: accountKey)
+    }
+
+    @concurrent
+    private nonisolated static func removeUserOverrideRecord(
+        store: UserLyricsOverrideStore,
+        accountKey: String,
+        songID: String
+    ) async {
+        store.remove(accountKey: accountKey, songID: songID)
     }
 
     @concurrent

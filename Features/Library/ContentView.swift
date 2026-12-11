@@ -1,515 +1,519 @@
 import SwiftUI
 
+private enum LibraryCatalogSegment: String, CaseIterable, Identifiable {
+    case albums
+    case artists
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .albums: "专辑"
+        case .artists: "音乐人"
+        }
+    }
+}
+
+/// Pure structured NAS catalog browser ("音乐库"):
+/// Tight top header, sleek compact pill tabs ("专辑" / "音乐人"), 2-column album grid,
+/// and an iPhone Contacts-style A–Z quick-scroll rail for Artists (with Chinese Pinyin support).
 struct ContentView: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(NavidromeSession.self) private var session
-    @Environment(PlayerStore.self) private var player
     @Environment(FavoritesStore.self) private var favorites
-    @Environment(\.playerPresentation) private var playerPresentation
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.bottomBarClearance) private var bottomBarClearance
+
+    @State private var selectedSegment: LibraryCatalogSegment = .albums
+    @State private var albumSort: AlbumLibrarySortOption = .recentlyAdded
+    @State private var artists: [SubsonicArtist] = []
+    @State private var isLoadingArtists = false
+    @State private var artistsError: String?
+    @State private var artistsLoadRevision = 0
+    @State private var activeScrubLetter: String?
+    @State private var isIndexRailVisible = false
+    @State private var indexRailHideTask: Task<Void, Never>?
+    @State private var scrubHapticTrigger = 0
     @State private var showSettings = false
-    @State private var searchText = ""
-    @State private var searchResults = SubsonicSearchResults()
-    @State private var isSearching = false
-    @State private var searchErrorMessage: String?
-    @State private var activeSearchQuery = ""
-    @State private var searchRevision = 0
-    @State private var completedSearchRequest: LibrarySearchRequest?
-    @State private var searchLoadRevision = UUID()
-    @State private var pageTask: Task<Void, Never>?
-    @State private var isLoadingMore = false
-    @State private var pageErrorMessage: String?
-    @State private var searchScope: LibrarySearchScope = .all
+    @State private var albumsFeatherProgress: Double = 0
+    @State private var artistsFeatherProgress: Double = 0
+
+    private let gridColumns = [
+        GridItem(.flexible(), spacing: 14),
+        GridItem(.flexible(), spacing: 14),
+    ]
 
     var body: some View {
         Group {
             if let client = session.client {
-                libraryContent(client: client)
-                    .task(id: searchRequest) {
-                        await searchIfNeeded(using: client)
+                Group {
+                    switch selectedSegment {
+                    case .albums:
+                        albumsGridView(client: client)
+                    case .artists:
+                        artistsIndexedView(client: client)
                     }
-                    .task(id: favorites.activeServerURL) {
-                        guard !favorites.activeServerURL.isEmpty else {
-                            return
-                        }
-                        await favorites.refresh(using: client)
+                }
+                .safeAreaInset(edge: .top, spacing: 0) {
+                    VStack(spacing: 0) {
+                        headerBar
+                        compactSegmentBar
                     }
+                    .background(
+                        TopHeaderFeatherBackground(
+                            visibility: selectedSegment == .albums
+                                ? albumsFeatherProgress
+                                : artistsFeatherProgress
+                        )
+                    )
+                }
+                .background(Color(uiColor: .systemGroupedBackground))
+                .task(id: favorites.activeServerURL) {
+                    guard !favorites.activeServerURL.isEmpty else { return }
+                    await favorites.refresh(using: client)
+                }
             } else {
                 ProgressView("正在连接音乐库…")
             }
         }
-        .navigationTitle(
-            normalizedSearchQuery.isEmpty ? "音乐库" : "搜索"
-        )
-        .searchable(
-            text: $searchText,
-            placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "搜索歌曲、歌手或专辑"
-        )
-        .onSubmit(of: .search) { searchRevision &+= 1 }
-        .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showSettings = true
+        .toolbar(.hidden, for: .navigationBar)
+        .sheet(isPresented: $showSettings) {
+            SettingsView()
+        }
+    }
+
+    // MARK: - Compact Header & Pill Switcher
+
+    private var headerBar: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text("音乐库")
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(.primary)
+
+            Spacer()
+
+            if selectedSegment == .albums {
+                Menu {
+                    Picker("专辑排序", selection: $albumSort) {
+                        ForEach(AlbumLibrarySortOption.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
                 } label: {
-                    Label("设置", systemImage: "gearshape")
+                    headerCircleIcon("arrow.up.arrow.down")
                 }
+                .accessibilityLabel("专辑排序")
             }
-        }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if let message = session.libraryErrorMessage {
-                libraryErrorBanner(message: message)
+
+            Button {
+                showSettings = true
+            } label: {
+                headerCircleIcon("gearshape")
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("设置")
         }
-        .sheet(isPresented: $showSettings) { SettingsView() }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 10)
     }
 
-    @ViewBuilder
-    private func libraryContent(client: SubsonicClient) -> some View {
-        if normalizedSearchQuery.isEmpty {
-            libraryHome(client: client)
-        } else {
-            searchResultList(client: client)
+    private func headerCircleIcon(_ systemImage: String) -> some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(.primary)
+            .frame(width: 34, height: 34)
+            .background(
+                Circle()
+                    .fill(
+                        colorScheme == .dark
+                            ? Color.white.opacity(0.11)
+                            : Color.black.opacity(0.06)
+                    )
+            )
+    }
+
+    private var compactSegmentBar: some View {
+        HStack(spacing: 8) {
+            ForEach(LibraryCatalogSegment.allCases) { segment in
+                let isSelected = selectedSegment == segment
+                Button {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.22)) {
+                        selectedSegment = segment
+                    }
+                } label: {
+                    Text(segment.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(isSelected ? Color.white : Color.primary.opacity(0.82))
+                        .padding(.horizontal, 16)
+                        .frame(height: 32)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(
+                                    isSelected
+                                        ? Color.accentColor
+                                        : (colorScheme == .dark
+                                            ? Color.white.opacity(0.10)
+                                            : Color.black.opacity(0.06))
+                                )
+                        )
+                }
+                .buttonStyle(.plain)
+            }
+
+            Spacer(minLength: 8)
+
+            Text(countLabel)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 10)
+    }
+
+    private var countLabel: String {
+        switch selectedSegment {
+        case .albums:
+            let sortPrefix = albumSort == .recentlyAdded ? "最近添加 · " : ""
+            return "\(sortPrefix)\(sortedAlbums.count) 张"
+        case .artists:
+            return artists.isEmpty ? "" : "\(artists.count) 位"
         }
     }
 
-    private func libraryHome(client: SubsonicClient) -> some View {
-        return List {
-            if session.albums.isEmpty {
-                ContentUnavailableView(
-                    "音乐库为空",
-                    systemImage: "music.note.list",
-                    description: Text("Navidrome 尚未返回任何专辑")
-                )
-                .listRowBackground(Color.clear)
-            } else {
-                Section {
-                    ForEach(
-                        Array(session.albums.prefix(12).enumerated()),
-                        id: \.offset
-                    ) { _, album in
-                        NavigationLink(value: album) {
-                            AlbumRow(
-                                album: album,
-                                artworkURL: client.coverURL(
-                                    coverArt: album.coverArt
-                                ),
-                                client: client
-                            )
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text("最近添加")
-                        Spacer()
-                        NavigationLink(value: LibraryRoute.albums) {
-                            Text("查看全部")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .accessibilityLabel("查看全部专辑")
-                    }
-                }
-            }
+    // MARK: - Albums Grid
 
-            libraryBrowseSection
+    private var sortedAlbums: [SubsonicAlbum] {
+        switch albumSort {
+        case .recentlyAdded:
+            return session.albums
+        case .title:
+            return session.albums.sorted {
+                $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case .artist:
+            return session.albums.sorted {
+                let cmp = $0.artist.localizedStandardCompare($1.artist)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case .year:
+            return session.albums.sorted {
+                let lhs = $0.year ?? 0
+                let rhs = $1.year ?? 0
+                if lhs != rhs { return lhs > rhs }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
         }
-        .overlay {
-            if session.isRefreshing {
-                HStack {
-                    ProgressView("已读取 \(session.loadedAlbumCount) 张专辑")
-                    Button("取消") { session.cancelLibraryLoading() }
-                }
+    }
+
+    private func albumsGridView(client: SubsonicClient) -> some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let error = session.libraryErrorMessage {
+                    LibraryRefreshNotice(message: error) {
+                        Task { await session.refreshLibrary() }
+                    }
                     .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(.regularMaterial, in: Capsule())
+                }
+
+                if sortedAlbums.isEmpty {
+                    ContentUnavailableView(
+                        "音乐库为空",
+                        systemImage: "square.stack",
+                        description: Text("Navidrome 尚未返回任何专辑")
+                    )
+                    .padding(.top, 48)
+                } else {
+                    LazyVGrid(columns: gridColumns, spacing: 18) {
+                        ForEach(sortedAlbums) { album in
+                            NavigationLink(value: album) {
+                                AlbumGridCard(
+                                    album: album,
+                                    artworkURL: client.coverURL(
+                                        coverArt: album.coverArt,
+                                        size: 400
+                                    ),
+                                    client: client
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 2)
+                    .padding(.bottom, bottomBarClearance + 20)
+                }
             }
         }
+        .trackTopHeaderFeather($albumsFeatherProgress)
         .refreshable {
             await session.refreshLibrary()
             await favorites.refresh(using: client)
         }
     }
 
-    private var libraryBrowseSection: some View {
-        Section("浏览音乐库") {
-            NavigationLink(value: LibraryRoute.albums) {
-                Label("全部专辑", systemImage: "square.stack")
-            }
-            NavigationLink(value: LibraryRoute.artists) {
-                Label("全部艺术家", systemImage: "person.2")
-            }
-        }
+    // MARK: - Artists Indexed View (iPhone Contacts-Style A–Z Quick Scroll)
+
+    private var groupedArtists: [ArtistAlphabetSection] {
+        ArtistSectionIndex.group(artists)
     }
 
-    private func searchResultList(client: SubsonicClient) -> some View {
-        List {
-            searchScopeBar
-
-            if let warning = searchResults.warningMessage {
-                LibraryRefreshNotice(message: warning) { searchRevision &+= 1 }
-            }
-
-            if isSearching && !hasVisibleSearchResults {
-                HStack {
+    private func artistsIndexedView(client: SubsonicClient) -> some View {
+        ZStack(alignment: .trailing) {
+            if isLoadingArtists && artists.isEmpty {
+                VStack {
                     Spacer()
-                    ProgressView("正在搜索…")
+                    ProgressView("正在载入音乐人…")
                     Spacer()
                 }
-                .listRowBackground(Color.clear)
-            } else if let searchErrorMessage {
+                .frame(maxWidth: .infinity)
+            } else if let artistsError, artists.isEmpty {
                 ContentUnavailableView {
-                    Label("搜索失败", systemImage: "wifi.exclamationmark")
+                    Label("无法载入音乐人", systemImage: "person.2")
                 } description: {
-                    Text(searchErrorMessage)
+                    Text(artistsError)
                 } actions: {
-                    Button("重试") {
-                        searchRevision &+= 1
-                    }
+                    Button("重试") { artistsLoadRevision &+= 1 }
                 }
-                .listRowBackground(Color.clear)
-            } else if !hasVisibleSearchResults {
-                ContentUnavailableView {
-                    Label(
-                        "没有\(searchScope.title)结果",
-                        systemImage: "magnifyingglass"
-                    )
-                } description: {
-                    Text("可以切换类型或修改搜索词")
-                }
-                .listRowBackground(Color.clear)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if artists.isEmpty {
+                ContentUnavailableView(
+                    "暂无音乐人",
+                    systemImage: "person.2"
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                searchSections(client: client)
-            }
-
-            if let pageErrorMessage {
-                Text(pageErrorMessage)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
-            if searchResults.hasMore {
-                Button {
-                    loadMoreSearchResults(using: client)
-                } label: {
-                    HStack {
-                        Spacer()
-                        if isLoadingMore { ProgressView() }
-                        Text(isLoadingMore ? "正在载入…" : "载入更多结果")
-                        Spacer()
-                    }
-                    .frame(minHeight: 44)
-                }
-                .disabled(isLoadingMore || isSearching)
-            }
-        }
-        .onDisappear { pageTask?.cancel() }
-        .refreshable { await searchIfNeeded(using: client, force: true) }
-        .animation(
-            reduceMotion ? nil : .easeInOut(duration: 0.2),
-            value: isSearching
-        )
-    }
-
-    private var searchScopeBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(LibrarySearchScope.allCases) { scope in
-                    Button {
-                        withAnimation(
-                            reduceMotion ? nil : .easeInOut(duration: 0.2)
-                        ) {
-                            searchScope = scope
+                let sections = groupedArtists
+                ScrollViewReader { scrollProxy in
+                    ZStack(alignment: .trailing) {
+                        List {
+                            ForEach(sections) { section in
+                                Section {
+                                    ForEach(section.artists) { artist in
+                                        NavigationLink(value: artist) {
+                                            ArtistRow(artist: artist)
+                                        }
+                                    }
+                                } header: {
+                                    Text(section.letter)
+                                        .font(.caption.weight(.bold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .id(section.letter)
+                            }
                         }
-                    } label: {
-                        Text("\(scope.title) \(scopeCount(for: scope))")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(
-                                searchScope == scope
-                                    ? Color.white
-                                    : Color.primary
-                            )
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 32)
-                            .background(
-                                searchScope == scope
-                                    ? Color.accentColor
-                                    : Color.secondary.opacity(0.12),
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(
-                        "筛选\(scope.title)，\(scopeCount(for: scope))项"
-                    )
-                    .accessibilityAddTraits(
-                        searchScope == scope ? .isSelected : []
-                    )
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
-        }
-        .listRowInsets(EdgeInsets())
-        .listRowSeparator(.hidden)
-        .listRowBackground(Color.clear)
-    }
-
-    @ViewBuilder
-    private func searchSections(client: SubsonicClient) -> some View {
-        if searchScope.showsSongs, !searchResults.songs.isEmpty {
-            Section("歌曲 · \(searchResults.songs.count)") {
-                ForEach(searchResults.songs.indices, id: \.self) { index in
-                    let song = searchResults.songs[index]
-                    LibrarySongRow(
-                        song: song,
-                        artworkURL: client.coverURL(
-                            coverArt: song.coverArt,
-                            size: 180
-                        ),
-                        isFavorite: favorites.isFavorite(
-                            songID: song.id,
-                            fallback: song.isStarred
-                        ),
-                        isFavoriteUpdating: favorites.isUpdating(
-                            songID: song.id
-                        ),
-                        client: client,
-                        onPlay: {
-                            playSearchResult(at: index, using: client)
-                        },
-                        onToggleFavorite: {
-                            toggleFavorite(song, using: client)
+                        .listStyle(.insetGrouped)
+                        .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
+                        .trackTopHeaderFeather($artistsFeatherProgress)
+                        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                            geometry.contentOffset.y
+                        } action: { oldValue, newValue in
+                            guard abs(newValue - oldValue) > 2 else { return }
+                            revealIndexRailTemporarily()
                         }
-                    )
-                }
-            }
-        }
+                        .refreshable {
+                            await loadArtists(using: client, force: true)
+                        }
 
-        if searchScope.showsAlbums, !searchResults.albums.isEmpty {
-            Section("专辑 · \(searchResults.albums.count)") {
-                ForEach(searchResults.albums) { album in
-                    NavigationLink(value: album) {
-                        AlbumRow(
-                            album: album,
-                            artworkURL: client.coverURL(
-                                coverArt: album.coverArt,
-                                size: 180
-                            ),
-                            client: client
+                        // Auto-hiding floating glass A–Z index rail (hidden when idle so cards stay 100% symmetrical)
+                        ArtistSectionIndexRail(
+                            letters: sections.map(\.letter),
+                            activeLetter: activeScrubLetter,
+                            isVisible: isIndexRailVisible || activeScrubLetter != nil,
+                            onSelect: { letter in
+                                indexRailHideTask?.cancel()
+                                isIndexRailVisible = true
+                                if activeScrubLetter != letter {
+                                    activeScrubLetter = letter
+                                    scrubHapticTrigger &+= 1
+                                    scrollProxy.scrollTo(letter, anchor: .top)
+                                }
+                            },
+                            onEnd: {
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    activeScrubLetter = nil
+                                }
+                                scheduleIndexRailHide()
+                            }
                         )
+                        .padding(.trailing, 4)
+                        .padding(.bottom, bottomBarClearance + 8)
+
+                        // Floating translucent letter HUD while scrubbing
+                        if let activeScrubLetter {
+                            Text(activeScrubLetter)
+                                .font(.system(size: 32, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                                .frame(width: 64, height: 64)
+                                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5)
+                                }
+                                .shadow(color: .black.opacity(0.35), radius: 14, y: 6)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                                .allowsHitTesting(false)
+                                .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                        }
+                    }
+                    .sensoryFeedback(.selection, trigger: scrubHapticTrigger)
+                    .onDisappear {
+                        indexRailHideTask?.cancel()
                     }
                 }
             }
         }
-
-        if searchScope.showsArtists, !searchResults.artists.isEmpty {
-            Section("艺术家 · \(searchResults.artists.count)") {
-                ForEach(searchResults.artists) { artist in
-                    NavigationLink(value: artist) {
-                        ArtistRow(artist: artist)
-                    }
-                }
-            }
-        }
-
-        if searchScope.showsPlaylists, !searchResults.playlists.isEmpty {
-            Section("歌单 · \(searchResults.playlists.count)") {
-                ForEach(searchResults.playlists) { playlist in
-                    NavigationLink(value: playlist) {
-                        PlaylistRow(
-                            playlist: playlist,
-                            artworkURL: client.coverURL(
-                                coverArt: playlist.coverArt,
-                                size: 180
-                            )
-                        )
-                    }
-                }
-            }
+        .task(id: artistsLoadRevision) {
+            await loadArtists(using: client)
         }
     }
 
-    private func libraryErrorBanner(message: String) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: "wifi.exclamationmark")
-                .foregroundStyle(.orange)
-            Text(message)
-                .font(.footnote)
-                .lineLimit(2)
-            Spacer(minLength: 8)
-            Button("重试") {
-                Task { await session.refreshLibrary() }
+    private func revealIndexRailTemporarily() {
+        if !isIndexRailVisible {
+            withAnimation(.easeOut(duration: 0.16)) {
+                isIndexRailVisible = true
             }
-            .font(.footnote.weight(.semibold))
-            Button {
-                session.dismissLibraryError()
-            } label: {
-                Image(systemName: "xmark")
-            }
-            .accessibilityLabel("关闭错误提示")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.regularMaterial)
-        .overlay(alignment: .bottom) { Divider() }
+        scheduleIndexRailHide()
     }
 
-    private var normalizedSearchQuery: String {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var searchRequest: LibrarySearchRequest {
-        LibrarySearchRequest(
-            query: normalizedSearchQuery,
-            revision: searchRevision
-        )
-    }
-
-    private var hasVisibleSearchResults: Bool {
-        scopeCount(for: searchScope) > 0
-    }
-
-    private func scopeCount(for scope: LibrarySearchScope) -> Int {
-        switch scope {
-        case .all:
-            searchResults.songs.count
-                + searchResults.albums.count
-                + searchResults.artists.count
-                + searchResults.playlists.count
-        case .songs:
-            searchResults.songs.count
-        case .albums:
-            searchResults.albums.count
-        case .artists:
-            searchResults.artists.count
-        case .playlists:
-            searchResults.playlists.count
+    private func scheduleIndexRailHide() {
+        indexRailHideTask?.cancel()
+        indexRailHideTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(1400))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, activeScrubLetter == nil else { return }
+            withAnimation(.easeOut(duration: 0.3)) {
+                isIndexRailVisible = false
+            }
         }
     }
 
-    private func searchIfNeeded(using client: SubsonicClient, force: Bool = false) async {
-        guard !Task.isCancelled else { return }
-        let request = searchRequest
-        // Returning from a result's detail should preserve the pages already loaded.
-        if !force, completedSearchRequest == request { return }
-        pageTask?.cancel()
-        pageTask = nil
-        isLoadingMore = false
-        pageErrorMessage = nil
-        let revision = UUID()
-        searchLoadRevision = revision
-        let query = normalizedSearchQuery
-        guard !query.isEmpty else {
-            completedSearchRequest = nil
-            activeSearchQuery = ""
-            searchResults = SubsonicSearchResults()
-            searchErrorMessage = nil
-            isSearching = false
-            searchScope = .all
+    private func loadArtists(using client: SubsonicClient, force: Bool = false) async {
+        if !force, !artists.isEmpty { return }
+        if !force, !session.cachedArtists.isEmpty {
+            artists = session.cachedArtists
             return
         }
-
-        if activeSearchQuery != query { searchResults = SubsonicSearchResults() }
-        activeSearchQuery = query
-        isSearching = true
-        searchErrorMessage = nil
-        defer { if searchLoadRevision == revision { isSearching = false } }
+        isLoadingArtists = true
+        artistsError = nil
+        defer { isLoadingArtists = false }
         do {
-            try await Task.sleep(for: .milliseconds(300))
-            let results = try await client.search(query: query)
-            try Task.checkCancellation()
-            guard searchLoadRevision == revision, normalizedSearchQuery == query else { return }
-            searchResults = results
-            completedSearchRequest = request
+            artists = try await client.artists()
         } catch is CancellationError {
             return
         } catch {
-            guard searchLoadRevision == revision, normalizedSearchQuery == query else { return }
-            searchResults = SubsonicSearchResults()
-            completedSearchRequest = nil
-            searchErrorMessage = error.localizedDescription
+            artistsError = error.localizedDescription
         }
     }
+}
 
-    private func loadMoreSearchResults(using client: SubsonicClient) {
-        guard !isLoadingMore, !isSearching, searchResults.hasMore else { return }
-        let revision = searchLoadRevision
-        let query = normalizedSearchQuery
-        let previous = searchResults
-        isLoadingMore = true
-        pageErrorMessage = nil
-        pageTask = Task {
-            defer {
-                if searchLoadRevision == revision {
-                    isLoadingMore = false
-                    pageTask = nil
+/// Auto-hiding floating glass A–Z quick-scroll rail on the right edge.
+/// Stays invisible while reading so list cards remain symmetrical, then glides in
+/// while scrolling or when touching the right edge.
+private struct ArtistSectionIndexRail: View {
+    let letters: [String]
+    let activeLetter: String?
+    let isVisible: Bool
+    let onSelect: (String) -> Void
+    let onEnd: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0.5) {
+            ForEach(letters, id: \.self) { letter in
+                Text(letter)
+                    .font(.system(size: 9.5, weight: activeLetter == letter ? .heavy : .semibold))
+                    .foregroundStyle(
+                        activeLetter == letter
+                            ? Color.white
+                            : Color.primary.opacity(0.75)
+                    )
+                    .frame(width: 17, height: 14)
+                    .background {
+                        if activeLetter == letter {
+                            Circle().fill(Color.accentColor)
+                        }
+                    }
+            }
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 2)
+        .background {
+            Capsule(style: .continuous)
+                .fill(.ultraThinMaterial)
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
                 }
-            }
-            do {
-                let results = try await client.search(query: query, after: previous)
-                try Task.checkCancellation()
-                guard searchLoadRevision == revision, normalizedSearchQuery == query else { return }
-                searchResults = results
-            } catch is CancellationError {
-                return
-            } catch {
-                guard searchLoadRevision == revision, normalizedSearchQuery == query else { return }
-                pageErrorMessage = "更多结果加载失败：\(error.localizedDescription)"
+                .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
+        }
+        .opacity(isVisible ? 1 : 0.001)
+        .scaleEffect(x: isVisible ? 1 : 0.88, y: 1, anchor: .trailing)
+        .contentShape(Rectangle())
+        .overlay {
+            GeometryReader { proxy in
+                Color.clear
+                    .frame(width: 24)
+                    .frame(maxHeight: .infinity, alignment: .trailing)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture(minimumDistance: 0)
+                            .onChanged { value in
+                                guard !letters.isEmpty else { return }
+                                let height = max(proxy.size.height, 1)
+                                let fraction = min(max(value.location.y / height, 0), 0.9999)
+                                let index = Int(fraction * CGFloat(letters.count))
+                                if letters.indices.contains(index) {
+                                    onSelect(letters[index])
+                                }
+                            }
+                            .onEnded { _ in
+                                onEnd()
+                            }
+                    )
             }
         }
-    }
-
-    private func playSearchResult(
-        at index: Int,
-        using client: SubsonicClient
-    ) {
-        guard searchResults.songs.indices.contains(index) else { return }
-        let queue = searchResults.songs.map { client.makeNowPlayingSong(from: $0) }
-        player.load(queue: queue, startingAt: index)
-        playerPresentation.wrappedValue = true
-    }
-
-    private func toggleFavorite(
-        _ song: SubsonicSong,
-        using client: SubsonicClient
-    ) {
-        Task {
-            _ = await favorites.toggle(song: song, using: client)
-        }
+        .accessibilityHidden(true)
     }
 }
 
-private enum LibrarySearchScope: String, CaseIterable, Hashable, Identifiable {
-    case all
-    case songs
-    case albums
-    case artists
-    case playlists
+private struct AlbumGridCard: View {
+    let album: SubsonicAlbum
+    let artworkURL: URL?
+    let client: SubsonicClient
 
-    var id: String { rawValue }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { proxy in
+                LibraryArtwork(url: artworkURL, size: proxy.size.width)
+                    .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
+            }
+            .aspectRatio(1, contentMode: .fit)
 
-    var title: String {
-        switch self {
-        case .all:
-            "全部"
-        case .songs:
-            "歌曲"
-        case .albums:
-            "专辑"
-        case .artists:
-            "艺术家"
-        case .playlists:
-            "歌单"
+            Text(album.title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Text(subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
+        .modifier(AlbumQuickActionsModifier(album: album, client: client))
     }
 
-    var showsSongs: Bool { self == .all || self == .songs }
-    var showsAlbums: Bool { self == .all || self == .albums }
-    var showsArtists: Bool { self == .all || self == .artists }
-    var showsPlaylists: Bool { self == .all || self == .playlists }
-}
-
-private struct LibrarySearchRequest: Hashable {
-    let query: String
-    let revision: Int
+    private var subtitle: String {
+        let artist = album.artist.isEmpty ? "未知音乐人" : album.artist
+        if let year = album.year {
+            return "\(artist) · \(year)"
+        }
+        return artist
+    }
 }
 
 struct AlbumRow: View {
@@ -565,23 +569,36 @@ struct ArtistRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 27)
-                .fill(.quaternary)
-                .frame(width: 54, height: 54)
+            Circle()
+                .fill(monogramColor.opacity(0.18))
+                .frame(width: 44, height: 44)
                 .overlay {
-                    Image(systemName: "person.fill")
-                        .foregroundStyle(.secondary)
+                    Text(monogramText)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(monogramColor)
                 }
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(artist.name)
                     .font(.body)
-                    .lineLimit(2)
+                    .lineLimit(1)
                 Text("\(artist.albumCount) 张专辑")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityHint("打开艺术家")
+        .accessibilityHint("打开音乐人")
+    }
+
+    private var monogramText: String {
+        let trimmed = artist.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first else { return "?" }
+        return String(first).uppercased()
+    }
+
+    private var monogramColor: Color {
+        let palette: [Color] = [.blue, .indigo, .purple, .pink, .teal, .orange, .cyan]
+        let hash = abs(artist.name.hashValue)
+        return palette[hash % palette.count]
     }
 }

@@ -451,6 +451,7 @@ struct SmartSongListView: View {
     @Environment(ListeningHistoryStore.self) private var history
     @Environment(PlayerStore.self) private var player
     @Environment(\.playerPresentation) private var playerPresentation
+    @Environment(\.bottomBarClearance) private var bottomBarClearance
 
     private var items: [ListeningHistoryItem] {
         switch kind {
@@ -494,6 +495,8 @@ struct SmartSongListView: View {
                 }
             }
         }
+        .listStyle(.insetGrouped)
+        .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .navigationTitle(kind.title)
         .navigationBarTitleDisplayMode(.inline)
     }

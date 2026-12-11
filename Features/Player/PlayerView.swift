@@ -1,14 +1,30 @@
 import SwiftUI
 
+private enum PlayerDisplayMode: Equatable {
+    case lyrics
+    case coverFocus
+}
+
 struct PlayerView: View {
-    let namespace: Namespace.ID
+    var safeAreaInsets: EdgeInsets = EdgeInsets()
+    var contentTopShift: CGFloat = 0
+    var contentOpacity: Double = 1
+    var contentScale: CGFloat = 1
+    var onDismiss: (() -> Void)?
     var onOpenAlbum: ((SubsonicAlbum) -> Void)?
+    var onOpenArtist: ((SubsonicArtist) -> Void)?
     @Environment(AppSettings.self) private var settings
     @Environment(PlayerStore.self) private var player
     @Environment(NavidromeSession.self) private var session
     @Environment(FavoritesStore.self) private var favorites
+    @Environment(SleepTimerController.self) private var sleepTimer
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var coverMorphNamespace
+    @State private var displayMode: PlayerDisplayMode = .lyrics
+    @State private var coverIdleSecondsRemaining = 8
+    @State private var coverIdleTask: Task<Void, Never>?
     @State private var lyricsStore: NaviLyricsStore?
     @State private var highlightedLyricID: LyricLine.ID?
     @State private var lyricsReloadRevision = 0
@@ -16,6 +32,8 @@ struct PlayerView: View {
     @State private var showQueue = false
     @State private var showMoreActions = false
     @State private var showSongInsight = false
+    @State private var showLyricsPicker = false
+    @State private var showSleepTimer = false
     @State private var showDiagnosticReport = false
     @State private var capturedDiagnosticSnapshot: PlaybackDiagnosticsLog.LivePlaybackSnapshot?
     @State private var showPlaylistPicker = false
@@ -25,21 +43,105 @@ struct PlayerView: View {
     @State private var modeHapticTrigger = 0
     @State private var scrubReleaseHapticTrigger = 0
 
+    private static let coverAutoReturnSeconds = 8
+
     init(
-        namespace: Namespace.ID,
-        onOpenAlbum: ((SubsonicAlbum) -> Void)? = nil
+        safeAreaInsets: EdgeInsets = EdgeInsets(),
+        contentTopShift: CGFloat = 0,
+        contentOpacity: Double = 1,
+        contentScale: CGFloat = 1,
+        onDismiss: (() -> Void)? = nil,
+        onOpenAlbum: ((SubsonicAlbum) -> Void)? = nil,
+        onOpenArtist: ((SubsonicArtist) -> Void)? = nil
     ) {
-        self.namespace = namespace
+        self.safeAreaInsets = safeAreaInsets
+        self.contentTopShift = contentTopShift
+        self.contentOpacity = contentOpacity
+        self.contentScale = contentScale
+        self.onDismiss = onDismiss
         self.onOpenAlbum = onOpenAlbum
+        self.onOpenArtist = onOpenArtist
     }
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack {
-                playerBackground
+        ZStack(alignment: .top) {
+            playerBackground
+
+            GeometryReader { proxy in
                 VStack(spacing: 0) {
-                    songInfo
-                    lyricsArea
+                    if displayMode == .coverFocus, let song = player.currentSong {
+                        PlayerCoverFocusView(
+                            song: song,
+                            namespace: coverMorphNamespace,
+                            artworkMatchID: "player-cover-morph",
+                            isFavorite: isCurrentSongFavorite,
+                            isFavoriteUpdating: favorites.isUpdating(songID: song.id),
+                            hasLyrics: !(lyricsStore?.lyrics.isEmpty ?? true),
+                            activeLyricLine: activeLyricLine,
+                            nextLyricLine: nextLyricLineAfterActive,
+                            idleSecondsRemaining: coverIdleSecondsRemaining,
+                            sleepTimerBadge: sleepTimer.badgeText,
+                            canOpenArtist: !song.artist.isEmpty && onOpenArtist != nil,
+                            canOpenAlbum: matchingAlbumForCurrentSong != nil && onOpenAlbum != nil,
+                            canPickOnlineLyrics: !session.isDemoMode && lyricsStore != nil,
+                            lyricsExcerpt: currentLyricsExcerpt,
+                            accountKey: session.client.map { NaviLyricsStore.accountCacheKey(for: $0) } ?? "",
+                            legacyAccountKey: session.client.map { NaviLyricsStore.legacyAccountCacheKey(for: $0) },
+                            onReturnToLyrics: {
+                                switchDisplayMode(to: .lyrics)
+                            },
+                            onToggleFavorite: {
+                                favoriteHapticTrigger &+= 1
+                                toggleCurrentSongFavorite(song)
+                            },
+                            onOpenArtist: {
+                                openCurrentSongArtist()
+                            },
+                            onOpenAlbum: {
+                                if let album = matchingAlbumForCurrentSong {
+                                    onOpenAlbum?(album)
+                                }
+                            },
+                            onOpenAIInsight: {
+                                showSongInsight = true
+                            },
+                            onOpenLyricsPicker: {
+                                showLyricsPicker = true
+                            },
+                            onOpenSleepTimer: {
+                                showSleepTimer = true
+                            },
+                            onOpenQueue: {
+                                showQueue = true
+                            },
+                            onAddToPlaylist: {
+                                showPlaylistPicker = true
+                            },
+                            onOpenMoreActions: {
+                                showMoreActions = true
+                            },
+                            onUserInteraction: {
+                                resetCoverIdleTimer()
+                            }
+                        )
+                    } else {
+                        songInfo
+                        if sleepTimer.isActive, let badge = sleepTimer.badgeText {
+                            Button {
+                                showSleepTimer = true
+                            } label: {
+                                Label("睡眠定时 \(badge)", systemImage: "moon.zzz.fill")
+                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(.purple)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Color.purple.opacity(0.18), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.bottom, 4)
+                        }
+                        lyricsArea
+                    }
                     controls
                 }
                 // Timed lyrics are assembled from many attributed runs
@@ -48,16 +150,50 @@ struct PlayerView: View {
                     width: max(proxy.size.width - 32, 1),
                     height: proxy.size.height
                 )
+                .frame(width: proxy.size.width, height: proxy.size.height)
+                .clipped()
+                .onChange(
+                    of: player.currentSong?.id,
+                    initial: true
+                ) { _, _ in
+                    highlightedLyricID = nil
+                    switchDisplayMode(to: .lyrics, animated: false)
+                }
+                .onChange(of: hasAnySheetPresented) { _, presented in
+                    if presented {
+                        coverIdleTask?.cancel()
+                    } else if displayMode == .coverFocus {
+                        resetCoverIdleTimer()
+                    }
+                }
+                .onDisappear {
+                    coverIdleTask?.cancel()
+                }
             }
-            .frame(width: proxy.size.width, height: proxy.size.height)
-            .clipped()
-            .onChange(
-                of: player.currentSong?.id,
-                initial: true
-            ) { _, _ in
-                highlightedLyricID = nil
+            .padding(.top, safeAreaInsets.top)
+            .padding(.bottom, safeAreaInsets.bottom)
+            .padding(.leading, safeAreaInsets.leading)
+            .padding(.trailing, safeAreaInsets.trailing)
+            .overlay(alignment: .top) {
+                Button {
+                    onDismiss?()
+                } label: {
+                    Capsule()
+                        .fill(.white.opacity(0.68))
+                        .frame(width: 38, height: 5)
+                        .padding(.top, safeAreaInsets.top + 8)
+                        .padding(.bottom, 10)
+                        .padding(.horizontal, 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("收起播放器")
             }
+            .offset(y: -contentTopShift)
+            .scaleEffect(contentScale, anchor: .top)
+            .opacity(contentOpacity)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .environment(
             \.effectiveLyricsRefreshRate,
             settings.lyricsHighFrameRateEnabled ? .standard : .efficient
@@ -138,13 +274,27 @@ struct PlayerView: View {
                 PlayerMoreActionsSheet(
                     song: song,
                     lyricsHeader: lyricsMenuHeader,
+                    isCoverFocusMode: displayMode == .coverFocus,
+                    sleepTimerBadge: sleepTimer.badgeText,
+                    canOpenArtist: !song.artist.isEmpty && onOpenArtist != nil,
                     canOpenAlbum: matchingAlbumForCurrentSong != nil && onOpenAlbum != nil,
                     canOpenQueue: !player.queue.isEmpty,
-                    canFetchOnlineLyrics: !session.isDemoMode,
-                    isFetchingOnlineLyrics: lyricsStore?.isFetchingOnlineLyrics == true,
+                    canPickOnlineLyrics: !session.isDemoMode && lyricsStore != nil,
+                    isUserSelectedOverride: lyricsStore?.isUserSelectedOverride == true,
                     hasLyrics: !(lyricsStore?.lyrics.isEmpty ?? true),
                     isTranslatingWithAI: lyricsStore?.isTranslatingWithAI == true,
                     canExportLRC: !(lyricsStore?.exportableLRC?.isEmpty ?? true),
+                    onToggleDisplayMode: {
+                        showMoreActions = false
+                        switchDisplayMode(to: displayMode == .coverFocus ? .lyrics : .coverFocus)
+                    },
+                    onShowSleepTimer: {
+                        showMoreActions = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            showSleepTimer = true
+                        }
+                    },
                     onShowSongInsight: {
                         showMoreActions = false
                         Task { @MainActor in
@@ -158,6 +308,10 @@ struct PlayerView: View {
                             try? await Task.sleep(for: .milliseconds(260))
                             showPlaylistPicker = true
                         }
+                    },
+                    onOpenArtist: {
+                        showMoreActions = false
+                        openCurrentSongArtist()
                     },
                     onOpenAlbum: {
                         showMoreActions = false
@@ -176,9 +330,12 @@ struct PlayerView: View {
                         showMoreActions = false
                         translateLyricsWithAIManually()
                     },
-                    onFetchOnlineLyrics: {
+                    onPickOnlineLyrics: {
                         showMoreActions = false
-                        fetchOnlineLyricsManually()
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            showLyricsPicker = true
+                        }
                     },
                     onExportLRC: {
                         showMoreActions = false
@@ -187,9 +344,13 @@ struct PlayerView: View {
                             exportCurrentLRC(for: song)
                         }
                     },
-                    onReloadServerLyrics: {
+                    onRestoreOrReloadServerLyrics: {
                         showMoreActions = false
-                        lyricsReloadRevision &+= 1
+                        if lyricsStore?.isUserSelectedOverride == true {
+                            restoreServerLyricsManually()
+                        } else {
+                            lyricsReloadRevision &+= 1
+                        }
                     },
                     onReportIssue: {
                         capturedDiagnosticSnapshot = makeCurrentDiagnosticSnapshot()
@@ -201,6 +362,28 @@ struct PlayerView: View {
                     }
                 )
             }
+        }
+        .sheet(isPresented: $showLyricsPicker) {
+            if let song = player.currentSong, let lyricsStore {
+                LyricsCandidatePickerSheet(
+                    song: song,
+                    lyricsStore: lyricsStore,
+                    onApplied: {
+                        updateHighlight(at: player.estimatedProgress())
+                        triggerAutoTranslationIfNeeded(for: song, in: lyricsStore)
+                        if displayMode == .coverFocus {
+                            switchDisplayMode(to: .lyrics)
+                        }
+                    },
+                    onRestored: {
+                        updateHighlight(at: player.estimatedProgress())
+                        triggerAutoTranslationIfNeeded(for: song, in: lyricsStore)
+                    }
+                )
+            }
+        }
+        .sheet(isPresented: $showSleepTimer) {
+            SleepTimerSheet()
         }
         .sheet(isPresented: $showDiagnosticReport) {
             DiagnosticReportSheet(snapshot: capturedDiagnosticSnapshot)
@@ -228,28 +411,38 @@ struct PlayerView: View {
 
     private var songInfo: some View {
         HStack(spacing: 10) {
-            LibraryArtwork(
-                url: player.currentSong?.artworkURL,
-                size: 50
-            )
-            .matchedGeometryEffect(
-                id: NowPlayingAnimation.artworkID,
-                in: namespace
-            )
+            Button {
+                switchDisplayMode(to: .coverFocus)
+            } label: {
+                HStack(spacing: 10) {
+                    LibraryArtwork(
+                        url: player.currentSong?.artworkURL,
+                        size: 50
+                    )
+                    .matchedGeometryEffect(
+                        id: "player-cover-morph",
+                        in: coverMorphNamespace
+                    )
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(player.currentSong?.title ?? "未在播放")
-                    .font(.title3.bold())
-                    .lineLimit(2)
-                    .minimumScaleFactor(0.88)
-                Text(songSubtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.9)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(player.currentSong?.title ?? "未在播放")
+                            .font(.title3.bold())
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .minimumScaleFactor(0.88)
+                        Text(songSubtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.9)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .contentShape(.rect)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .buttonStyle(.plain)
             .layoutPriority(1)
+            .accessibilityHint("点按放大封面并查看歌曲信息与 AI 标签")
 
             HStack(spacing: 0) {
                 if let song = player.currentSong, session.client != nil {
@@ -605,6 +798,121 @@ struct PlayerView: View {
         updateHighlight(at: player.estimatedProgress())
         store.prefetch(for: player.nextSong)
         triggerAutoTranslationIfNeeded(for: song, in: store)
+        // Instrumental or no-lyrics songs automatically rest in Cover Focus Mode
+        // instead of leaving an empty "no lyrics" void on screen.
+        if store.lyrics.isEmpty {
+            switchDisplayMode(to: .coverFocus)
+        } else if displayMode == .coverFocus {
+            resetCoverIdleTimer()
+        }
+    }
+
+    private var hasAnySheetPresented: Bool {
+        showQueue || showMoreActions || showSongInsight || showLyricsPicker
+            || showSleepTimer || showDiagnosticReport || showPlaylistPicker
+    }
+
+    private var currentLyricsExcerpt: String? {
+        let excerpt = (lyricsStore?.lyrics ?? [])
+            .map(\.text)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .prefix(20)
+            .joined(separator: "\n")
+        return excerpt.isEmpty ? nil : excerpt
+    }
+
+    private var activeLyricLine: LyricLine? {
+        guard let lines = lyricsStore?.lyrics, !lines.isEmpty else { return nil }
+        if let highlightedLyricID,
+           let matched = lines.first(where: { $0.id == highlightedLyricID }) {
+            return matched
+        }
+        return lines.first
+    }
+
+    private var nextLyricLineAfterActive: LyricLine? {
+        guard let lines = lyricsStore?.lyrics, !lines.isEmpty else { return nil }
+        guard let active = activeLyricLine,
+              let index = lines.firstIndex(where: { $0.id == active.id }),
+              lines.indices.contains(index + 1) else {
+            return nil
+        }
+        return lines[index + 1]
+    }
+
+    private func switchDisplayMode(to mode: PlayerDisplayMode, animated: Bool = true) {
+        let animation: Animation? = (animated && !reduceMotion)
+            ? .spring(response: 0.42, dampingFraction: 0.86)
+            : nil
+        withAnimation(animation) {
+            displayMode = mode
+        }
+        if mode == .coverFocus {
+            resetCoverIdleTimer()
+        } else {
+            coverIdleTask?.cancel()
+            coverIdleTask = nil
+        }
+    }
+
+    private func resetCoverIdleTimer() {
+        coverIdleTask?.cancel()
+        coverIdleTask = nil
+        guard displayMode == .coverFocus,
+              !(lyricsStore?.lyrics.isEmpty ?? true),
+              !hasAnySheetPresented else {
+            coverIdleSecondsRemaining = 0
+            return
+        }
+        coverIdleSecondsRemaining = Self.coverAutoReturnSeconds
+        coverIdleTask = Task { @MainActor in
+            while coverIdleSecondsRemaining > 0 {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled,
+                      displayMode == .coverFocus,
+                      !(lyricsStore?.lyrics.isEmpty ?? true),
+                      !hasAnySheetPresented else {
+                    return
+                }
+                coverIdleSecondsRemaining -= 1
+            }
+            if displayMode == .coverFocus,
+               !(lyricsStore?.lyrics.isEmpty ?? true),
+               !hasAnySheetPresented {
+                switchDisplayMode(to: .lyrics)
+            }
+        }
+    }
+
+    private func openCurrentSongArtist() {
+        guard let artistName = player.currentSong?.artist,
+              !artistName.isEmpty,
+              let onOpenArtist else {
+            return
+        }
+        Task {
+            if let resolved = await session.resolveArtist(named: artistName) {
+                onOpenArtist(resolved)
+            }
+        }
+    }
+
+    private func restoreServerLyricsManually() {
+        guard let song = player.currentSong,
+              let store = lyricsStore else {
+            return
+        }
+        let songID = song.id
+        Task {
+            await store.restoreServerLyrics(for: song)
+            guard player.currentSong?.id == songID else { return }
+            updateHighlight(at: player.estimatedProgress())
+            triggerAutoTranslationIfNeeded(for: song, in: store)
+        }
     }
 
     private func prefetchNextLyrics() {
@@ -764,7 +1072,7 @@ private struct PlayerProgressSection: View {
                     .lineLimit(1)
                     .fixedSize()
                 Spacer(minLength: 8)
-                if let badge = player.currentSong?.audioQualityBadge {
+                if let badge = player.activeAudioQualityBadge {
                     HStack(spacing: 4) {
                         if badge.isLossless {
                             Image(systemName: "waveform")
@@ -1256,21 +1564,27 @@ private struct IdentifiableURL: Identifiable {
 private struct PlayerMoreActionsSheet: View {
     let song: NowPlayingSong
     let lyricsHeader: String
+    let isCoverFocusMode: Bool
+    let sleepTimerBadge: String?
+    let canOpenArtist: Bool
     let canOpenAlbum: Bool
     let canOpenQueue: Bool
-    let canFetchOnlineLyrics: Bool
-    let isFetchingOnlineLyrics: Bool
+    let canPickOnlineLyrics: Bool
+    let isUserSelectedOverride: Bool
     let hasLyrics: Bool
     let isTranslatingWithAI: Bool
     let canExportLRC: Bool
+    let onToggleDisplayMode: () -> Void
+    let onShowSleepTimer: () -> Void
     let onShowSongInsight: () -> Void
     let onAddToPlaylist: () -> Void
+    let onOpenArtist: () -> Void
     let onOpenAlbum: () -> Void
     let onOpenQueue: () -> Void
     let onTranslateWithAI: () -> Void
-    let onFetchOnlineLyrics: () -> Void
+    let onPickOnlineLyrics: () -> Void
     let onExportLRC: () -> Void
-    let onReloadServerLyrics: () -> Void
+    let onRestoreOrReloadServerLyrics: () -> Void
     let onReportIssue: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -1297,12 +1611,37 @@ private struct PlayerMoreActionsSheet: View {
                 }
 
                 Section {
+                    Button(action: onToggleDisplayMode) {
+                        Label(
+                            isCoverFocusMode ? "切换回全屏歌词模式" : "切换为封面聚焦模式",
+                            systemImage: isCoverFocusMode ? "quote.bubble" : "photo"
+                        )
+                    }
+
+                    Button(action: onShowSleepTimer) {
+                        HStack {
+                            Label("睡眠定时", systemImage: "moon.zzz.fill")
+                            Spacer()
+                            if let sleepTimerBadge {
+                                Text(sleepTimerBadge)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.purple)
+                            }
+                        }
+                    }
+
                     Button(action: onShowSongInsight) {
                         Label("AI 歌曲赏析", systemImage: "sparkles")
                     }
 
                     Button(action: onAddToPlaylist) {
                         Label("加入播放列表", systemImage: "text.badge.plus")
+                    }
+
+                    if canOpenArtist {
+                        Button(action: onOpenArtist) {
+                            Label("查看音乐人", systemImage: "person.fill")
+                        }
                     }
 
                     if canOpenAlbum {
@@ -1318,6 +1657,12 @@ private struct PlayerMoreActionsSheet: View {
                 }
 
                 Section(lyricsHeader) {
+                    if canPickOnlineLyrics {
+                        Button(action: onPickOnlineLyrics) {
+                            Label("挑选在线歌词版本 (LRCLIB)", systemImage: "globe")
+                        }
+                    }
+
                     if hasLyrics {
                         Button(action: onTranslateWithAI) {
                             Label(
@@ -1330,26 +1675,20 @@ private struct PlayerMoreActionsSheet: View {
                         .disabled(isTranslatingWithAI)
                     }
 
-                    if canFetchOnlineLyrics {
-                        Button(action: onFetchOnlineLyrics) {
-                            Label(
-                                isFetchingOnlineLyrics
-                                    ? "正在获取网络歌词…"
-                                    : "获取网络歌词 (LRCLIB)",
-                                systemImage: "globe"
-                            )
-                        }
-                        .disabled(isFetchingOnlineLyrics)
-                    }
-
                     if canExportLRC {
                         Button(action: onExportLRC) {
                             Label("导出 .lrc 歌词", systemImage: "square.and.arrow.up")
                         }
                     }
 
-                    Button(action: onReloadServerLyrics) {
-                        Label("重新加载服务器歌词", systemImage: "arrow.clockwise")
+                    Button(
+                        role: isUserSelectedOverride ? .destructive : nil,
+                        action: onRestoreOrReloadServerLyrics
+                    ) {
+                        Label(
+                            isUserSelectedOverride ? "恢复服务器原歌词" : "重新加载服务器歌词",
+                            systemImage: "arrow.clockwise"
+                        )
                     }
                 }
 
@@ -1368,7 +1707,7 @@ private struct PlayerMoreActionsSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
     }
 }
