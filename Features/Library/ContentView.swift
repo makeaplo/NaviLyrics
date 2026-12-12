@@ -97,6 +97,7 @@ struct ContentView: View {
     @State private var indexRailHideTask: Task<Void, Never>?
     @State private var scrubHapticTrigger = 0
     @State private var showSettings = false
+    @State private var flaggingTrack: FlaggableTrack?
     @State private var albumsFeatherProgress: Double = 0
     @State private var artistsFeatherProgress: Double = 0
     @State private var songsFeatherProgress: Double = 0
@@ -142,6 +143,9 @@ struct ContentView: View {
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showSettings) {
             SettingsView()
+        }
+        .sheet(item: $flaggingTrack) { track in
+            TrackIssueFlagSheet(track: track, screen: "library_songs")
         }
     }
 
@@ -336,6 +340,8 @@ struct ContentView: View {
         .refreshable {
             await session.refreshLibrary()
             await favorites.refresh(using: client)
+            allSongs = []
+            allSongsLoadRevision &+= 1
         }
     }
 
@@ -490,6 +496,12 @@ struct ContentView: View {
                                             starred ? "取消收藏" : "收藏歌曲",
                                             systemImage: starred ? "heart.slash" : "heart"
                                         )
+                                    }
+                                    Divider()
+                                    Button {
+                                        flaggingTrack = FlaggableTrack(song: song, client: client)
+                                    } label: {
+                                        Label("标记异常歌曲", systemImage: "flag")
                                     }
                                 }
                             }

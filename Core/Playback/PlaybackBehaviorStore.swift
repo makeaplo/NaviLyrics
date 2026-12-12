@@ -122,6 +122,87 @@ final class PlaybackBehaviorStore {
         save(behavior)
     }
 
+    @discardableResult
+    func mergeAlternateAccount(from alternateKey: String, into primaryAccountKey: String) -> Int {
+        let sourceKey = Self.normalizedServerURL(alternateKey)
+        let targetKey = Self.normalizedServerURL(primaryAccountKey)
+        guard !sourceKey.isEmpty, !targetKey.isEmpty, sourceKey != targetKey else { return 0 }
+
+        var persisted = persistedBehavior()
+        guard let sourceItems = persisted.entriesByServer[sourceKey], !sourceItems.isEmpty else {
+            return 0
+        }
+        let targetItems = persisted.entriesByServer[targetKey] ?? []
+        let merged = Self.mergeSummaries(primary: targetItems, incoming: sourceItems)
+        persisted.entriesByServer[targetKey] = merged
+        persisted.entriesByServer.removeValue(forKey: sourceKey)
+        save(persisted)
+        if activeServerURL == targetKey {
+            items = merged
+            sortAndTrim()
+        }
+        return sourceItems.count
+    }
+
+    @discardableResult
+    func mergeAllOtherAccountsIntoActive() -> Int {
+        guard !activeServerURL.isEmpty else { return 0 }
+        var persisted = persistedBehavior()
+        let otherKeys = persisted.entriesByServer.keys.filter { $0 != activeServerURL }
+        guard !otherKeys.isEmpty else { return 0 }
+
+        var merged = persisted.entriesByServer[activeServerURL] ?? []
+        var recovered = 0
+        for key in otherKeys {
+            if let bucket = persisted.entriesByServer[key], !bucket.isEmpty {
+                recovered += bucket.count
+                merged = Self.mergeSummaries(primary: merged, incoming: bucket)
+            }
+            persisted.entriesByServer.removeValue(forKey: key)
+        }
+        persisted.entriesByServer[activeServerURL] = merged
+        save(persisted)
+        items = merged
+        sortAndTrim()
+        return recovered
+    }
+
+    private static func mergeSummaries(
+        primary: [PlaybackBehaviorSummary],
+        incoming: [PlaybackBehaviorSummary]
+    ) -> [PlaybackBehaviorSummary] {
+        var byID = Dictionary(uniqueKeysWithValues: primary.map { ($0.id, $0) })
+        for item in incoming {
+            if var existing = byID[item.id] {
+                existing.playCount += item.playCount
+                existing.completionCount += item.completionCount
+                existing.skipCount += item.skipCount
+                existing.lastPlayedAt = [existing.lastPlayedAt, item.lastPlayedAt].compactMap { $0 }.max()
+                existing.lastCompletedAt = [existing.lastCompletedAt, item.lastCompletedAt].compactMap { $0 }.max()
+                existing.lastSkippedAt = [existing.lastSkippedAt, item.lastSkippedAt].compactMap { $0 }.max()
+                if item.lastActivityAt > existing.lastActivityAt {
+                    existing.title = item.title
+                    existing.artist = item.artist
+                    existing.album = item.album
+                    if item.duration > 0 { existing.duration = item.duration }
+                    if let art = item.artworkIdentifier { existing.artworkIdentifier = art }
+                }
+                byID[item.id] = existing
+            } else {
+                byID[item.id] = item
+            }
+        }
+        var combined = Array(byID.values)
+        combined.sort {
+            if $0.lastActivityAt != $1.lastActivityAt { return $0.lastActivityAt > $1.lastActivityAt }
+            return $0.id < $1.id
+        }
+        if combined.count > maximumStoredItems {
+            combined = Array(combined.prefix(maximumStoredItems))
+        }
+        return combined
+    }
+
     private func sortAndTrim() {
         items.sort {
             if $0.lastActivityAt != $1.lastActivityAt {

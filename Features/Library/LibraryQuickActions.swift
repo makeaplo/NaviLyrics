@@ -9,6 +9,7 @@ struct SongQuickActionsModifier: ViewModifier {
     @Environment(FavoritesStore.self) private var favorites
     @Environment(\.playerPresentation) private var playerPresentation
     @State private var showPlaylistPicker = false
+    @State private var showFlagTrackIssue = false
     @State private var playlistSongs: [SubsonicSong] = []
 
     func body(content: Content) -> some View {
@@ -58,11 +59,23 @@ struct SongQuickActionsModifier: ViewModifier {
                         systemImage: isFavorite ? "heart.slash" : "heart"
                     )
                 }
+
+                Button {
+                    showFlagTrackIssue = true
+                } label: {
+                    Label("标记异常歌曲", systemImage: "flag")
+                }
             }
             .sheet(isPresented: $showPlaylistPicker) {
                 PlaylistSelectionView(
                     client: client,
                     songs: playlistSongs
+                )
+            }
+            .sheet(isPresented: $showFlagTrackIssue) {
+                TrackIssueFlagSheet(
+                    track: FlaggableTrack(song: song, client: client),
+                    screen: "library_context_menu"
                 )
             }
     }
@@ -78,6 +91,7 @@ struct AlbumQuickActionsModifier: ViewModifier {
     @State private var isLoading = false
     @State private var errorMessage: String?
     @State private var showPlaylistPicker = false
+    @State private var showFlagTrackIssue = false
     @State private var playlistSongs: [SubsonicSong] = []
     @State private var operationTask: Task<Void, Never>?
 

@@ -590,9 +590,9 @@ struct HomeView: View {
         let reloadRevision = recommendationReloadRevision
         let force = force || reloadRevision != handledReloadRevision
         let account = session.activeLibraryIdentifier
-        guard account == LibraryIdentity.account(
-            serverURL: client.baseURL.absoluteString, username: client.username
-        ), recommendationCache.activeServerURL == account else { return }
+        guard session.isCurrentClient(client),
+              !account.isEmpty,
+              recommendationCache.activeServerURL == account else { return }
 
         let hasPersonalSignal = !favorites.songs.isEmpty
             || behavior.items.contains(where: \.hasPositiveSignal)

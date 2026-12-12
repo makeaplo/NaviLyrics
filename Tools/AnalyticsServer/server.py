@@ -97,10 +97,31 @@ def init_storage() -> sqlite3.Connection:
             fields_json TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS track_issues (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open',
+            resolved_at TEXT,
+            resolution_note TEXT,
+            device_id TEXT,
+            song_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            artist TEXT NOT NULL,
+            album TEXT NOT NULL,
+            suffix TEXT,
+            bit_rate INTEGER,
+            duration_seconds REAL,
+            progress_seconds REAL,
+            issue_type TEXT NOT NULL,
+            issue_label TEXT,
+            note TEXT
+        );
+
         CREATE INDEX IF NOT EXISTS idx_ui_events_name ON ui_events(name);
         CREATE INDEX IF NOT EXISTS idx_sessions_started ON listening_sessions(started_at);
         CREATE INDEX IF NOT EXISTS idx_sessions_hour ON listening_sessions(hour_of_day);
         CREATE INDEX IF NOT EXISTS idx_diag_category ON diagnostic_logs(category, event);
+        CREATE INDEX IF NOT EXISTS idx_track_issues_status ON track_issues(status, created_at);
         """
     )
     conn.commit()
@@ -163,6 +184,10 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
         for ev in ui_events:
             if not isinstance(ev, dict):
                 continue
+            ev_id = str(ev.get("id") or "")
+            ev_ts = str(ev.get("timestamp") or sent_at)
+            ev_name = str(ev.get("name") or "")
+            ev_props = ev.get("properties") if isinstance(ev.get("properties"), dict) else {}
             cur.execute(
                 """
                 INSERT OR IGNORE INTO ui_events (
@@ -170,15 +195,53 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    str(ev.get("id") or ""),
+                    ev_id,
                     batch_id,
                     device_id,
-                    str(ev.get("timestamp") or sent_at),
-                    str(ev.get("name") or ""),
+                    ev_ts,
+                    ev_name,
                     str(ev.get("screen") or ""),
-                    json.dumps(ev.get("properties") or {}, ensure_ascii=False),
+                    json.dumps(ev_props, ensure_ascii=False),
                 ),
             )
+            if ev_name == "track_issue_flag" and ev_props.get("songID"):
+                def _to_float(val: Any) -> float | None:
+                    try:
+                        return float(val) if val not in (None, "") else None
+                    except Exception:
+                        return None
+
+                def _to_int(val: Any) -> int | None:
+                    try:
+                        return int(val) if val not in (None, "") else None
+                    except Exception:
+                        return None
+
+                cur.execute(
+                    """
+                    INSERT OR IGNORE INTO track_issues (
+                        id, created_at, status, device_id, song_id, title, artist, album,
+                        suffix, bit_rate, duration_seconds, progress_seconds,
+                        issue_type, issue_label, note
+                    ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ev_id or f"issue-{received_at}",
+                        ev_ts,
+                        device_id,
+                        str(ev_props.get("songID") or ""),
+                        str(ev_props.get("title") or ""),
+                        str(ev_props.get("artist") or ""),
+                        str(ev_props.get("album") or ""),
+                        str(ev_props.get("suffix") or "") or None,
+                        _to_int(ev_props.get("bitRate")),
+                        _to_float(ev_props.get("durationSeconds")),
+                        _to_float(ev_props.get("progressSeconds")),
+                        str(ev_props.get("issueType") or "other"),
+                        str(ev_props.get("issueLabel") or ""),
+                        str(ev_props.get("note") or ""),
+                    ),
+                )
 
         for s in sessions:
             if not isinstance(s, dict):
@@ -258,6 +321,7 @@ def build_summary() -> dict[str, Any]:
         ui_count = cur.execute("SELECT COUNT(*) FROM ui_events").fetchone()[0]
         session_count = cur.execute("SELECT COUNT(*) FROM listening_sessions").fetchone()[0]
         diag_count = cur.execute("SELECT COUNT(*) FROM diagnostic_logs").fetchone()[0]
+        open_issues = cur.execute("SELECT COUNT(*) FROM track_issues WHERE status = 'open'").fetchone()[0]
 
         top_ui = [
             {"name": row[0], "count": row[1]}
@@ -296,11 +360,75 @@ def build_summary() -> dict[str, Any]:
             "uiEvents": ui_count,
             "listeningSessions": session_count,
             "diagnosticLogs": diag_count,
+            "openTrackIssues": open_issues,
         },
         "topUIEvents": top_ui,
         "listeningByHour": hourly,
         "recentErrors": recent_errors,
     }
+
+
+def list_track_issues(status_filter: str = "open") -> dict[str, Any]:
+    with DB_LOCK:
+        cur = DB_CONN.cursor()
+        if status_filter == "all":
+            rows = cur.execute(
+                """
+                SELECT id, created_at, status, resolved_at, resolution_note, song_id,
+                       title, artist, album, suffix, bit_rate, duration_seconds,
+                       progress_seconds, issue_type, issue_label, note
+                FROM track_issues ORDER BY created_at DESC LIMIT 200
+                """
+            ).fetchall()
+        else:
+            rows = cur.execute(
+                """
+                SELECT id, created_at, status, resolved_at, resolution_note, song_id,
+                       title, artist, album, suffix, bit_rate, duration_seconds,
+                       progress_seconds, issue_type, issue_label, note
+                FROM track_issues WHERE status = ? ORDER BY created_at DESC LIMIT 200
+                """,
+                (status_filter,),
+            ).fetchall()
+
+    items = [
+        {
+            "id": r[0],
+            "createdAt": r[1],
+            "status": r[2],
+            "resolvedAt": r[3],
+            "resolutionNote": r[4],
+            "songID": r[5],
+            "title": r[6],
+            "artist": r[7],
+            "album": r[8],
+            "suffix": r[9],
+            "bitRate": r[10],
+            "durationSeconds": r[11],
+            "progressSeconds": r[12],
+            "issueType": r[13],
+            "issueLabel": r[14],
+            "note": r[15],
+        }
+        for r in rows
+    ]
+    return {"status": "ok", "filter": status_filter, "count": len(items), "issues": items}
+
+
+def resolve_track_issues(issue_ids: list[str], status: str = "resolved", note: str = "") -> dict[str, Any]:
+    now = utc_now_iso()
+    clean_status = status if status in ("resolved", "ignored", "open") else "resolved"
+    updated = 0
+    with DB_LOCK:
+        cur = DB_CONN.cursor()
+        for iid in issue_ids:
+            cur.execute(
+                "UPDATE track_issues SET status = ?, resolved_at = ?, resolution_note = ? WHERE id = ?",
+                (clean_status, now, note, str(iid)),
+            )
+            updated += cur.rowcount
+        DB_CONN.commit()
+    return {"status": "ok", "updated": updated, "newStatus": clean_status}
 
 
 class AnalyticsHandler(BaseHTTPRequestHandler):
@@ -342,11 +470,23 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             self._send_json(200, build_summary())
             return
 
+        if path == "/api/v1/issues":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            status_filter = "open"
+            if "status=all" in self.path:
+                status_filter = "all"
+            elif "status=resolved" in self.path:
+                status_filter = "resolved"
+            self._send_json(200, list_track_issues(status_filter))
+            return
+
         self._send_json(404, {"status": "error", "message": "Not Found"})
 
     def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path != "/api/v1/ingest":
+        if path not in ("/api/v1/ingest", "/api/v1/issues/resolve"):
             self._send_json(404, {"status": "error", "message": "Not Found"})
             return
 
@@ -376,7 +516,15 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            result = ingest_batch(payload)
+            if path == "/api/v1/issues/resolve":
+                ids = payload.get("ids") if isinstance(payload.get("ids"), list) else []
+                result = resolve_track_issues(
+                    [str(x) for x in ids],
+                    status=str(payload.get("status") or "resolved"),
+                    note=str(payload.get("note") or ""),
+                )
+            else:
+                result = ingest_batch(payload)
             self._send_json(200, result)
         except Exception as exc:
             self._send_json(500, {"status": "error", "message": str(exc)})

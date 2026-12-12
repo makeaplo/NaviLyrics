@@ -159,6 +159,91 @@ final class ListeningHistoryStore {
         save(history)
     }
 
+    var otherStoredAccountsItemCount: Int {
+        guard !activeServerURL.isEmpty else { return 0 }
+        let persisted = persistedHistory()
+        return persisted.entriesByServer
+            .filter { $0.key != activeServerURL }
+            .values
+            .reduce(0) { $0 + $1.count }
+    }
+
+    /// Merges history entries stored under an alternate server key (e.g. home LAN IP vs Tailscale IP)
+    /// into `primaryAccountKey`, summing play counts and keeping the latest metadata/timestamp.
+    @discardableResult
+    func mergeAlternateAccount(from alternateKey: String, into primaryAccountKey: String) -> Int {
+        let sourceKey = Self.normalizedServerURL(alternateKey)
+        let targetKey = Self.normalizedServerURL(primaryAccountKey)
+        guard !sourceKey.isEmpty, !targetKey.isEmpty, sourceKey != targetKey else { return 0 }
+
+        var persisted = persistedHistory()
+        guard let sourceItems = persisted.entriesByServer[sourceKey], !sourceItems.isEmpty else {
+            return 0
+        }
+        let targetItems = persisted.entriesByServer[targetKey] ?? []
+        let merged = Self.mergeEntries(primary: targetItems, incoming: sourceItems)
+        persisted.entriesByServer[targetKey] = merged
+        persisted.entriesByServer.removeValue(forKey: sourceKey)
+        save(persisted)
+        if activeServerURL == targetKey {
+            items = merged
+        }
+        return sourceItems.count
+    }
+
+    /// Merges all other on-device account buckets into `activeServerURL` (useful after changing
+    /// between LAN IP, Tailscale IP, or domain for the same personal Navidrome server).
+    @discardableResult
+    func mergeAllOtherAccountsIntoActive() -> Int {
+        guard !activeServerURL.isEmpty else { return 0 }
+        var persisted = persistedHistory()
+        let otherKeys = persisted.entriesByServer.keys.filter { $0 != activeServerURL }
+        guard !otherKeys.isEmpty else { return 0 }
+
+        var merged = persisted.entriesByServer[activeServerURL] ?? []
+        var recoveredCount = 0
+        for key in otherKeys {
+            if let bucket = persisted.entriesByServer[key], !bucket.isEmpty {
+                recoveredCount += bucket.count
+                merged = Self.mergeEntries(primary: merged, incoming: bucket)
+            }
+            persisted.entriesByServer.removeValue(forKey: key)
+        }
+        persisted.entriesByServer[activeServerURL] = merged
+        save(persisted)
+        items = merged
+        return recoveredCount
+    }
+
+    private static func mergeEntries(
+        primary: [ListeningHistoryItem],
+        incoming: [ListeningHistoryItem]
+    ) -> [ListeningHistoryItem] {
+        var byID = Dictionary(uniqueKeysWithValues: primary.map { ($0.id, $0) })
+        for item in incoming {
+            if var existing = byID[item.id] {
+                existing.playCount += item.playCount
+                if item.lastPlayedAt > existing.lastPlayedAt {
+                    existing.lastPlayedAt = item.lastPlayedAt
+                    existing.title = item.title
+                    existing.artist = item.artist
+                    existing.album = item.album
+                    if item.duration > 0 { existing.duration = item.duration }
+                    if let art = item.artworkIdentifier { existing.artworkIdentifier = art }
+                }
+                byID[item.id] = existing
+            } else {
+                byID[item.id] = item
+            }
+        }
+        var combined = Array(byID.values)
+        combined.sort { $0.lastPlayedAt > $1.lastPlayedAt }
+        if combined.count > maximumStoredItems {
+            combined = Array(combined.prefix(maximumStoredItems))
+        }
+        return combined
+    }
+
     private func persistedHistory() -> PersistedHistory {
         guard let data = defaults.data(forKey: storageKey),
               let history = try? JSONDecoder().decode(

@@ -97,6 +97,19 @@ struct RootView: View {
                 let libraryIdentifier = session.activeLibraryIdentifier
                 history.activate(serverURL: libraryIdentifier)
                 behavior.activate(serverURL: libraryIdentifier)
+                // Automatically merge historical records from the configured LAN URL (if any)
+                // so switching between LAN IP and Tailscale IP never orphans playback history.
+                let trimmedLocal = settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !session.isDemoMode,
+                   !trimmedLocal.isEmpty,
+                   let localNormalized = ServerAddress.normalizedURL(from: trimmedLocal) {
+                    let localKey = LibraryIdentity.account(
+                        serverURL: localNormalized.absoluteString,
+                        username: settings.username
+                    )
+                    history.mergeAlternateAccount(from: localKey, into: libraryIdentifier)
+                    behavior.mergeAlternateAccount(from: localKey, into: libraryIdentifier)
+                }
                 favorites.activate(serverURL: libraryIdentifier)
                 recommendationCache.activate(serverURL: libraryIdentifier)
                 catalog.activate(serverURL: libraryIdentifier)

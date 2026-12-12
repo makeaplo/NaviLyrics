@@ -341,8 +341,11 @@ private struct SettingsCategoryRow: View {
 private struct ConnectionSettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
+    @Environment(ListeningHistoryStore.self) private var history
+    @Environment(PlaybackBehaviorStore.self) private var behavior
     @State private var isProbingRoute = false
     @State private var routeProbeMessage: String?
+    @State private var historyMergeMessage: String?
 
     var body: some View {
         @Bindable var settings = settings
@@ -390,6 +393,24 @@ private struct ConnectionSettingsView: View {
                             isProbingRoute = true
                             routeProbeMessage = nil
                             defer { isProbingRoute = false }
+                            let trimmedLocal = settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let localNormalized = ServerAddress.normalizedURL(from: trimmedLocal) {
+                                let localKey = LibraryIdentity.account(
+                                    serverURL: localNormalized.absoluteString,
+                                    username: settings.username
+                                )
+                                let merged = history.mergeAlternateAccount(
+                                    from: localKey,
+                                    into: session.activeLibraryIdentifier
+                                )
+                                _ = behavior.mergeAlternateAccount(
+                                    from: localKey,
+                                    into: session.activeLibraryIdentifier
+                                )
+                                if merged > 0 {
+                                    historyMergeMessage = "已自动找回并合并 \(merged) 条旧地址播放历史！"
+                                }
+                            }
                             let switched = await session.preferFastestServerIfConfigured(using: settings)
                             routeProbeMessage = switched
                                 ? "已自动切换至：\(session.activeServerRouteLabel)"
@@ -410,6 +431,27 @@ private struct ConnectionSettingsView: View {
                         Text(routeProbeMessage)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+
+                    if history.otherStoredAccountsItemCount > 0 {
+                        Button {
+                            let mergedHistory = history.mergeAllOtherAccountsIntoActive()
+                            _ = behavior.mergeAllOtherAccountsIntoActive()
+                            historyMergeMessage = mergedHistory > 0
+                                ? "已找回并合并 \(mergedHistory) 首旧地址历史播放记录"
+                                : "暂无可合并的旧记录"
+                        } label: {
+                            Label(
+                                "找回并合并本机旧地址播放记录（\(history.otherStoredAccountsItemCount) 首）",
+                                systemImage: "arrow.triangle.merge"
+                            )
+                        }
+                    }
+
+                    if let historyMergeMessage {
+                        Label(historyMergeMessage, systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
                     }
                 } header: {
                     Text("双通道自动切换（局域网优先）")

@@ -37,6 +37,7 @@ struct PlayerView: View {
     @State private var showDiagnosticReport = false
     @State private var capturedDiagnosticSnapshot: PlaybackDiagnosticsLog.LivePlaybackSnapshot?
     @State private var showPlaylistPicker = false
+    @State private var showFlagTrackIssue = false
     @State private var exportedLRCURL: IdentifiableURL?
     @State private var favoriteHapticTrigger = 0
     @State private var transportHapticTrigger = 0
@@ -359,7 +360,22 @@ struct PlayerView: View {
                             try? await Task.sleep(for: .milliseconds(260))
                             showDiagnosticReport = true
                         }
+                    },
+                    onFlagTrackIssue: {
+                        showMoreActions = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            showFlagTrackIssue = true
+                        }
                     }
+                )
+            }
+        }
+        .sheet(isPresented: $showFlagTrackIssue) {
+            if let song = player.currentSong {
+                TrackIssueFlagSheet(
+                    track: FlaggableTrack(song: song, progress: player.progress),
+                    screen: "player"
                 )
             }
         }
@@ -1656,6 +1672,7 @@ private struct PlayerMoreActionsSheet: View {
     let onExportLRC: () -> Void
     let onRestoreOrReloadServerLyrics: () -> Void
     let onReportIssue: () -> Void
+    let onFlagTrackIssue: () -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -1763,6 +1780,11 @@ private struct PlayerMoreActionsSheet: View {
                 }
 
                 Section("诊断与反馈") {
+                    Button(action: onFlagTrackIssue) {
+                        Label("标记异常歌曲（待修复/清理）", systemImage: "flag.fill")
+                            .foregroundStyle(.orange)
+                    }
+
                     Button(action: onReportIssue) {
                         Label("记录异常并导出诊断日志", systemImage: "ladybug")
                     }

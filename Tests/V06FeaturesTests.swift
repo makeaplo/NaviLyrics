@@ -231,4 +231,75 @@ final class V06FeaturesTests: XCTestCase {
         XCTAssertEqual(reloaded.archivedListeningSessions.count, 1)
         XCTAssertEqual(reloaded.archivedListeningSessions.first?.songID, "track-keep")
     }
+
+    // MARK: 5. Cross-IP History & Behavior Merge + Track Issue Flagging
+
+    @MainActor
+    func testCrossIPAccountMergeCombinesPlayCountsAndClearsAlternateBucket() {
+        let suite = "NaviLyrics.V06Merge.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let lanKey = LibraryIdentity.account(serverURL: "http://192.168.31.125:4533", username: "makeapp")
+        let tsKey = LibraryIdentity.account(serverURL: "http://100.124.22.25:4533", username: "makeapp")
+
+        let history = ListeningHistoryStore(defaults: defaults)
+        let behavior = PlaybackBehaviorStore(defaults: defaults)
+
+        let oldDate = Date(timeIntervalSince1970: 1_700_000_000)
+        let newDate = Date(timeIntervalSince1970: 1_700_100_000)
+        let songShared = NowPlayingSong(
+            id: "song-shared",
+            title: "山丘",
+            artist: "李宗盛",
+            album: "李宗盛经典金曲",
+            duration: 380,
+            streamURL: URL(string: "http://192.168.31.125:4533/rest/stream.view?id=song-shared")!,
+            artworkURL: nil
+        )
+        let songOldOnly = NowPlayingSong(
+            id: "song-lan-only",
+            title: "凡人歌",
+            artist: "李宗盛",
+            album: "李宗盛经典金曲",
+            duration: 230,
+            streamURL: URL(string: "http://192.168.31.125:4533/rest/stream.view?id=song-lan-only")!,
+            artworkURL: nil
+        )
+
+        // Recorded earlier under LAN IP
+        history.record(PlaybackHistoryEvent(song: songShared, playedAt: oldDate, kind: .qualified), for: lanKey)
+        history.record(PlaybackHistoryEvent(song: songOldOnly, playedAt: oldDate, kind: .qualified), for: lanKey)
+        behavior.record(PlaybackHistoryEvent(song: songShared, playedAt: oldDate, kind: .qualified), for: lanKey)
+        behavior.record(PlaybackHistoryEvent(song: songOldOnly, playedAt: oldDate, kind: .completed), for: lanKey)
+
+        // Recorded later under Tailscale IP
+        history.record(PlaybackHistoryEvent(song: songShared, playedAt: newDate, kind: .qualified), for: tsKey)
+        behavior.record(PlaybackHistoryEvent(song: songShared, playedAt: newDate, kind: .qualified), for: tsKey)
+
+        XCTAssertEqual(history.items.count, 1)
+        XCTAssertEqual(history.otherStoredAccountsItemCount, 2)
+
+        let mergedCount = history.mergeAlternateAccount(from: lanKey, into: tsKey)
+        let mergedBehavior = behavior.mergeAlternateAccount(from: lanKey, into: tsKey)
+        XCTAssertEqual(mergedCount, 2)
+        XCTAssertEqual(mergedBehavior, 2)
+        XCTAssertEqual(history.items.count, 2)
+        XCTAssertEqual(history.otherStoredAccountsItemCount, 0)
+
+        let mergedShared = history.items.first { $0.id == "song-shared" }
+        XCTAssertEqual(mergedShared?.playCount, 2)
+        XCTAssertEqual(mergedShared?.lastPlayedAt, newDate)
+        XCTAssertNotNil(history.items.first { $0.id == "song-lan-only" })
+        XCTAssertEqual(behavior.items.first { $0.id == "song-shared" }?.playCount, 2)
+        XCTAssertEqual(behavior.items.first { $0.id == "song-lan-only" }?.completionCount, 1)
+
+        // Verify track issue flag properties payload
+        let flag = FlaggableTrack(song: songOldOnly, progress: 83.4)
+        let props = flag.buildEventProperties(category: .lyrics, note: "内嵌空白歌词")
+        XCTAssertEqual(props["songID"], "song-lan-only")
+        XCTAssertEqual(props["issueType"], "lyrics_error")
+        XCTAssertEqual(props["progressSeconds"], "83.4")
+        XCTAssertEqual(props["note"], "内嵌空白歌词")
+    }
 }
