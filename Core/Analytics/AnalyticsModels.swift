@@ -211,5 +211,7 @@ nonisolated struct AnalyticsIngestResponse: Codable, Sendable {
 
     let status: String
     let batchID: String?
+    let serverVersion: String?
+    let capabilities: [String]?
     let accepted: AcceptedCounts?
 }

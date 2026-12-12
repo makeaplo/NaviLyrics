@@ -171,26 +171,31 @@ struct NaviLyricsApp: App {
             )
             return selected.map { client.makeNowPlayingSong(from: $0) }
         }
-        NetworkPathMonitor.shared.onReachabilityRestored = { [weak session, weak settings, weak scrobbleSync, weak analyticsReporter] in
+        NetworkPathMonitor.shared.onNetworkRouteChanged = { [weak session, weak player, weak settings, weak scrobbleSync, weak analyticsReporter] in
             guard let session,
                   session.status == .connected,
                   let settings else { return }
             let account = session.activeLibraryIdentifier
             Task { @MainActor in
-                _ = await session.preferFastestServerIfConfigured(using: settings)
-                if let client = session.client, let scrobbleSync {
-                    await scrobbleSync.flushPending(
-                        accountKey: account,
-                        using: client,
-                        enabled: settings.scrobbleEnabled
-                    )
+                let switched = await session.preferFastestServerIfConfigured(using: settings)
+                if let client = session.client {
+                    if switched {
+                        player?.refreshQueueURLs(using: client)
+                    }
+                    if let scrobbleSync {
+                        await scrobbleSync.flushPending(
+                            accountKey: account,
+                            using: client,
+                            enabled: settings.scrobbleEnabled
+                        )
+                    }
                 }
                 if let analyticsReporter {
                     _ = await analyticsReporter.uploadIfEligible(
                         settings: settings,
                         activeServerURL: session.client?.baseURL.absoluteString,
                         isDemoMode: session.isDemoMode,
-                        trigger: "network_restored"
+                        trigger: switched ? "network_route_switched" : "network_restored"
                     )
                 }
             }

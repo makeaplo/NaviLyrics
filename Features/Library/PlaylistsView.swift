@@ -750,9 +750,8 @@ struct PlaylistDetailView: View {
     }
 
     private func shufflePlay() {
-        let shuffledSongs = songs.shuffled()
-        guard !shuffledSongs.isEmpty else { return }
-        player.load(queue: playbackQueue(from: shuffledSongs), startingAt: 0, source: .playlist)
+        guard !songs.isEmpty else { return }
+        player.load(queue: playbackQueue(from: songs), startingAt: 0, shuffle: true, source: .playlist)
         playerPresentation.wrappedValue = true
     }
 

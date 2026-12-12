@@ -303,9 +303,13 @@ struct TrackIssueFlagSheet: View {
         successHaptic &+= 1
         switch result {
         case .success:
-            resultBanner = (true, "已记录并上报到 NAS 待处理清单")
-            try? await Task.sleep(for: .milliseconds(700))
-            dismiss()
+            if reporter.lastServerSupportsTrackIssues {
+                resultBanner = (true, "已记录并写入 NAS 待处理清单")
+                try? await Task.sleep(for: .milliseconds(700))
+                dismiss()
+            } else {
+                resultBanner = (false, "已上报到 NAS 日志，待处理清单需重启统计容器后生效")
+            }
         case .failed, .skipped:
             resultBanner = (false, "已保存在本机队列，网络恢复连上 NAS 后自动补传")
             try? await Task.sleep(for: .milliseconds(950))

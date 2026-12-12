@@ -36,6 +36,7 @@ final class AnalyticsReporter {
     private(set) var lastUploadDate: Date?
     private(set) var lastStatusMessage: String?
     private(set) var lastErrorMessage: String?
+    private(set) var lastServerSupportsTrackIssues = false
 
     private let eventStore: AnalyticsEventStore
     private let transport: any AnalyticsHTTPTransport
@@ -222,19 +223,25 @@ final class AnalyticsReporter {
                 return .failed(msg)
             }
 
-            let decoded = try? AnalyticsEventStore.makeDecoder().decode(
+            guard let decoded = try? AnalyticsEventStore.makeDecoder().decode(
                 AnalyticsIngestResponse.self,
                 from: data
-            )
+            ), decoded.status == "ok",
+            decoded.batchID == nil || decoded.batchID == batch.batchID else {
+                let msg = "服务端确认响应异常，已保留本地待传数据"
+                lastErrorMessage = msg
+                return .failed(msg)
+            }
+            lastServerSupportsTrackIssues = decoded.capabilities?.contains("track_issues") == true
             eventStore.markUploaded(batch: batch)
             let now = Date()
             lastUploadDate = now
             defaults.set(now, forKey: "analytics.lastUploadDate")
             lastErrorMessage = nil
 
-            let uiCount = decoded?.accepted?.uiEvents ?? batch.uiEvents.count
-            let sessionCount = decoded?.accepted?.listeningSessions ?? batch.listeningSessions.count
-            let diagCount = decoded?.accepted?.diagnosticLogs ?? batch.diagnosticLogs.count
+            let uiCount = decoded.accepted?.uiEvents ?? batch.uiEvents.count
+            let sessionCount = decoded.accepted?.listeningSessions ?? batch.listeningSessions.count
+            let diagCount = decoded.accepted?.diagnosticLogs ?? batch.diagnosticLogs.count
             lastStatusMessage = "已上报 \(uiCount) 条行为 · \(sessionCount) 条听歌记录 · \(diagCount) 条诊断日志"
             return .success(uiEvents: uiCount, sessions: sessionCount, diagnostics: diagCount)
         } catch {

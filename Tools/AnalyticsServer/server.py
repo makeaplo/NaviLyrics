@@ -23,6 +23,9 @@ PORT = int(os.environ.get("NAVILYRICS_PORT", "8787"))
 DATA_DIR = Path(os.environ.get("NAVILYRICS_DATA_DIR", "/data"))
 INGEST_TOKEN = os.environ.get("NAVILYRICS_INGEST_TOKEN", "").strip()
 MAX_BODY_BYTES = int(os.environ.get("NAVILYRICS_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
+SERVER_VERSION = "0.7.1"
+SCHEMA_MIGRATION = 3
+CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07"]
 
 DB_LOCK = threading.Lock()
 
@@ -101,6 +104,7 @@ def init_storage() -> sqlite3.Connection:
 
         CREATE TABLE IF NOT EXISTS diagnostic_logs (
             row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            event_id TEXT,
             batch_id TEXT NOT NULL,
             device_id TEXT,
             timestamp TEXT NOT NULL,
@@ -156,6 +160,65 @@ def init_storage() -> sqlite3.Connection:
     for col_name, col_type in session_migrations:
         if col_name not in existing_cols:
             conn.execute(f"ALTER TABLE listening_sessions ADD COLUMN {col_name} {col_type}")
+
+    diag_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(diagnostic_logs)").fetchall()
+    }
+    if "event_id" not in diag_cols:
+        conn.execute("ALTER TABLE diagnostic_logs ADD COLUMN event_id TEXT")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_diag_event_id ON diagnostic_logs(event_id) WHERE event_id IS NOT NULL"
+    )
+
+    # Idempotently backfill historical track_issue_flag events from ui_events into track_issues.
+    legacy_flags = conn.execute(
+        "SELECT id, device_id, timestamp, properties_json FROM ui_events WHERE name = 'track_issue_flag'"
+    ).fetchall()
+    for ev_id, dev_id, ev_ts, props_raw in legacy_flags:
+        try:
+            props = json.loads(props_raw or "{}")
+        except Exception:
+            continue
+        if not isinstance(props, dict) or not props.get("songID"):
+            continue
+
+        def _f(v: Any) -> float | None:
+            try:
+                return float(v) if v not in (None, "") else None
+            except Exception:
+                return None
+
+        def _i(v: Any) -> int | None:
+            try:
+                return int(v) if v not in (None, "") else None
+            except Exception:
+                return None
+
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO track_issues (
+                id, created_at, status, device_id, song_id, title, artist, album,
+                suffix, bit_rate, duration_seconds, progress_seconds,
+                issue_type, issue_label, note
+            ) VALUES (?, ?, 'open', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(ev_id),
+                str(ev_ts),
+                str(dev_id or "unknown"),
+                str(props.get("songID") or ""),
+                str(props.get("title") or ""),
+                str(props.get("artist") or ""),
+                str(props.get("album") or ""),
+                str(props.get("suffix") or "") or None,
+                _i(props.get("bitRate")),
+                _f(props.get("durationSeconds")),
+                _f(props.get("progressSeconds")),
+                str(props.get("issueType") or "other"),
+                str(props.get("issueLabel") or ""),
+                str(props.get("note") or ""),
+            ),
+        )
     conn.commit()
     return conn
 
@@ -346,13 +409,15 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
         for d in diagnostics:
             if not isinstance(d, dict):
                 continue
+            diag_id = str(d.get("id") or "").strip() or None
             cur.execute(
                 """
-                INSERT INTO diagnostic_logs (
-                    batch_id, device_id, timestamp, category, event, fields_json
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                INSERT OR IGNORE INTO diagnostic_logs (
+                    event_id, batch_id, device_id, timestamp, category, event, fields_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
+                    diag_id,
                     batch_id,
                     device_id,
                     str(d.get("timestamp") or sent_at),
@@ -368,6 +433,8 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "status": "ok",
         "batchID": batch_id,
+        "serverVersion": SERVER_VERSION,
+        "capabilities": CAPABILITIES,
         "receivedAt": received_at,
         "accepted": {
             "uiEvents": len(ui_events),
@@ -519,7 +586,10 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "service": "navilyrics-analytics",
+                    "serverVersion": SERVER_VERSION,
                     "schemaVersion": 1,
+                    "schemaMigration": SCHEMA_MIGRATION,
+                    "capabilities": CAPABILITIES,
                     "authRequired": bool(INGEST_TOKEN),
                     "serverTime": utc_now_iso(),
                 },

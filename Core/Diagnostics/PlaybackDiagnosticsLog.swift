@@ -7,10 +7,34 @@ nonisolated final class PlaybackDiagnosticsLog: @unchecked Sendable {
     static let shared = PlaybackDiagnosticsLog()
 
     struct Entry: Codable, Sendable, Equatable {
+        let id: String
         let timestamp: Date
         let category: String
         let event: String
         let fields: [String: String]
+
+        init(
+            id: String = UUID().uuidString,
+            timestamp: Date,
+            category: String,
+            event: String,
+            fields: [String: String]
+        ) {
+            self.id = id
+            self.timestamp = timestamp
+            self.category = category
+            self.event = event
+            self.fields = fields
+        }
+
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+            timestamp = try c.decode(Date.self, forKey: .timestamp)
+            category = try c.decode(String.self, forKey: .category)
+            event = try c.decode(String.self, forKey: .event)
+            fields = try c.decode([String: String].self, forKey: .fields)
+        }
     }
 
     struct LivePlaybackSnapshot: Sendable {

@@ -201,11 +201,11 @@ struct AlbumView: View {
     }
 
     private func shufflePlay() {
-        let shuffledSongs = songs.shuffled()
-        guard !shuffledSongs.isEmpty else { return }
+        guard !songs.isEmpty else { return }
         player.load(
-            queue: playbackQueue(from: shuffledSongs),
+            queue: playbackQueue(from: songs),
             startingAt: 0,
+            shuffle: true,
             source: .album
         )
         playerPresentation.wrappedValue = true

@@ -13,6 +13,9 @@ final class NetworkPathMonitor {
     private(set) var isReachable = true
 
     @ObservationIgnored var onReachabilityRestored: (() -> Void)?
+    /// Fired whenever the network becomes reachable OR transitions between Wi-Fi and cellular (5G/LTE),
+    /// enabling seamless dual-server route re-probing (LAN ↔ Tailscale) without dropping playback.
+    @ObservationIgnored var onNetworkRouteChanged: (() -> Void)?
     @ObservationIgnored private let monitor: NWPathMonitor?
     @ObservationIgnored private let queue = DispatchQueue(label: "com.makeapp.NaviLyrics.networkPath")
 
@@ -37,10 +40,14 @@ final class NetworkPathMonitor {
 
     func applyPathState(isCellular: Bool, isReachable: Bool) {
         let wasReachable = self.isReachable
+        let wasCellular = self.isCellular
         self.isCellular = isCellular
         self.isReachable = isReachable
         if !wasReachable && isReachable {
             onReachabilityRestored?()
+            onNetworkRouteChanged?()
+        } else if isReachable && wasCellular != isCellular {
+            onNetworkRouteChanged?()
         }
     }
 }

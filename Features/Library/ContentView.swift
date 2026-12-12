@@ -584,8 +584,7 @@ struct ContentView: View {
         guard !songs.isEmpty else { return }
         let items = songs.map { client.makeNowPlayingSong(from: $0) }
         if shuffle {
-            let shuffled = items.shuffled()
-            player.load(queue: shuffled, startingAt: 0, autoplay: true, source: .allSongs)
+            player.load(queue: items, startingAt: 0, autoplay: true, shuffle: true, source: .allSongs)
         } else {
             let safeIndex = min(max(index, 0), items.count - 1)
             player.load(queue: items, startingAt: safeIndex, autoplay: true, source: .allSongs)

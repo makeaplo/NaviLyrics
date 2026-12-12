@@ -44,7 +44,7 @@ struct PlayerView: View {
     @State private var modeHapticTrigger = 0
     @State private var scrubReleaseHapticTrigger = 0
 
-    private static let coverAutoReturnSeconds = 8
+    private static let coverAutoReturnSeconds = 15
 
     init(
         safeAreaInsets: EdgeInsets = EdgeInsets(),
@@ -1363,14 +1363,22 @@ private struct PlayerQueueView: View {
 
                                 if player.isHeartbeatModeEnabled {
                                     Button {
-                                        player.requestHeartbeatReplenishNow(advanceWhenReady: false)
+                                        if upcomingIndices.isEmpty {
+                                            player.requestHeartbeatReplenishNow(advanceWhenReady: false)
+                                        } else {
+                                            player.refreshHeartbeatUpcoming()
+                                        }
                                     } label: {
                                         HStack(spacing: 8) {
-                                            Image(systemName: "sparkles")
+                                            Image(systemName: upcomingIndices.isEmpty ? "sparkles" : "arrow.triangle.2.circlepath")
                                                 .foregroundStyle(.pink)
-                                            Text(player.isHeartbeatReplenishing ? "心动模式正在挑选下一批曲目…" : "立即补充下一批心动曲目")
-                                                .font(.subheadline)
-                                                .foregroundStyle(.pink)
+                                            Text(
+                                                player.isHeartbeatReplenishing
+                                                    ? "心动模式正在挑选下一批曲目…"
+                                                    : (upcomingIndices.isEmpty ? "立即补充下一批心动曲目" : "换一批心动推荐")
+                                            )
+                                            .font(.subheadline)
+                                            .foregroundStyle(.pink)
                                         }
                                     }
                                     .disabled(player.isHeartbeatReplenishing)
@@ -1483,7 +1491,10 @@ private struct PlayerQueueView: View {
                         Button(role: .destructive) {
                             player.clearUpcomingQueue()
                         } label: {
-                            Label("清空待播队列", systemImage: "trash")
+                            Label(
+                                player.isHeartbeatModeEnabled ? "清空待播（本首后停止）" : "清空待播队列",
+                                systemImage: "trash"
+                            )
                         }
                         .disabled(!player.canClearUpcomingQueue)
                     } label: {

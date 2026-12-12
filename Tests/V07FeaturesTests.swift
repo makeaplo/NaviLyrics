@@ -231,8 +231,14 @@ final class V07FeaturesTests: XCTestCase {
         XCTAssertEqual(replenishCalls, 1)
         XCTAssertEqual(store.queue.map(\.id), ["hb-1", "hb-2"])
 
-        // Clear upcoming -> Heartbeat remembers hb-2 was already suggested and fetches fresh hb-3
+        // Clear upcoming -> respects user intent and does NOT auto-refill
         store.clearUpcomingQueue()
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(replenishCalls, 1)
+        XCTAssertEqual(store.queue.map(\.id), ["hb-1"])
+
+        // Explicit "换一批心动推荐" -> remembers hb-2 was already suggested and fetches fresh hb-3
+        store.refreshHeartbeatUpcoming()
         try? await Task.sleep(for: .milliseconds(120))
         XCTAssertEqual(replenishCalls, 2)
         XCTAssertEqual(store.queue.map(\.id), ["hb-1", "hb-3"])
@@ -309,5 +315,174 @@ final class V07FeaturesTests: XCTestCase {
         // Different account client must still be rejected cleanly.
         let rejected = await favorites.toggle(song: newSong, using: otherAccountClient)
         XCTAssertNil(rejected)
+    }
+
+    // MARK: 5. v0.7.1 Route Hot-Swap, Unified Shuffle & Analytics Validation
+
+    @MainActor
+    func testNetworkRouteChangeTriggersOnWiFiToCellularTransition() {
+        let monitor = NetworkPathMonitor(startMonitoring: false)
+        var routeChanges = 0
+        var reachabilityRestores = 0
+        monitor.onNetworkRouteChanged = { routeChanges += 1 }
+        monitor.onReachabilityRestored = { reachabilityRestores += 1 }
+
+        // Initial Wi-Fi -> Cellular transition without going offline must still notify route change.
+        monitor.applyPathState(isCellular: true, isReachable: true)
+        XCTAssertEqual(routeChanges, 1)
+        XCTAssertEqual(reachabilityRestores, 0)
+
+        // Cellular -> Wi-Fi transition notifies again.
+        monitor.applyPathState(isCellular: false, isReachable: true)
+        XCTAssertEqual(routeChanges, 2)
+
+        // Offline -> Online notifies both callbacks.
+        monitor.applyPathState(isCellular: false, isReachable: false)
+        monitor.applyPathState(isCellular: true, isReachable: true)
+        XCTAssertEqual(routeChanges, 3)
+        XCTAssertEqual(reachabilityRestores, 1)
+    }
+
+    @MainActor
+    func testPlayerStoreRefreshQueueURLsRebindsQueuedTracksWithoutInterruptingCurrentPlayback() {
+        let suiteName = "V071RouteRefresh.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let lanClient = SubsonicClient(
+            baseURL: URL(string: "http://192.168.31.125:4533")!,
+            username: "makeapp",
+            password: "pw"
+        )
+        let tailscaleClient = SubsonicClient(
+            baseURL: URL(string: "http://100.124.22.25:4533")!,
+            username: "makeapp",
+            password: "pw",
+            canonicalServerURL: URL(string: "http://100.124.22.25:4533")!
+        )
+
+        let songs = ["t1", "t2", "t3"].map { id in
+            lanClient.makeNowPlayingSong(
+                from: SubsonicSong(
+                    id: id,
+                    title: "Track \(id)",
+                    artist: "Artist",
+                    album: "Album",
+                    duration: 200,
+                    suffix: "flac",
+                    bitRate: 900,
+                    coverArt: "al-1",
+                    isStarred: false,
+                    bpm: 112
+                )
+            )
+        }
+
+        let store = PlayerStore(defaults: defaults)
+        store.load(queue: songs, startingAt: 0, autoplay: false, source: .album)
+        XCTAssertEqual(store.queue.first?.streamURL.host, "192.168.31.125")
+
+        store.refreshQueueURLs(using: tailscaleClient)
+        XCTAssertEqual(store.queue.map { $0.streamURL.host }, ["100.124.22.25", "100.124.22.25", "100.124.22.25"])
+        XCTAssertEqual(store.queue.first?.bpm, 112)
+        XCTAssertEqual(store.currentSong?.streamURL.host, "100.124.22.25")
+    }
+
+    @MainActor
+    func testPlayerStoreShuffleLoadEnablesShuffleAndRestoresOriginalOrderWhenDisabled() {
+        let suiteName = "V071Shuffle.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let songs = ["a", "b", "c", "d", "e"].map { id in
+            NowPlayingSong(
+                id: id,
+                title: "Song \(id)",
+                artist: "Artist",
+                album: "Album",
+                duration: 180,
+                streamURL: URL(string: "navi-demo://\(id)")!,
+                artworkURL: nil
+            )
+        }
+
+        let store = PlayerStore(defaults: defaults)
+        XCTAssertFalse(store.isShuffleEnabled)
+
+        store.load(queue: songs, startingAt: 0, autoplay: false, shuffle: true, source: .album)
+        XCTAssertTrue(store.isShuffleEnabled)
+        let currentBeforeToggle = store.currentSong?.id
+
+        // Turning shuffle OFF restores exact original order while staying on the same current song.
+        store.toggleShuffle()
+        XCTAssertFalse(store.isShuffleEnabled)
+        XCTAssertEqual(store.queue.map(\.id), ["a", "b", "c", "d", "e"])
+        XCTAssertEqual(store.currentSong?.id, currentBeforeToggle)
+    }
+
+    @MainActor
+    func testAnalyticsReporterRejectsMalformedResponseAndTracksCapabilities() async {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("V071AnalyticsTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let suiteName = "V071Reporter.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AnalyticsEventStore(storageDirectory: dir, defaults: defaults)
+        store.trackUI("track_issue_flag", screen: "player", properties: ["songID": "s1"])
+        XCTAssertEqual(store.pendingUIEvents.count, 1)
+
+        struct MockTransport: AnalyticsHTTPTransport {
+            let body: Data
+            let status: Int
+            func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+                let resp = HTTPURLResponse(
+                    url: request.url!,
+                    statusCode: status,
+                    httpVersion: nil,
+                    headerFields: nil
+                )!
+                return (body, resp)
+            }
+        }
+
+        let settings = AppSettings()
+        settings.analyticsEndpointURL = "http://192.168.31.125:8787"
+
+        // 1. Malformed 200 JSON must NOT wipe pending events.
+        let badReporter = AnalyticsReporter(
+            eventStore: store,
+            transport: MockTransport(body: Data("<html>proxy error</html>".utf8), status: 200),
+            defaults: defaults
+        )
+        let badResult = await badReporter.uploadIfEligible(
+            settings: settings,
+            trigger: "test",
+            force: true
+        )
+        if case .failed = badResult {
+            // expected
+        } else {
+            XCTFail("Expected malformed 200 response to fail, got \(badResult)")
+        }
+        XCTAssertEqual(store.pendingUIEvents.count, 1)
+
+        // 2. Valid ok response with capabilities clears queue and sets lastServerSupportsTrackIssues.
+        let goodBody = #"{"status":"ok","serverVersion":"0.7.1","capabilities":["track_issues","diag_dedupe"],"accepted":{"uiEvents":1,"listeningSessions":0,"diagnosticLogs":0}}"#
+        let goodReporter = AnalyticsReporter(
+            eventStore: store,
+            transport: MockTransport(body: Data(goodBody.utf8), status: 200),
+            defaults: defaults
+        )
+        let goodResult = await goodReporter.uploadIfEligible(
+            settings: settings,
+            trigger: "test",
+            force: true
+        )
+        XCTAssertEqual(goodResult, AnalyticsReporter.ReportResult.success(uiEvents: 1, sessions: 0, diagnostics: 0))
+        XCTAssertTrue(goodReporter.lastServerSupportsTrackIssues)
+        XCTAssertEqual(store.pendingUIEvents.count, 0)
     }
 }

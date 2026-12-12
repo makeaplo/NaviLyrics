@@ -175,7 +175,7 @@ final class V05FeaturesTests: XCTestCase {
 
         // Success case clears uploaded events & sends Bearer token + exact NAS JSON schema
         let responseJSON = """
-        {"status":"ok","batchID":"b1","accepted":{"uiEvents":1,"listeningSessions":1,"diagnosticLogs":1}}
+        {"status":"ok","accepted":{"uiEvents":1,"listeningSessions":1,"diagnosticLogs":1}}
         """.data(using: .utf8)!
         let okTransport = MockAnalyticsTransport(statusCode: 200, responseBody: responseJSON)
         let okReporter = AnalyticsReporter(

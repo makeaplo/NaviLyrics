@@ -303,7 +303,7 @@ struct HomeView: View {
             } else if !visibleRecommendations.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 14) {
-                        ForEach(visibleRecommendations) { recommendation in
+                        ForEach(Array(visibleRecommendations.enumerated()), id: \.element.id) { index, recommendation in
                             HomeSquareTrackCard(
                                 title: recommendation.song.title,
                                 subtitle: recommendation.song.artist.isEmpty ? "未知音乐人" : recommendation.song.artist,
@@ -311,8 +311,12 @@ struct HomeView: View {
                                 artworkURL: client.coverURL(coverArt: recommendation.song.coverArt, size: 400),
                                 size: 140
                             ) {
+                                let queue = visibleRecommendations.map {
+                                    client.makeNowPlayingSong(from: $0.song)
+                                }
                                 player.load(
-                                    song: client.makeNowPlayingSong(from: recommendation.song),
+                                    queue: queue,
+                                    startingAt: index,
                                     source: .homeRecommend
                                 )
                                 playerPresentation.wrappedValue = true
@@ -593,34 +597,78 @@ struct HomeView: View {
         isStartingShuffle = true
         defer { isStartingShuffle = false }
 
-        let intent = player.playbackIntentRevision
-        func stillRequested() -> Bool {
-            !Task.isCancelled && intent == player.playbackIntentRevision && session.isCurrentClient(client)
+        let startIntent = player.playbackIntentRevision
+        func stillRequested(expectedIntent: Int) -> Bool {
+            !Task.isCancelled
+                && expectedIntent == player.playbackIntentRevision
+                && session.isCurrentClient(client)
         }
-        var pool: [SubsonicSong] = []
+
+        var instantPool: [SubsonicSong] = []
         var seen = Set<String>()
 
-        // Blend personalized recommendations + favorites + fresh library slices for an instant start.
-        for rec in recommendations.prefix(6) where seen.insert(rec.song.id).inserted {
-            pool.append(rec.song)
+        // Instant zero-wait start from existing recommendations + favorites when available.
+        for rec in recommendations.prefix(8) where seen.insert(rec.song.id).inserted {
+            instantPool.append(rec.song)
         }
-        for fav in favorites.songs.shuffled().prefix(6) where seen.insert(fav.id).inserted {
-            pool.append(fav)
-        }
-        let sampleAlbums = Array(session.albums.shuffled().prefix(6))
-        for album in sampleAlbums {
-            guard stillRequested() else { return }
-            if let songs = try? await client.songs(inAlbum: album.id) {
-                for song in songs.shuffled() where seen.insert(song.id).inserted {
-                    pool.append(song)
-                    if pool.count >= 24 { break }
-                }
-            }
-            if pool.count >= 24 { break }
+        for fav in favorites.songs.shuffled().prefix(8) where seen.insert(fav.id).inserted {
+            instantPool.append(fav)
         }
 
-        guard stillRequested() else { return }
-        let picked = Array(pool.shuffled().prefix(16))
+        if !instantPool.isEmpty {
+            let initial = Array(instantPool.shuffled().prefix(12))
+            let queue = initial.map { client.makeNowPlayingSong(from: $0) }
+            player.load(queue: queue, startingAt: 0, source: .heartbeatMode)
+            player.setHeartbeatMode(true)
+            let postStartIntent = player.playbackIntentRevision
+            AnalyticsEventStore.shared.trackUI(
+                "start_heartbeat_mode",
+                screen: "home",
+                properties: ["initialCount": "\(queue.count)", "fastStart": "true"]
+            )
+            playerPresentation.wrappedValue = true
+
+            // Enrich tail asynchronously with fresh library cuts without blocking first sound.
+            let sampleAlbums = Array(session.albums.shuffled().prefix(4))
+            let initialSeen = seen
+            Task { @MainActor in
+                var seenIDs = initialSeen
+                var extras: [SubsonicSong] = []
+                for album in sampleAlbums {
+                    guard stillRequested(expectedIntent: postStartIntent),
+                          player.isHeartbeatModeEnabled else { return }
+                    if let songs = try? await client.songs(inAlbum: album.id) {
+                        for song in songs.shuffled().prefix(3) where seenIDs.insert(song.id).inserted {
+                            extras.append(song)
+                            if extras.count >= 8 { break }
+                        }
+                    }
+                    if extras.count >= 8 { break }
+                }
+                guard stillRequested(expectedIntent: postStartIntent),
+                      player.isHeartbeatModeEnabled,
+                      !extras.isEmpty else { return }
+                let mapped = extras.shuffled().map { client.makeNowPlayingSong(from: $0) }
+                player.enqueue(mapped, afterCurrent: false)
+            }
+            return
+        }
+
+        // Cold-start fallback (no favorites or recommendations yet): fetch first available albums quickly.
+        let sampleAlbums = Array(session.albums.shuffled().prefix(5))
+        for album in sampleAlbums {
+            guard stillRequested(expectedIntent: startIntent) else { return }
+            if let songs = try? await client.songs(inAlbum: album.id) {
+                for song in songs.shuffled() where seen.insert(song.id).inserted {
+                    instantPool.append(song)
+                    if instantPool.count >= 16 { break }
+                }
+            }
+            if instantPool.count >= 10 { break }
+        }
+
+        guard stillRequested(expectedIntent: startIntent) else { return }
+        let picked = Array(instantPool.shuffled().prefix(16))
         guard !picked.isEmpty else {
             quickShuffleError = "当前音乐库里还没有可播放的歌曲。"
             return
@@ -631,7 +679,7 @@ struct HomeView: View {
         AnalyticsEventStore.shared.trackUI(
             "start_heartbeat_mode",
             screen: "home",
-            properties: ["initialCount": "\(queue.count)"]
+            properties: ["initialCount": "\(queue.count)", "fastStart": "false"]
         )
         playerPresentation.wrappedValue = true
     }

@@ -164,6 +164,7 @@ final class PlayerStore {
     // that reached its end (which may be later than the prefetch seed).
     private var pendingHeartbeatAdvance: Int?
     private var heartbeatRecentIDs: [String] = []
+    private var heartbeatPausedAfterClear = false
     @ObservationIgnored private(set) var playbackIntentRevision = 0
     private var failedItemGeneration: Int?
 
@@ -257,6 +258,7 @@ final class PlayerStore {
         source: PlaybackSourceContext = .unknown
     ) {
         cancelHeartbeatBatch()
+        heartbeatPausedAfterClear = false
         if currentSong?.id != song.id {
             recordSkipIfNeeded()
             emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
@@ -277,11 +279,24 @@ final class PlayerStore {
         queue: [NowPlayingSong],
         startingAt index: Int,
         autoplay: Bool = true,
+        shuffle: Bool? = nil,
         source: PlaybackSourceContext = .unknown
     ) {
         guard queue.indices.contains(index) else { return }
         cancelHeartbeatBatch()
-        if currentSong?.id != queue[index].id {
+        heartbeatPausedAfterClear = false
+        if let shuffle, isShuffleEnabled != shuffle {
+            isShuffleEnabled = shuffle
+            persistence.saveShuffleEnabled(shuffle)
+        }
+        let entries = queue.map { (entryID: UUID(), song: $0) }
+        let useShuffle = (shuffle ?? isShuffleEnabled) && entries.count > 1
+        let chosenStartIndex = (shuffle == true && entries.count > 1)
+            ? Int.random(in: entries.indices)
+            : index
+        let selectedSong = entries[chosenStartIndex].song
+
+        if currentSong?.id != selectedSong.id {
             recordSkipIfNeeded()
             emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
         }
@@ -289,12 +304,11 @@ final class PlayerStore {
         isRestoringPlayback = false
         currentSourceContext = source
         restoreTimeoutTask?.cancel()
-        let entries = queue.map { (entryID: UUID(), song: $0) }
-        if isShuffleEnabled, entries.count > 1 {
+        if useShuffle {
             originalQueueEntries = entries
-            let selected = entries[index]
+            let selected = entries[chosenStartIndex]
             var remaining = entries
-            remaining.remove(at: index)
+            remaining.remove(at: chosenStartIndex)
             remaining.shuffle()
             let shuffled = [selected] + remaining
             self.queue = shuffled.map(\.song)
@@ -308,6 +322,57 @@ final class PlayerStore {
         }
         markQueueSnapshotDirty()
         loadCurrentSong(self.queue[queueIndex ?? 0], autoplay: autoplay)
+    }
+
+    /// Rebuilds stream & artwork URLs for all queued songs after a dual-server route switch
+    /// (e.g. home LAN ↔ Tailscale 5G), refreshing upcoming preloads without interrupting
+    /// the currently playing audio item.
+    func refreshQueueURLs(using client: SubsonicClient) {
+        guard !queue.isEmpty else { return }
+        func rebind(_ song: NowPlayingSong) -> NowPlayingSong {
+            guard song.streamURL.scheme != "navi-demo" else { return song }
+            return NowPlayingSong(
+                id: song.id,
+                title: song.title,
+                artist: song.artist,
+                album: song.album,
+                duration: song.duration,
+                streamURL: client.streamURL(songID: song.id),
+                artworkURL: client.coverURL(coverArt: song.artworkIdentifier, size: 900),
+                artworkIdentifier: song.artworkIdentifier,
+                suffix: song.suffix,
+                bitRate: song.bitRate,
+                bpm: song.bpm,
+                genre: song.genre,
+                year: song.year,
+                samplingRate: song.samplingRate,
+                bitDepth: song.bitDepth,
+                channelCount: song.channelCount
+            )
+        }
+        queue = queue.map(rebind)
+        if !originalQueueEntries.isEmpty {
+            originalQueueEntries = originalQueueEntries.map { ($0.entryID, rebind($0.song)) }
+        }
+        if let idx = queueIndex, queue.indices.contains(idx) {
+            currentSong = queue[idx]
+        }
+        // Discard any AVPlayerItem prebuffered from the stale route and re-preload on the new route.
+        if let player, let preloaded = preloadedNextItem, player.currentItem !== preloaded {
+            player.remove(preloaded)
+        }
+        preloadedNextItem = nil
+        preloadedNextSongID = nil
+        syncPreloadedNextItem()
+        PlaybackDiagnosticsLog.shared.record(
+            category: "Network",
+            event: "routeRefreshed",
+            fields: [
+                "routeHost": client.baseURL.host ?? "unknown",
+                "networkType": NetworkPathMonitor.shared.isCellular ? "cellular" : "wifi",
+                "queueCount": "\(queue.count)",
+            ]
+        )
     }
 
     func playQueueItem(at index: Int) {
@@ -688,12 +753,14 @@ final class PlayerStore {
     func setHeartbeatMode(_ enabled: Bool) {
         guard isHeartbeatModeEnabled != enabled else {
             if enabled {
+                heartbeatPausedAfterClear = false
                 checkHeartbeatReplenishIfNeeded()
             }
             return
         }
         playbackIntentRevision &+= 1
         isHeartbeatModeEnabled = enabled
+        heartbeatPausedAfterClear = false
         persistence.saveHeartbeatModeEnabled(enabled)
         if enabled {
             if repeatMode == .one {
@@ -726,6 +793,7 @@ final class PlayerStore {
               let provider = onHeartbeatReplenishNeeded else {
             return
         }
+        heartbeatPausedAfterClear = false
         if advanceWhenReady {
             pendingHeartbeatAdvance = playbackGeneration
         }
@@ -779,8 +847,34 @@ final class PlayerStore {
         }
     }
 
+    /// Replaces upcoming tracks with a fresh Heartbeat Mode batch while keeping the current song playing.
+    func refreshHeartbeatUpcoming() {
+        guard isHeartbeatModeEnabled, let currentIndex = queueIndex else { return }
+        heartbeatReplenishTask?.cancel()
+        heartbeatReplenishTask = nil
+        isHeartbeatReplenishing = false
+        pendingHeartbeatAdvance = nil
+        heartbeatPausedAfterClear = false
+
+        if canClearUpcomingQueue {
+            ensureQueueEntryIDsAligned()
+            let removedEntryIDs = Set(queueEntryIDs.dropFirst(currentIndex + 1))
+            queue = Array(queue.prefix(currentIndex + 1))
+            queueEntryIDs = Array(queueEntryIDs.prefix(currentIndex + 1))
+            if !originalQueueEntries.isEmpty {
+                originalQueueEntries.removeAll { removedEntryIDs.contains($0.entryID) }
+            }
+            markQueueSnapshotDirty()
+            persistPlaybackState(force: true)
+            syncPreloadedNextItem()
+            updateRemoteCommandAvailability()
+        }
+        requestHeartbeatReplenishNow(advanceWhenReady: false)
+    }
+
     private func checkHeartbeatReplenishIfNeeded() {
         guard isHeartbeatModeEnabled,
+              !heartbeatPausedAfterClear,
               repeatMode != .one,
               currentSong != nil,
               onHeartbeatReplenishNeeded != nil,
@@ -957,6 +1051,16 @@ final class PlayerStore {
               let currentIndex = queueIndex else {
             return
         }
+        // Respect explicit clear: cancel any pending auto-refill and pause Heartbeat until resumed.
+        heartbeatReplenishTask?.cancel()
+        heartbeatReplenishTask = nil
+        isHeartbeatReplenishing = false
+        pendingHeartbeatAdvance = nil
+        if isHeartbeatModeEnabled {
+            heartbeatPausedAfterClear = true
+            heartbeatStatusMessage = "已清空待播 · 本首播完后停止"
+        }
+
         ensureQueueEntryIDsAligned()
         let removedEntryIDs = Set(queueEntryIDs.dropFirst(currentIndex + 1))
         queue = Array(queue.prefix(currentIndex + 1))
@@ -968,7 +1072,6 @@ final class PlayerStore {
         persistPlaybackState(force: true)
         syncPreloadedNextItem()
         updateRemoteCommandAvailability()
-        checkHeartbeatReplenishIfNeeded()
     }
 
     func play() {
@@ -1952,6 +2055,8 @@ final class PlayerStore {
                 "songID": currentSong?.id ?? "nil",
                 "message": message ?? "unknown",
                 "progress": PlaybackDiagnosticsLog.fmtSeconds(progress),
+                "networkType": NetworkPathMonitor.shared.isCellular ? "cellular" : "wifi",
+                "streamHost": currentSong?.streamURL.host ?? "unknown",
             ]
         )
         isPlaying = false
@@ -2039,13 +2144,14 @@ final class PlayerStore {
         let nextIndex: Int
         if queue.indices.contains(queueIndex + 1) {
             nextIndex = queueIndex + 1
-        } else if repeatMode == .all {
+        } else if repeatMode == .all, !heartbeatPausedAfterClear {
             nextIndex = 0
-        } else if isHeartbeatModeEnabled, onHeartbeatReplenishNeeded != nil {
+        } else if isHeartbeatModeEnabled, !heartbeatPausedAfterClear, onHeartbeatReplenishNeeded != nil {
             persistPlaybackState(force: true)
             requestHeartbeatReplenishNow(advanceWhenReady: true)
             return
         } else {
+            heartbeatPausedAfterClear = false
             pause()
             return
         }

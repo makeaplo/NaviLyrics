@@ -212,8 +212,10 @@ struct AlbumQuickActionsModifier: ViewModifier {
                 playerPresentation.wrappedValue = true
             case .shuffle:
                 player.load(
-                    queue: playbackQueue(from: songs.shuffled()),
-                    startingAt: 0
+                    queue: playbackQueue(from: songs),
+                    startingAt: 0,
+                    shuffle: true,
+                    source: .album
                 )
                 playerPresentation.wrappedValue = true
             case .playNext:

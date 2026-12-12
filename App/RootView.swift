@@ -162,10 +162,14 @@ struct RootView: View {
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 player.refreshNowPlayingInfo()
-                if session.status == .connected,
-                   let client = session.client {
+                if session.status == .connected {
                     let account = session.activeLibraryIdentifier
                     Task {
+                        let switched = await session.preferFastestServerIfConfigured(using: settings)
+                        guard let client = session.client else { return }
+                        if switched {
+                            player.refreshQueueURLs(using: client)
+                        }
                         await favorites.refresh(using: client)
                         await scrobbleSync.flushPending(
                             accountKey: account,
