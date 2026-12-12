@@ -302,4 +302,70 @@ final class V06FeaturesTests: XCTestCase {
         XCTAssertEqual(props["progressSeconds"], "83.4")
         XCTAssertEqual(props["note"], "内嵌空白歌词")
     }
+
+    @MainActor
+    func testRecapMergesMorningSessionsWithLastNightHistoryWithoutDroppingOrDoubleCounting() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let now = calendar.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 11, minute: 30))!
+        let lastNight = calendar.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 3, minute: 45))!
+        let thisMorning = calendar.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 10, minute: 15))!
+
+        let morningSessions = [
+            ListeningSessionRecord(
+                startedAt: thisMorning,
+                endedAt: thisMorning.addingTimeInterval(200),
+                songID: "song-both",
+                title: "After Hours",
+                artist: "The Weeknd",
+                album: "After Hours",
+                durationSeconds: 200,
+                playedSeconds: 200,
+                sourceContext: .album,
+                wasSkipped: false,
+                wasCompleted: true,
+                networkType: "wifi",
+                crossfadeUsed: false,
+                calendar: calendar
+            ),
+        ]
+        let historyItems = [
+            // Played 3 times total (2 last night + 1 this morning) -> only +2 missing added
+            ListeningHistoryItem(
+                id: "song-both",
+                title: "After Hours",
+                artist: "The Weeknd",
+                album: "After Hours",
+                duration: 200,
+                artworkIdentifier: nil,
+                lastPlayedAt: thisMorning,
+                playCount: 3
+            ),
+            // Played only last night (before v0.6 session archive existed) -> all 4 preserved!
+            ListeningHistoryItem(
+                id: "song-night-only",
+                title: "Blinding Lights",
+                artist: "The Weeknd",
+                album: "After Hours",
+                duration: 200,
+                artworkIdentifier: nil,
+                lastPlayedAt: lastNight,
+                playCount: 4
+            ),
+        ]
+
+        let recap = ListeningRecapEngine.buildRecap(
+            period: .weekly,
+            sessions: morningSessions,
+            fallbackHistory: historyItems,
+            now: now,
+            calendar: calendar
+        )
+        XCTAssertEqual(recap.totalSessions, 7) // 1 morning + 2 missing + 4 night = 7 (not 8, not 1!)
+        XCTAssertEqual(recap.uniqueSongCount, 2)
+        XCTAssertEqual(recap.hourlyCounts[3], 4)
+        XCTAssertEqual(recap.hourlyCounts[10], 3)
+        XCTAssertEqual(recap.topSongs.first?.id, "song-night-only")
+        XCTAssertEqual(recap.topSongs.first?.playCount, 4)
+    }
 }

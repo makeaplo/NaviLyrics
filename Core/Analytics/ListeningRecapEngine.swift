@@ -159,41 +159,12 @@ nonisolated enum ListeningRecapEngine {
             ?? now.addingTimeInterval(-Double(period.days) * 86_400)
 
         let recentSessions = sessions.filter { $0.startedAt >= cutoff && $0.playedSeconds >= 3 }
-        if !recentSessions.isEmpty {
-            return computeFromSessions(
-                recentSessions,
-                period: period,
-                now: now,
-                isBackfilled: false
-            )
-        }
-
-        // Graceful fallback from ListeningHistoryStore so users immediately see a rich
-        // recap card right after upgrading to v0.6 before new session ledger fills up.
         let recentHistory = fallbackHistory.filter { $0.lastPlayedAt >= cutoff }
-        if !recentHistory.isEmpty {
-            let syntheticSessions = recentHistory.map { item in
-                let effectiveDuration = item.duration > 0 ? item.duration : 210
-                return ListeningSessionRecord(
-                    startedAt: item.lastPlayedAt,
-                    endedAt: item.lastPlayedAt.addingTimeInterval(effectiveDuration),
-                    songID: item.id,
-                    title: item.title,
-                    artist: item.artist,
-                    album: item.album,
-                    durationSeconds: effectiveDuration,
-                    playedSeconds: effectiveDuration * Double(max(item.playCount, 1)),
-                    sourceContext: .unknown,
-                    wasSkipped: false,
-                    wasCompleted: true,
-                    networkType: "wifi",
-                    crossfadeUsed: false,
-                    calendar: calendar
-                )
-            }
-            return computeFromHistory(
-                recentHistory,
-                syntheticSessions: syntheticSessions,
+
+        if !recentSessions.isEmpty || !recentHistory.isEmpty {
+            return computeMergedRecap(
+                sessions: recentSessions,
+                history: recentHistory,
                 period: period,
                 now: now,
                 calendar: calendar
@@ -259,27 +230,37 @@ nonisolated enum ListeningRecapEngine {
 
     // MARK: - Private Computations
 
-    private static func computeFromSessions(
-        _ sessions: [ListeningSessionRecord],
+    /// Combines high-precision `ListeningSessionRecord` entries with any older
+    /// `ListeningHistoryItem` plays (e.g. plays recorded before v0.6's permanent
+    /// session archive existed) without dropping pre-upgrade history or double-counting.
+    private static func computeMergedRecap(
+        sessions: [ListeningSessionRecord],
+        history: [ListeningHistoryItem],
         period: RecapPeriod,
         now: Date,
-        isBackfilled: Bool
+        calendar: Calendar
     ) -> ListeningRecapReport {
         var hourly = Array(repeating: 0, count: 24)
         var slotCounts: [ListeningTimeSlot: Int] = [:]
         var songMap: [String: (title: String, artist: String, album: String, count: Int, seconds: Double)] = [:]
         var artistMap: [String: (count: Int, seconds: Double, songIDs: Set<String>)] = [:]
+        var sessionCountBySongID: [String: Int] = [:]
 
+        var totalPlayEvents = 0
         var totalSeconds: Double = 0
         var completionSum: Double = 0
+        var completionSamples = 0
 
         for s in sessions {
             let hour = min(max(s.hourOfDay, 0), 23)
             hourly[hour] += 1
             let slot = ListeningTimeSlot.slot(forHour: hour)
             slotCounts[slot, default: 0] += 1
+            totalPlayEvents += 1
             totalSeconds += s.playedSeconds
             completionSum += s.completionRatio
+            completionSamples += 1
+            sessionCountBySongID[s.songID, default: 0] += 1
 
             var entry = songMap[s.songID] ?? (s.title, s.artist, s.album, 0, 0)
             entry.count += 1
@@ -294,9 +275,39 @@ nonisolated enum ListeningRecapEngine {
             artistMap[artistName] = aEntry
         }
 
+        var usedHistoryBackfill = false
+        for item in history {
+            let alreadyCounted = sessionCountBySongID[item.id] ?? 0
+            let historicalTotal = max(item.playCount, 1)
+            let missingPlays = max(0, historicalTotal - alreadyCounted)
+            guard missingPlays > 0 else { continue }
+
+            usedHistoryBackfill = true
+            let estDur = item.duration > 0 ? item.duration : 210
+            let addedSeconds = estDur * Double(missingPlays)
+            let hour = min(max(calendar.component(.hour, from: item.lastPlayedAt), 0), 23)
+            hourly[hour] += missingPlays
+            let slot = ListeningTimeSlot.slot(forHour: hour)
+            slotCounts[slot, default: 0] += missingPlays
+            totalPlayEvents += missingPlays
+            totalSeconds += addedSeconds
+
+            var entry = songMap[item.id] ?? (item.title, item.artist, item.album, 0, 0)
+            entry.count += missingPlays
+            entry.seconds += addedSeconds
+            songMap[item.id] = entry
+
+            let artistName = item.artist.isEmpty ? "未知音乐人" : item.artist
+            var aEntry = artistMap[artistName] ?? (0, 0, [])
+            aEntry.count += missingPlays
+            aEntry.seconds += addedSeconds
+            aEntry.songIDs.insert(item.id)
+            artistMap[artistName] = aEntry
+        }
+
         let dominantSlot = slotCounts.max { lhs, rhs in
             lhs.value < rhs.value
-        }?.key ?? .evening
+        }?.key ?? ListeningTimeSlot.current(date: now, calendar: calendar)
 
         let topSongs = songMap
             .map { id, v in
@@ -332,19 +343,21 @@ nonisolated enum ListeningRecapEngine {
             .prefix(5)
             .map { $0 }
 
-        let avgCompletion = sessions.isEmpty ? 0 : completionSum / Double(sessions.count)
+        let avgCompletion = completionSamples > 0
+            ? (completionSum / Double(completionSamples))
+            : 0.92
         let personality = classifyPersonality(
             dominantSlot: dominantSlot,
             avgCompletion: avgCompletion,
             uniqueArtists: artistMap.count,
-            totalSessions: sessions.count,
+            totalSessions: totalPlayEvents,
             topSongPlays: topSongs.first?.playCount ?? 0
         )
 
         return ListeningRecapReport(
             period: period,
             generatedAt: now,
-            totalSessions: sessions.count,
+            totalSessions: totalPlayEvents,
             totalPlayedSeconds: totalSeconds,
             uniqueSongCount: songMap.count,
             uniqueArtistCount: artistMap.count,
@@ -355,99 +368,7 @@ nonisolated enum ListeningRecapEngine {
             topArtists: topArtists,
             personalityTitle: personality.title,
             personalitySubtitle: personality.subtitle,
-            isBackfilledFromHistory: isBackfilled
-        )
-    }
-
-    private static func computeFromHistory(
-        _ items: [ListeningHistoryItem],
-        syntheticSessions: [ListeningSessionRecord],
-        period: RecapPeriod,
-        now: Date,
-        calendar: Calendar
-    ) -> ListeningRecapReport {
-        var hourly = Array(repeating: 0, count: 24)
-        var slotCounts: [ListeningTimeSlot: Int] = [:]
-        var artistMap: [String: (count: Int, seconds: Double, songIDs: Set<String>)] = [:]
-        var totalPlays = 0
-        var totalSeconds: Double = 0
-
-        for item in items {
-            let count = max(item.playCount, 1)
-            let estDur = item.duration > 0 ? item.duration : 210
-            let played = estDur * Double(count)
-            let hour = calendar.component(.hour, from: item.lastPlayedAt)
-            hourly[min(max(hour, 0), 23)] += count
-            slotCounts[ListeningTimeSlot.slot(forHour: hour), default: 0] += count
-            totalPlays += count
-            totalSeconds += played
-
-            let artistName = item.artist.isEmpty ? "未知音乐人" : item.artist
-            var aEntry = artistMap[artistName] ?? (0, 0, [])
-            aEntry.count += count
-            aEntry.seconds += played
-            aEntry.songIDs.insert(item.id)
-            artistMap[artistName] = aEntry
-        }
-
-        let dominantSlot = slotCounts.max { $0.value < $1.value }?.key ?? .evening
-        let topSongs = items
-            .sorted { lhs, rhs in
-                if lhs.playCount != rhs.playCount { return lhs.playCount > rhs.playCount }
-                return lhs.lastPlayedAt > rhs.lastPlayedAt
-            }
-            .prefix(5)
-            .map { item in
-                let estDur = item.duration > 0 ? item.duration : 210
-                return RecapRankedSong(
-                    id: item.id,
-                    title: item.title,
-                    artist: item.artist,
-                    album: item.album,
-                    playCount: max(item.playCount, 1),
-                    totalPlayedSeconds: estDur * Double(max(item.playCount, 1))
-                )
-            }
-
-        let topArtists = artistMap
-            .map { name, v in
-                RecapRankedArtist(
-                    name: name,
-                    playCount: v.count,
-                    totalPlayedSeconds: v.seconds,
-                    uniqueSongCount: v.songIDs.count
-                )
-            }
-            .sorted { lhs, rhs in
-                if lhs.playCount != rhs.playCount { return lhs.playCount > rhs.playCount }
-                return lhs.totalPlayedSeconds > rhs.totalPlayedSeconds
-            }
-            .prefix(5)
-            .map { $0 }
-
-        let personality = classifyPersonality(
-            dominantSlot: dominantSlot,
-            avgCompletion: 0.92,
-            uniqueArtists: artistMap.count,
-            totalSessions: totalPlays,
-            topSongPlays: topSongs.first?.playCount ?? 0
-        )
-
-        return ListeningRecapReport(
-            period: period,
-            generatedAt: now,
-            totalSessions: totalPlays,
-            totalPlayedSeconds: totalSeconds,
-            uniqueSongCount: items.count,
-            uniqueArtistCount: artistMap.count,
-            averageCompletionRatio: 0.92,
-            dominantSlot: dominantSlot,
-            hourlyCounts: hourly,
-            topSongs: topSongs,
-            topArtists: topArtists,
-            personalityTitle: personality.title,
-            personalitySubtitle: personality.subtitle,
-            isBackfilledFromHistory: true
+            isBackfilledFromHistory: usedHistoryBackfill
         )
     }
 
