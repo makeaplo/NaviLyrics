@@ -10,6 +10,9 @@ struct ListeningHistoryItem: Codable, Hashable, Identifiable {
     var artworkIdentifier: String?
     var lastPlayedAt: Date
     var playCount: Int
+    // Older history records did not include audio metadata.
+    var suffix: String?
+    var bitRate: Int?
 
     init(
         id: String,
@@ -19,7 +22,9 @@ struct ListeningHistoryItem: Codable, Hashable, Identifiable {
         duration: TimeInterval,
         artworkIdentifier: String?,
         lastPlayedAt: Date,
-        playCount: Int = 1
+        playCount: Int = 1,
+        suffix: String? = nil,
+        bitRate: Int? = nil
     ) {
         self.id = id
         self.title = title
@@ -29,6 +34,8 @@ struct ListeningHistoryItem: Codable, Hashable, Identifiable {
         self.artworkIdentifier = artworkIdentifier
         self.lastPlayedAt = lastPlayedAt
         self.playCount = max(playCount, 1)
+        self.suffix = suffix
+        self.bitRate = bitRate
     }
 }
 
@@ -105,7 +112,9 @@ final class ListeningHistoryStore {
             item.artist = song.artist
             item.album = song.album
             item.duration = song.duration
-            item.artworkIdentifier = song.artworkIdentifier
+            item.artworkIdentifier = song.artworkIdentifier ?? item.artworkIdentifier
+            item.suffix = song.suffix ?? item.suffix
+            item.bitRate = song.bitRate ?? item.bitRate
             item.lastPlayedAt = event.playedAt
             item.playCount += 1
             items[index] = item
@@ -118,7 +127,9 @@ final class ListeningHistoryStore {
                     album: song.album,
                     duration: song.duration,
                     artworkIdentifier: song.artworkIdentifier,
-                    lastPlayedAt: event.playedAt
+                    lastPlayedAt: event.playedAt,
+                    suffix: song.suffix,
+                    bitRate: song.bitRate
                 )
             )
         }
@@ -223,7 +234,10 @@ final class ListeningHistoryStore {
         for item in incoming {
             if var existing = byID[item.id] {
                 existing.playCount += item.playCount
-                if item.lastPlayedAt > existing.lastPlayedAt {
+                let newer = item.lastPlayedAt > existing.lastPlayedAt
+                if newer || existing.suffix == nil { existing.suffix = item.suffix ?? existing.suffix }
+                if newer || existing.bitRate == nil { existing.bitRate = item.bitRate ?? existing.bitRate }
+                if newer {
                     existing.lastPlayedAt = item.lastPlayedAt
                     existing.title = item.title
                     existing.artist = item.artist

@@ -159,9 +159,13 @@ final class PlayerStore {
     private var hasTriggeredCrossfadeForCurrentTrack = false
     private var currentTrackSeekCount = 0
     private var currentTrackPauseCount = 0
-    private var heartbeatReplenishTask: Task<Void, Never>?
-    private var heartbeatAdvanceWhenReady = false
+    @ObservationIgnored private(set) var heartbeatReplenishTask: Task<Void, Never>?
+    // A batch belongs to the queue, while an advance belongs to the track
+    // that reached its end (which may be later than the prefetch seed).
+    private var pendingHeartbeatAdvance: Int?
     private var heartbeatRecentIDs: [String] = []
+    @ObservationIgnored private(set) var playbackIntentRevision = 0
+    private var failedItemGeneration: Int?
 
     init(defaults: UserDefaults = .standard) {
         persistence = PlaybackPersistenceStore(defaults: defaults)
@@ -252,6 +256,7 @@ final class PlayerStore {
         autoplay: Bool = true,
         source: PlaybackSourceContext = .unknown
     ) {
+        cancelHeartbeatBatch()
         if currentSong?.id != song.id {
             recordSkipIfNeeded()
             emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
@@ -275,6 +280,7 @@ final class PlayerStore {
         source: PlaybackSourceContext = .unknown
     ) {
         guard queue.indices.contains(index) else { return }
+        cancelHeartbeatBatch()
         if currentSong?.id != queue[index].id {
             recordSkipIfNeeded()
             emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
@@ -306,7 +312,13 @@ final class PlayerStore {
 
     func playQueueItem(at index: Int) {
         guard queue.indices.contains(index) else { return }
-        if queueIndex != index { recordSkipIfNeeded() }
+        guard queueIndex != index else {
+            if playbackErrorMessage != nil { retryPlayback() }
+            else if hasCompletedCurrentPlay { play() }
+            return
+        }
+        recordSkipIfNeeded()
+        emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
         persistPlaybackState(force: true)
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
@@ -361,6 +373,9 @@ final class PlayerStore {
         outgoingPlayer: AVQueuePlayer? = nil,
         fadeDuration: TimeInterval = 0
     ) {
+        playbackIntentRevision &+= 1
+        pendingHeartbeatAdvance = nil
+        shouldResumeAfterInterruption = false
         isRestoringPlayback = restoring
         playsAfterRestore = false
         restoreTimeoutTask?.cancel()
@@ -677,6 +692,7 @@ final class PlayerStore {
             }
             return
         }
+        playbackIntentRevision &+= 1
         isHeartbeatModeEnabled = enabled
         persistence.saveHeartbeatModeEnabled(enabled)
         if enabled {
@@ -687,12 +703,7 @@ final class PlayerStore {
             heartbeatStatusMessage = "心动模式已开启 · 队列不足时自动续播"
             checkHeartbeatReplenishIfNeeded()
         } else {
-            heartbeatReplenishTask?.cancel()
-            heartbeatReplenishTask = nil
-            isHeartbeatReplenishing = false
-            heartbeatAdvanceWhenReady = false
-            heartbeatRecentIDs.removeAll()
-            heartbeatStatusMessage = nil
+            cancelHeartbeatBatch()
         }
         updateRemoteCommandAvailability()
     }
@@ -701,13 +712,22 @@ final class PlayerStore {
         setHeartbeatMode(!isHeartbeatModeEnabled)
     }
 
+    private func cancelHeartbeatBatch() {
+        heartbeatReplenishTask?.cancel()
+        heartbeatReplenishTask = nil
+        isHeartbeatReplenishing = false
+        pendingHeartbeatAdvance = nil
+        heartbeatRecentIDs.removeAll()
+        heartbeatStatusMessage = nil
+    }
+
     func requestHeartbeatReplenishNow(advanceWhenReady: Bool = false) {
-        guard let seed = currentSong,
+        guard isHeartbeatModeEnabled, let seed = currentSong,
               let provider = onHeartbeatReplenishNeeded else {
             return
         }
         if advanceWhenReady {
-            heartbeatAdvanceWhenReady = true
+            pendingHeartbeatAdvance = playbackGeneration
         }
         if heartbeatReplenishTask != nil {
             return
@@ -716,18 +736,18 @@ final class PlayerStore {
         heartbeatStatusMessage = "心动模式正在挑选下一批曲目…"
         let recentWindow = Array(queue.suffix(12))
         let excludedIDs = Set(queue.suffix(36).map(\.id)).union(heartbeatRecentIDs)
-        let startGeneration = playbackGeneration
-
         heartbeatReplenishTask = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
             let additions = await provider(seed, recentWindow, excludedIDs)
-            guard let self else { return }
+            // A cancelled provider can still return after a new request has
+            // started. Never clear the new task's state from the old task.
+            guard !Task.isCancelled, let self, self.isHeartbeatModeEnabled else { return }
             self.heartbeatReplenishTask = nil
             self.isHeartbeatReplenishing = false
 
-            let shouldAdvance = self.heartbeatAdvanceWhenReady
-            self.heartbeatAdvanceWhenReady = false
+            let shouldAdvance = self.pendingHeartbeatAdvance == self.playbackGeneration
+            self.pendingHeartbeatAdvance = nil
 
-            guard !Task.isCancelled else { return }
             guard !additions.isEmpty else {
                 self.heartbeatStatusMessage = "曲库暂未匹配到更多新歌"
                 if shouldAdvance {
@@ -751,7 +771,6 @@ final class PlayerStore {
             self.updateRemoteCommandAvailability()
 
             if shouldAdvance,
-               self.playbackGeneration == startGeneration,
                let idx = self.queueIndex,
                self.queue.indices.contains(idx + 1) {
                 self.queueIndex = idx + 1
@@ -954,6 +973,11 @@ final class PlayerStore {
 
     func play() {
         guard let currentSong else { return }
+        if failedItemGeneration == playbackGeneration {
+            retryPlayback()
+            return
+        }
+        playbackIntentRevision &+= 1
         if isRestoringPlayback {
             playsAfterRestore = true
             return
@@ -1008,6 +1032,10 @@ final class PlayerStore {
     }
 
     func pause() {
+        playbackIntentRevision &+= 1
+        pendingHeartbeatAdvance = nil
+        playsAfterRestore = false
+        shouldResumeAfterInterruption = false
         guard currentSong != nil else { return }
         if isPlaying {
             currentTrackPauseCount += 1
@@ -1071,11 +1099,8 @@ final class PlayerStore {
         flacSwapSeekTask = nil
         remoteSeekCoalesceTask?.cancel()
         remoteSeekCoalesceTask = nil
-        heartbeatReplenishTask?.cancel()
-        heartbeatReplenishTask = nil
-        isHeartbeatReplenishing = false
-        heartbeatAdvanceWhenReady = false
-        heartbeatRecentIDs.removeAll()
+        playbackIntentRevision &+= 1
+        cancelHeartbeatBatch()
         audioSessionActivationTask?.cancel()
         audioSessionActivationTask = nil
         playbackGeneration &+= 1
@@ -1109,6 +1134,8 @@ final class PlayerStore {
             return
         }
         if source != "restore" {
+            playbackIntentRevision &+= 1
+            pendingHeartbeatAdvance = nil
             currentTrackSeekCount += 1
         }
         let upperBound = duration > 0 ? duration : max(time, 0)
@@ -1230,6 +1257,7 @@ final class PlayerStore {
         resumePlaying: Bool,
         source: String
     ) {
+        playbackGeneration &+= 1
         let generation = playbackGeneration
         let item = Self.makePlayerItem(url: localURL)
         let newPlayer = AVQueuePlayer(items: [item])
@@ -1792,6 +1820,8 @@ final class PlayerStore {
         autoplay: Bool
     ) {
         guard queue.indices.contains(index) else { return }
+        playbackIntentRevision &+= 1
+        pendingHeartbeatAdvance = nil
         let song = queue[index]
         isRestoringPlayback = false
         playsAfterRestore = false
@@ -1910,6 +1940,11 @@ final class PlayerStore {
     }
 
     private func handlePlaybackFailure(message: String?) {
+        // KVO and AVPlayerItemFailedToPlayToEndTime can describe the same failure.
+        guard failedItemGeneration != playbackGeneration else { return }
+        failedItemGeneration = playbackGeneration
+        pendingHeartbeatAdvance = nil
+        playsAfterRestore = false
         PlaybackDiagnosticsLog.shared.record(
             category: "Player",
             event: "playbackFailure",
@@ -2274,8 +2309,9 @@ final class PlayerStore {
         switch type {
         case .began:
             ownsAudioSession = false
-            shouldResumeAfterInterruption = isPlaying
+            let wasPlaying = isPlaying
             pause()
+            shouldResumeAfterInterruption = wasPlaying
         case .ended:
             let options = AVAudioSession.InterruptionOptions(
                 rawValue: rawOptions ?? 0

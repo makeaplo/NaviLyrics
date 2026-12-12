@@ -414,7 +414,9 @@ struct ForYouView: View {
                     coverArt: item.artworkIdentifier,
                     size: 900
                 ),
-                artworkIdentifier: item.artworkIdentifier
+                artworkIdentifier: item.artworkIdentifier,
+                suffix: item.suffix,
+                bitRate: item.bitRate
             )
         }
     }
@@ -515,7 +517,9 @@ struct SmartSongListView: View {
                     coverArt: item.artworkIdentifier,
                     size: 900
                 ),
-                artworkIdentifier: item.artworkIdentifier
+                artworkIdentifier: item.artworkIdentifier,
+                suffix: item.suffix,
+                bitRate: item.bitRate
             )
         }
         player.load(queue: queue, startingAt: index)

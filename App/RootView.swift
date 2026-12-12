@@ -457,7 +457,7 @@ private struct LiquidGlassMiniPlayerAccessory: View {
                             .lineLimit(1)
                         if !isInline {
                             Text(player.playbackErrorMessage != nil
-                                 ? "播放失败 · 点按重试"
+                                 ? "播放失败 · 右侧重试"
                                  : (player.isRestoringPlayback ? "正在恢复播放位置…"
                                     : (player.currentSong?.artist ?? "")))
                                 .font(.caption2)
@@ -728,7 +728,7 @@ private struct MiniPlayerBar: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.9)
                             Text(player.playbackErrorMessage != nil
-                                 ? "播放失败 · 点按重试"
+                                 ? "播放失败 · 右侧重试"
                                  : (player.isRestoringPlayback ? "正在恢复播放位置…"
                                     : (player.currentSong?.artist ?? "")))
                                 .font(.caption)

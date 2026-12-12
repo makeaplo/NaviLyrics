@@ -432,8 +432,8 @@ struct HomeView: View {
                                     artist: item.artist,
                                     album: item.album,
                                     duration: item.duration,
-                                    suffix: nil,
-                                    bitRate: nil,
+                                    suffix: item.suffix,
+                                    bitRate: item.bitRate,
                                     coverArt: item.artworkIdentifier,
                                     isStarred: favorites.isFavorite(songID: item.id)
                                 )
@@ -453,7 +453,9 @@ struct HomeView: View {
                                 duration: item.duration,
                                 streamURL: client.streamURL(songID: item.id),
                                 artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 900),
-                                artworkIdentifier: item.artworkIdentifier
+                                artworkIdentifier: item.artworkIdentifier,
+                                suffix: item.suffix,
+                                bitRate: item.bitRate
                             )
                             player.enqueue([song], afterCurrent: true)
                             AnalyticsEventStore.shared.trackUI("swipe_play_next", screen: "home_rediscover")
@@ -538,8 +540,8 @@ struct HomeView: View {
                                     artist: item.artist,
                                     album: item.album,
                                     duration: item.duration,
-                                    suffix: nil,
-                                    bitRate: nil,
+                                    suffix: item.suffix,
+                                    bitRate: item.bitRate,
                                     coverArt: item.artworkIdentifier,
                                     isStarred: favorites.isFavorite(songID: item.id)
                                 )
@@ -559,7 +561,9 @@ struct HomeView: View {
                                 duration: item.duration,
                                 streamURL: client.streamURL(songID: item.id),
                                 artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 900),
-                                artworkIdentifier: item.artworkIdentifier
+                                artworkIdentifier: item.artworkIdentifier,
+                                suffix: item.suffix,
+                                bitRate: item.bitRate
                             )
                             player.enqueue([song], afterCurrent: true)
                             AnalyticsEventStore.shared.trackUI("swipe_play_next", screen: "home_recent")
@@ -589,6 +593,10 @@ struct HomeView: View {
         isStartingShuffle = true
         defer { isStartingShuffle = false }
 
+        let intent = player.playbackIntentRevision
+        func stillRequested() -> Bool {
+            !Task.isCancelled && intent == player.playbackIntentRevision && session.isCurrentClient(client)
+        }
         var pool: [SubsonicSong] = []
         var seen = Set<String>()
 
@@ -601,6 +609,7 @@ struct HomeView: View {
         }
         let sampleAlbums = Array(session.albums.shuffled().prefix(6))
         for album in sampleAlbums {
+            guard stillRequested() else { return }
             if let songs = try? await client.songs(inAlbum: album.id) {
                 for song in songs.shuffled() where seen.insert(song.id).inserted {
                     pool.append(song)
@@ -610,14 +619,15 @@ struct HomeView: View {
             if pool.count >= 24 { break }
         }
 
+        guard stillRequested() else { return }
         let picked = Array(pool.shuffled().prefix(16))
         guard !picked.isEmpty else {
             quickShuffleError = "当前音乐库里还没有可播放的歌曲。"
             return
         }
         let queue = picked.map { client.makeNowPlayingSong(from: $0) }
-        player.setHeartbeatMode(true)
         player.load(queue: queue, startingAt: 0, source: .heartbeatMode)
+        player.setHeartbeatMode(true)
         AnalyticsEventStore.shared.trackUI(
             "start_heartbeat_mode",
             screen: "home",
@@ -641,7 +651,9 @@ struct HomeView: View {
                 duration: entry.duration,
                 streamURL: client.streamURL(songID: entry.id),
                 artworkURL: client.coverURL(coverArt: entry.artworkIdentifier, size: 900),
-                artworkIdentifier: entry.artworkIdentifier
+                artworkIdentifier: entry.artworkIdentifier,
+                suffix: entry.suffix,
+                bitRate: entry.bitRate
             )
         }
         player.load(queue: queue, startingAt: index, source: .homeRecent)
@@ -663,7 +675,9 @@ struct HomeView: View {
                 duration: entry.duration,
                 streamURL: client.streamURL(songID: entry.id),
                 artworkURL: client.coverURL(coverArt: entry.artworkIdentifier, size: 900),
-                artworkIdentifier: entry.artworkIdentifier
+                artworkIdentifier: entry.artworkIdentifier,
+                suffix: entry.suffix,
+                bitRate: entry.bitRate
             )
         }
         player.load(queue: queue, startingAt: index, source: .homeRediscover)

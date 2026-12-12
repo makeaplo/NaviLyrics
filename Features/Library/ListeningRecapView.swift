@@ -394,8 +394,9 @@ struct ListeningRecapView: View {
                 duration: historyMatch?.duration ?? 0,
                 streamURL: client.streamURL(songID: song.id),
                 artworkURL: client.coverURL(coverArt: historyMatch?.artworkIdentifier, size: 600),
-                suffix: nil,
-                bitRate: nil
+                artworkIdentifier: historyMatch?.artworkIdentifier,
+                suffix: historyMatch?.suffix,
+                bitRate: historyMatch?.bitRate
             )
         }
         guard queue.indices.contains(index) else { return }

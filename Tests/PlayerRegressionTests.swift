@@ -176,6 +176,29 @@ final class PlayerRegressionTests: XCTestCase {
     }
 
     @MainActor
+    func testPauseDuringRetryDoesNotResumeWhenSeekCompletes() async throws {
+        let suite = "PlayerRetry.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try writeSilentAudio(to: url)
+        let player = PlayerStore(defaults: defaults)
+        defer { player.reset() }
+        let track = NowPlayingSong(id: "retry", title: "Retry", artist: "", album: "",
+                                   duration: 2, streamURL: url, artworkURL: nil)
+        player.load(song: track, autoplay: false)
+        player.retryPlayback()
+        player.pause()
+        for _ in 0..<500 where player.isRestoringPlayback {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(player.isRestoringPlayback)
+        XCTAssertNil(player.playbackErrorMessage)
+        XCTAssertFalse(player.isPlaying)
+    }
+
+    @MainActor
     func testSingleSongQueueFinishesWithoutStuckBufferingAndReplaysCleanlyFromZero() async throws {
         let suite = "PlayerSingleSongFinish.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

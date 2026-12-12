@@ -8,6 +8,8 @@ nonisolated struct RediscoverTrackItem: Identifiable, Hashable, Sendable {
     let album: String
     let duration: TimeInterval
     let artworkIdentifier: String?
+    let suffix: String?
+    let bitRate: Int?
     let daysSinceLastPlay: Int?
     let playCount: Int
 }
@@ -87,6 +89,8 @@ nonisolated enum HomeDiscoveryEngine {
                     album: item.album,
                     duration: item.duration,
                     artworkIdentifier: item.artworkIdentifier,
+                    suffix: item.suffix,
+                    bitRate: item.bitRate,
                     daysSinceLastPlay: max(30, Int(now.timeIntervalSince(item.lastPlayedAt) / 86_400)),
                     playCount: item.playCount
                 )
@@ -118,6 +122,8 @@ nonisolated enum HomeDiscoveryEngine {
                     album: item.album,
                     duration: item.duration,
                     artworkIdentifier: item.artworkIdentifier,
+                    suffix: item.suffix,
+                    bitRate: item.bitRate,
                     daysSinceLastPlay: max(7, Int(now.timeIntervalSince(item.lastPlayedAt) / 86_400)),
                     playCount: item.playCount
                 )
@@ -140,6 +146,8 @@ nonisolated enum HomeDiscoveryEngine {
                     album: song.album,
                     duration: song.duration,
                     artworkIdentifier: song.coverArt,
+                    suffix: song.suffix,
+                    bitRate: song.bitRate,
                     daysSinceLastPlay: nil,
                     playCount: 0
                 )
