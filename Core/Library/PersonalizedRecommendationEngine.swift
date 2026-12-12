@@ -6,6 +6,7 @@ nonisolated enum RecommendationReason: Hashable, Sendable {
     case favoriteAlbum(String)
     case familiarArtist(String)
     case revisitArtist(String)
+    case timeOfDayArtist(ListeningTimeSlot, String)
     case discover
 
     var title: String {
@@ -18,6 +19,8 @@ nonisolated enum RecommendationReason: Hashable, Sendable {
             "因为你常听 \(artist)"
         case let .revisitArtist(artist):
             "你有一段时间没听 \(artist)"
+        case let .timeOfDayArtist(slot, artist):
+            "你在\(slot.title)常听 \(artist)"
         case .discover:
             "为你发现"
         }
@@ -38,10 +41,17 @@ nonisolated struct PersonalizedRecommendationEngine {
         songs: [SubsonicSong],
         behavior: [PlaybackBehaviorSummary],
         favorites: [SubsonicSong],
+        timeOfDayProfile: TimeOfDayAffinityProfile? = nil,
         limit: Int = 8
     ) async throws -> [PersonalizedRecommendation] {
         try Task.checkCancellation()
-        let recommendations = recommend(songs: songs, behavior: behavior, favorites: favorites, limit: limit)
+        let recommendations = recommend(
+            songs: songs,
+            behavior: behavior,
+            favorites: favorites,
+            timeOfDayProfile: timeOfDayProfile,
+            limit: limit
+        )
         try Task.checkCancellation()
         return recommendations
     }
@@ -51,6 +61,7 @@ nonisolated struct PersonalizedRecommendationEngine {
         behavior: [PlaybackBehaviorSummary],
         favorites: [SubsonicSong],
         excludedSongIDs: Set<String> = [],
+        timeOfDayProfile: TimeOfDayAffinityProfile? = nil,
         now: Date = Date(),
         limit: Int = 8
     ) -> [PersonalizedRecommendation] {
@@ -70,7 +81,8 @@ nonisolated struct PersonalizedRecommendationEngine {
         )
 
         guard !favoriteIDs.isEmpty
-                || behavior.contains(where: \.hasPositiveSignal) else {
+                || behavior.contains(where: \.hasPositiveSignal)
+                || (timeOfDayProfile?.isEmpty == false) else {
             return []
         }
 
@@ -90,6 +102,7 @@ nonisolated struct PersonalizedRecommendationEngine {
                 favoriteAlbums: favoriteAlbums,
                 artistSignals: artistSignals,
                 albumSignals: albumSignals,
+                timeOfDayProfile: timeOfDayProfile,
                 now: now
             )
             guard score > 0 else { return nil }
@@ -102,6 +115,7 @@ nonisolated struct PersonalizedRecommendationEngine {
                     favoriteArtists: favoriteArtists,
                     favoriteAlbums: favoriteAlbums,
                     artistSignals: artistSignals,
+                    timeOfDayProfile: timeOfDayProfile,
                     now: now
                 )
             )
@@ -163,6 +177,7 @@ nonisolated struct PersonalizedRecommendationEngine {
         favoriteAlbums: Set<String>,
         artistSignals: [String: ArtistSignal],
         albumSignals: [String: AlbumSignal],
+        timeOfDayProfile: TimeOfDayAffinityProfile?,
         now: Date
     ) -> Double {
         var score = 8.0
@@ -175,6 +190,14 @@ nonisolated struct PersonalizedRecommendationEngine {
         }
         if favoriteAlbums.contains(song.album) {
             score += 28
+        }
+        if let profile = timeOfDayProfile {
+            if let artistAffinity = profile.artistAffinities[song.artist], artistAffinity > 0 {
+                score += artistAffinity * 20
+            }
+            if let songAffinity = profile.songAffinities[song.id], songAffinity > 0 {
+                score += songAffinity * 12
+            }
         }
 
         if let signal = artistSignals[song.artist] {
@@ -219,8 +242,14 @@ nonisolated struct PersonalizedRecommendationEngine {
         favoriteArtists: Set<String>,
         favoriteAlbums: Set<String>,
         artistSignals: [String: ArtistSignal],
+        timeOfDayProfile: TimeOfDayAffinityProfile?,
         now: Date
     ) -> RecommendationReason {
+        if let profile = timeOfDayProfile,
+           !song.artist.isEmpty,
+           (profile.artistAffinities[song.artist] ?? 0) >= 0.45 {
+            return .timeOfDayArtist(profile.slot, song.artist)
+        }
         if favoriteArtists.contains(song.artist) {
             return .favoriteArtist(song.artist)
         }
@@ -395,29 +424,40 @@ final class PersonalizedRecommendationCache {
             case favoriteAlbum
             case familiarArtist
             case revisitArtist
+            case timeOfDayArtist
             case discover
         }
 
         let kind: Kind
         let value: String?
+        let slotRawValue: String?
 
         init(_ reason: RecommendationReason) {
             switch reason {
             case let .favoriteArtist(artist):
                 kind = .favoriteArtist
                 value = artist
+                slotRawValue = nil
             case let .favoriteAlbum(album):
                 kind = .favoriteAlbum
                 value = album
+                slotRawValue = nil
             case let .familiarArtist(artist):
                 kind = .familiarArtist
                 value = artist
+                slotRawValue = nil
             case let .revisitArtist(artist):
                 kind = .revisitArtist
                 value = artist
+                slotRawValue = nil
+            case let .timeOfDayArtist(slot, artist):
+                kind = .timeOfDayArtist
+                value = artist
+                slotRawValue = slot.rawValue
             case .discover:
                 kind = .discover
                 value = nil
+                slotRawValue = nil
             }
         }
 
@@ -435,6 +475,13 @@ final class PersonalizedRecommendationCache {
             case .revisitArtist:
                 guard let value else { return nil }
                 return .revisitArtist(value)
+            case .timeOfDayArtist:
+                guard let value,
+                      let slotRawValue,
+                      let slot = ListeningTimeSlot(rawValue: slotRawValue) else {
+                    return nil
+                }
+                return .timeOfDayArtist(slot, value)
             case .discover:
                 return .discover
             }

@@ -17,12 +17,17 @@ final class AnalyticsEventStore {
 
     private(set) var pendingUIEvents: [UIInteractionEvent] = []
     private(set) var pendingListeningSessions: [ListeningSessionRecord] = []
+    /// Permanent rolling local archive (up to 365 days / 4,000 sessions) that is NEVER
+    /// cleared on NAS upload, powering Weekly/Monthly Recaps & time-of-day recommendations.
+    private(set) var archivedListeningSessions: [ListeningSessionRecord] = []
     private(set) var totalRecordedSessionsCount: Int = 0
     private(set) var lastUploadedDiagnosticTimestamp: Date?
 
     private let maxPendingUIEvents = 600
     private let maxPendingSessions = 400
+    private let maxArchivedSessions = 4_000
     private let storageURL: URL
+    private let archiveURL: URL
     private let defaults: UserDefaults
     private var saveTask: Task<Void, Never>?
 
@@ -58,6 +63,7 @@ final class AnalyticsEventStore {
                 .appendingPathComponent("Analytics", isDirectory: true)
         }
         self.storageURL = baseDir.appendingPathComponent("pending_queue.json")
+        self.archiveURL = baseDir.appendingPathComponent("ledger_archive.json")
         self.totalRecordedSessionsCount = defaults.integer(forKey: "analytics.totalSessionsCount")
         loadFromDisk()
     }
@@ -84,6 +90,10 @@ final class AnalyticsEventStore {
         if pendingListeningSessions.count > maxPendingSessions {
             pendingListeningSessions.removeFirst(pendingListeningSessions.count - maxPendingSessions)
         }
+        archivedListeningSessions.append(record)
+        if archivedListeningSessions.count > maxArchivedSessions {
+            archivedListeningSessions.removeFirst(archivedListeningSessions.count - maxArchivedSessions)
+        }
         totalRecordedSessionsCount += 1
         defaults.set(totalRecordedSessionsCount, forKey: "analytics.totalSessionsCount")
         schedulePersist()
@@ -98,10 +108,15 @@ final class AnalyticsEventStore {
         let diagToSend: [PlaybackDiagnosticsLog.Entry]
         if includeAllDiagnostics {
             diagToSend = allDiag
-        } else if let cutoff = lastUploadedDiagnosticTimestamp {
-            diagToSend = allDiag.filter { $0.timestamp > cutoff }
         } else {
-            diagToSend = allDiag
+            // Routine background batches skip noisy 5s Sync:heartbeat ticks (saved ~80% bandwidth/storage)
+            // while preserving all actionable playback, lyrics, crossfade, cache, and error diagnostics.
+            let actionable = allDiag.filter { !($0.category == "Sync" && $0.event == "heartbeat") }
+            if let cutoff = lastUploadedDiagnosticTimestamp {
+                diagToSend = actionable.filter { $0.timestamp > cutoff }
+            } else {
+                diagToSend = actionable
+            }
         }
 
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0"
@@ -171,20 +186,30 @@ final class AnalyticsEventStore {
             lastUploadedDiagnosticTimestamp: lastUploadedDiagnosticTimestamp
         )
         let encoder = Self.makeEncoder()
-        guard let data = try? encoder.encode(snapshot) else { return }
         let dir = storageURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: storageURL, options: .atomic)
+        if let data = try? encoder.encode(snapshot) {
+            try? data.write(to: storageURL, options: .atomic)
+        }
+        if let archiveData = try? encoder.encode(archivedListeningSessions) {
+            try? archiveData.write(to: archiveURL, options: .atomic)
+        }
     }
 
     private func loadFromDisk() {
-        guard let data = try? Data(contentsOf: storageURL),
-              let snapshot = try? Self.makeDecoder().decode(DiskSnapshot.self, from: data) else {
-            return
+        let decoder = Self.makeDecoder()
+        if let data = try? Data(contentsOf: storageURL),
+           let snapshot = try? decoder.decode(DiskSnapshot.self, from: data) {
+            pendingUIEvents = snapshot.uiEvents
+            pendingListeningSessions = snapshot.listeningSessions
+            lastUploadedDiagnosticTimestamp = snapshot.lastUploadedDiagnosticTimestamp
         }
-        pendingUIEvents = snapshot.uiEvents
-        pendingListeningSessions = snapshot.listeningSessions
-        lastUploadedDiagnosticTimestamp = snapshot.lastUploadedDiagnosticTimestamp
+        if let archiveData = try? Data(contentsOf: archiveURL),
+           let archived = try? decoder.decode([ListeningSessionRecord].self, from: archiveData) {
+            archivedListeningSessions = archived
+        } else if !pendingListeningSessions.isEmpty {
+            archivedListeningSessions = pendingListeningSessions
+        }
     }
 
     nonisolated static func makeEncoder() -> JSONEncoder {

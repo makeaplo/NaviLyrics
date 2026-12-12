@@ -14,6 +14,7 @@ struct PlaylistsView: View {
     @State private var loadRevision = 0
     @State private var requestRevision = UUID()
     @State private var showCreatePlaylist = false
+    @State private var showAIMoodPlaylist = false
     @State private var editingPlaylist: SubsonicPlaylist?
     @State private var playlistToDelete: SubsonicPlaylist?
     @State private var operationErrorMessage: String?
@@ -99,6 +100,11 @@ struct PlaylistsView: View {
                 loadRevision &+= 1
             }
         }
+        .sheet(isPresented: $showAIMoodPlaylist) {
+            AIMoodPlaylistSheet(client: client) {
+                loadRevision &+= 1
+            }
+        }
         .sheet(item: $editingPlaylist) { playlist in
             PlaylistEditorView(client: client, playlist: playlist) {
                 loadRevision &+= 1
@@ -142,11 +148,26 @@ struct PlaylistsView: View {
     }
 
     private var playlistsHeaderBar: some View {
-        HStack(alignment: .center) {
+        HStack(alignment: .center, spacing: 10) {
             Text("歌单")
                 .font(.system(size: 30, weight: .bold))
                 .foregroundStyle(.primary)
             Spacer()
+            Button {
+                showAIMoodPlaylist = true
+            } label: {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.purple)
+                    .frame(width: 34, height: 34)
+                    .background(
+                        Circle()
+                            .fill(Color.purple.opacity(colorScheme == .dark ? 0.22 : 0.12))
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("AI 氛围歌单")
+
             Button {
                 showCreatePlaylist = true
             } label: {
@@ -204,7 +225,7 @@ struct PlaylistsView: View {
                 if !favorites.songs.isEmpty {
                     Button {
                         let queue = favorites.songs.map { client.makeNowPlayingSong(from: $0) }
-                        player.load(queue: queue, startingAt: 0)
+                        player.load(queue: queue, startingAt: 0, source: .favorites)
                         playerPresentation.wrappedValue = true
                     } label: {
                         Image(systemName: "play.fill")
@@ -698,20 +719,20 @@ struct PlaylistDetailView: View {
 
     private func play(at index: Int) {
         guard songs.indices.contains(index) else { return }
-        player.load(queue: playbackQueue(from: songs), startingAt: index)
+        player.load(queue: playbackQueue(from: songs), startingAt: index, source: .playlist)
         playerPresentation.wrappedValue = true
     }
 
     private func playAll() {
         guard !songs.isEmpty else { return }
-        player.load(queue: playbackQueue(from: songs), startingAt: 0)
+        player.load(queue: playbackQueue(from: songs), startingAt: 0, source: .playlist)
         playerPresentation.wrappedValue = true
     }
 
     private func shufflePlay() {
         let shuffledSongs = songs.shuffled()
         guard !shuffledSongs.isEmpty else { return }
-        player.load(queue: playbackQueue(from: shuffledSongs), startingAt: 0)
+        player.load(queue: playbackQueue(from: shuffledSongs), startingAt: 0, source: .playlist)
         playerPresentation.wrappedValue = true
     }
 

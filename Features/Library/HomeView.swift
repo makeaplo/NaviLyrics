@@ -17,6 +17,8 @@ struct HomeView: View {
     @Environment(\.bottomBarClearance) private var bottomBarClearance
 
     @State private var showSettings = false
+    @State private var showRecap = false
+    @State private var showAIMoodPlaylist = false
     @State private var recommendations: [PersonalizedRecommendation] = []
     @State private var isLoadingRecommendations = false
     @State private var recommendationErrorMessage: String?
@@ -40,6 +42,10 @@ struct HomeView: View {
                     }
 
                     quickListenSection(client: client)
+
+                    if hasRecapSignal {
+                        recapBannerSection
+                    }
 
                     if !visibleRecommendations.isEmpty || isLoadingRecommendations || recommendationErrorMessage != nil {
                         recommendationsSection(client: client)
@@ -78,6 +84,16 @@ struct HomeView: View {
         .toolbar(.hidden, for: .navigationBar)
         .sheet(isPresented: $showSettings) {
             SettingsView()
+        }
+        .sheet(isPresented: $showRecap) {
+            if let client = session.client {
+                ListeningRecapView(client: client)
+            }
+        }
+        .sheet(isPresented: $showAIMoodPlaylist) {
+            if let client = session.client {
+                AIMoodPlaylistSheet(client: client)
+            }
         }
         .alert(
             "无法随机开听",
@@ -126,31 +142,126 @@ struct HomeView: View {
 
     private func quickListenSection(client: SubsonicClient) -> some View {
         Section {
-            Button {
-                Task { await startQuickShuffle(using: client) }
-            } label: {
-                HStack(spacing: 8) {
-                    if isStartingShuffle {
-                        ProgressView()
-                            .tint(.white)
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "shuffle")
+            HStack(spacing: 10) {
+                Button {
+                    Task { await startQuickShuffle(using: client) }
+                } label: {
+                    HStack(spacing: 6) {
+                        if isStartingShuffle {
+                            ProgressView()
+                                .tint(.white)
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "shuffle")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        Text(isStartingShuffle ? "挑选曲目…" : "随便听听")
                             .font(.subheadline.weight(.semibold))
                     }
-                    Text(isStartingShuffle ? "正在挑选曲目…" : "随便听听")
-                        .font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .background(Color.accentColor, in: Capsule(style: .continuous))
+                    .contentShape(Capsule(style: .continuous))
                 }
-                .foregroundStyle(.white)
-                .frame(maxWidth: .infinity)
-                .frame(height: 44)
-                .background(Color.accentColor, in: Capsule())
+                .buttonStyle(.plain)
+                .disabled(isStartingShuffle || session.albums.isEmpty)
+
+                Button {
+                    showAIMoodPlaylist = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                        Text("AI 氛围歌单")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .foregroundStyle(.purple)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .background(
+                        Color.purple.opacity(colorScheme == .dark ? 0.22 : 0.12),
+                        in: Capsule(style: .continuous)
+                    )
+                    .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(session.albums.isEmpty)
             }
-            .buttonStyle(.plain)
-            .disabled(isStartingShuffle || session.albums.isEmpty)
             .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             .listRowBackground(Color.clear)
         }
+    }
+
+    private var weeklyRecapPreview: ListeningRecapReport {
+        ListeningRecapEngine.buildRecap(
+            period: .weekly,
+            sessions: AnalyticsEventStore.shared.archivedListeningSessions,
+            fallbackHistory: history.items
+        )
+    }
+
+    private var hasRecapSignal: Bool {
+        weeklyRecapPreview.totalSessions > 0
+    }
+
+    private var recapBannerSection: some View {
+        let recap = weeklyRecapPreview
+        return Section {
+            Button {
+                AnalyticsEventStore.shared.trackUI("open_recap", screen: "home")
+                showRecap = true
+            } label: {
+                HStack(spacing: 13) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.indigo, Color.purple, Color.pink],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
+                            .frame(width: 46, height: 46)
+                        Image(systemName: recap.dominantSlot.systemImage)
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(.white)
+                    }
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text("本周听歌回顾")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(recap.personalityTitle)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.purple)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.purple.opacity(0.14), in: Capsule())
+                        }
+                        Text(recapSubtitle(for: recap))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func recapSubtitle(for recap: ListeningRecapReport) -> String {
+        if let topArtist = recap.topArtists.first {
+            return "近 7 天收听 \(recap.formattedListeningTime) · 最常听 \(topArtist.name)"
+        }
+        return "近 7 天收听 \(recap.formattedListeningTime) · 共 \(recap.totalSessions) 次播放"
     }
 
     @ViewBuilder
@@ -182,7 +293,10 @@ struct HomeView: View {
                                 artworkURL: client.coverURL(coverArt: recommendation.song.coverArt, size: 400),
                                 size: 140
                             ) {
-                                player.load(song: client.makeNowPlayingSong(from: recommendation.song))
+                                player.load(
+                                    song: client.makeNowPlayingSong(from: recommendation.song),
+                                    source: .homeRecommend
+                                )
                                 playerPresentation.wrappedValue = true
                             }
                         }
@@ -393,7 +507,7 @@ struct HomeView: View {
                 return
             }
             let queue = picked.map { client.makeNowPlayingSong(from: $0) }
-            player.load(queue: queue, startingAt: 0)
+            player.load(queue: queue, startingAt: 0, source: .homeShuffle)
             playerPresentation.wrappedValue = true
         }
     }
@@ -416,7 +530,7 @@ struct HomeView: View {
                 artworkIdentifier: entry.artworkIdentifier
             )
         }
-        player.load(queue: queue, startingAt: index)
+        player.load(queue: queue, startingAt: index, source: .homeRecent)
         playerPresentation.wrappedValue = true
     }
 
@@ -438,7 +552,7 @@ struct HomeView: View {
                 artworkIdentifier: entry.artworkIdentifier
             )
         }
-        player.load(queue: queue, startingAt: index)
+        player.load(queue: queue, startingAt: index, source: .homeRediscover)
         playerPresentation.wrappedValue = true
     }
 
@@ -465,7 +579,8 @@ struct HomeView: View {
             "\(item.id):\(item.playCount):\(item.completionCount):\(item.skipCount)"
         }.joined(separator: "|")
         let favSig = favorites.songs.map(\.id).sorted().joined(separator: ",")
-        return "\(behaviorSig)||\(favSig)"
+        let slot = ListeningTimeSlot.current().rawValue
+        return "\(slot)||\(behaviorSig)||\(favSig)"
     }
 
     private func loadRecommendations(
@@ -531,10 +646,15 @@ struct HomeView: View {
         }
 
         do {
+            let timeProfile = ListeningRecapEngine.buildTimeOfDayProfile(
+                sessions: AnalyticsEventStore.shared.archivedListeningSessions,
+                for: ListeningTimeSlot.current()
+            )
             let loaded = try await PersonalizedRecommendationEngine.recommendInBackground(
                 songs: candidateSongs,
                 behavior: behavior.items,
                 favorites: favorites.songs,
+                timeOfDayProfile: timeProfile.isEmpty ? nil : timeProfile,
                 limit: 8
             )
             guard loadRevision == revision else { return }

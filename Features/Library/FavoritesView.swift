@@ -87,7 +87,7 @@ struct FavoritesView: View {
     private func play(at index: Int) {
         guard favorites.songs.indices.contains(index) else { return }
         let queue = favorites.songs.map { client.makeNowPlayingSong(from: $0) }
-        player.load(queue: queue, startingAt: index)
+        player.load(queue: queue, startingAt: index, source: .favorites)
         playerPresentation.wrappedValue = true
     }
 

@@ -190,13 +190,13 @@ struct AlbumView: View {
 
     private func play(_ song: SubsonicSong, at index: Int) {
         guard songs.indices.contains(index) else { return }
-        player.load(queue: playbackQueue(from: songs), startingAt: index)
+        player.load(queue: playbackQueue(from: songs), startingAt: index, source: .album)
         playerPresentation.wrappedValue = true
     }
 
     private func playAll() {
         guard !songs.isEmpty else { return }
-        player.load(queue: playbackQueue(from: songs), startingAt: 0)
+        player.load(queue: playbackQueue(from: songs), startingAt: 0, source: .album)
         playerPresentation.wrappedValue = true
     }
 
@@ -205,7 +205,8 @@ struct AlbumView: View {
         guard !shuffledSongs.isEmpty else { return }
         player.load(
             queue: playbackQueue(from: shuffledSongs),
-            startingAt: 0
+            startingAt: 0,
+            source: .album
         )
         playerPresentation.wrappedValue = true
     }

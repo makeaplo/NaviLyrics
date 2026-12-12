@@ -335,7 +335,7 @@ struct SearchTabView: View {
     private func playSearchResult(at index: Int, using client: SubsonicClient) {
         guard searchResults.songs.indices.contains(index) else { return }
         let queue = searchResults.songs.map { client.makeNowPlayingSong(from: $0) }
-        player.load(queue: queue, startingAt: index)
+        player.load(queue: queue, startingAt: index, source: .search)
         playerPresentation.wrappedValue = true
     }
 
