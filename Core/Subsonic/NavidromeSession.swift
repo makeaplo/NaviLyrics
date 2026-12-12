@@ -86,9 +86,7 @@ final class NavidromeSession {
             return override
         }
         guard let client else { return "" }
-        return LibraryIdentity.account(
-            serverURL: client.baseURL.absoluteString, username: client.username
-        )
+        return client.accountIdentity
     }
 
     func enterDemoMode() {
@@ -153,15 +151,17 @@ final class NavidromeSession {
             activeServerRouteLabel = chosen.routeLabel
             return false
         }
+        let primaryURL = ServerAddress.normalizedURL(from: settings.serverURL)
         let replacement = SubsonicClient(
             baseURL: targetURL,
             username: settings.username.trimmingCharacters(in: .whitespacesAndNewlines),
             password: settings.password,
+            canonicalServerURL: primaryURL,
             transport: transport
         )
         client = replacement
         activeServerRouteLabel = chosen.routeLabel
-        if let primaryURL = ServerAddress.normalizedURL(from: settings.serverURL) {
+        if let primaryURL {
             primaryAccountIdentityOverride = LibraryIdentity.account(
                 serverURL: primaryURL.absoluteString,
                 username: settings.username.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -260,10 +260,14 @@ final class NavidromeSession {
         albums = []
         isDemoMode = false
 
+        let canonicalURL = canonicalPrimaryServerURL.flatMap {
+            ServerAddress.normalizedURL(from: $0)
+        }
         let candidate = SubsonicClient(
             baseURL: url,
             username: cleanUsername,
             password: password,
+            canonicalServerURL: canonicalURL,
             transport: transport
         )
 

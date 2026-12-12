@@ -242,4 +242,72 @@ final class V07FeaturesTests: XCTestCase {
         XCTAssertFalse(store.isHeartbeatModeEnabled)
         XCTAssertFalse(PlaybackPersistenceStore(defaults: defaults).loadHeartbeatModeEnabled())
     }
+
+    // MARK: 4. Dual-Server Favorites Identity Regression
+
+    @MainActor
+    func testFavoritesStoreRefreshAndToggleWorkWithDualServerLANMirrorClient() async {
+        let primaryURL = URL(string: "http://100.124.22.25:4533")!
+        let lanURL = URL(string: "http://192.168.31.125:4533")!
+        let primaryAccount = LibraryIdentity.account(
+            serverURL: primaryURL.absoluteString,
+            username: "makeapp"
+        )
+
+        let transport = StubSubsonicTransport { request in
+            if request.url!.path.contains("getStarred2") {
+                return [
+                    "status": "ok",
+                    "starred2": [
+                        "song": [
+                            ["id": "fav-1", "title": "Blinding Lights", "artist": "The Weeknd"]
+                        ]
+                    ],
+                ]
+            }
+            return ["status": "ok"]
+        }
+
+        let lanClient = SubsonicClient(
+            baseURL: lanURL,
+            username: "makeapp",
+            password: "secret",
+            canonicalServerURL: primaryURL,
+            transport: transport
+        )
+        let otherAccountClient = SubsonicClient(
+            baseURL: lanURL,
+            username: "other_user",
+            password: "secret",
+            canonicalServerURL: primaryURL,
+            transport: transport
+        )
+
+        let favorites = FavoritesStore()
+        favorites.activate(serverURL: primaryAccount)
+
+        await favorites.refresh(using: lanClient)
+        XCTAssertTrue(favorites.hasLoaded)
+        XCTAssertEqual(favorites.songs.map(\.id), ["fav-1"])
+        XCTAssertTrue(favorites.isFavorite(songID: "fav-1"))
+
+        let newSong = SubsonicSong(
+            id: "fav-2",
+            title: "Out of Time",
+            artist: "The Weeknd",
+            album: "Dawn FM",
+            duration: 214,
+            suffix: "flac",
+            bitRate: 900,
+            coverArt: nil,
+            isStarred: false
+        )
+        let toggleResult = await favorites.toggle(song: newSong, using: lanClient)
+        XCTAssertEqual(toggleResult, true)
+        XCTAssertTrue(favorites.isFavorite(songID: "fav-2"))
+
+        // Different account client must still be rejected cleanly.
+        let rejected = await favorites.toggle(song: newSong, using: otherAccountClient)
+        XCTAssertNil(rejected)
+    }
 }

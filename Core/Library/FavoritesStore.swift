@@ -55,9 +55,7 @@ final class FavoritesStore {
     }
 
     func refresh(using client: SubsonicClient) async {
-        guard activeServerURL == LibraryIdentity.account(
-            serverURL: client.baseURL.absoluteString, username: client.username
-        ) else { return }
+        guard activeServerURL == client.accountIdentity else { return }
 
         if let existing = refreshTask {
             await existing.value
@@ -131,9 +129,8 @@ final class FavoritesStore {
         song: SubsonicSong,
         using client: SubsonicClient
     ) async -> Bool? {
-        guard activeServerURL == LibraryIdentity.account(
-            serverURL: client.baseURL.absoluteString, username: client.username
-        ), updatingSongIDs.insert(song.id).inserted else {
+        guard activeServerURL == client.accountIdentity,
+              updatingSongIDs.insert(song.id).inserted else {
             return nil
         }
         let requestRevision = revision

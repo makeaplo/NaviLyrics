@@ -182,9 +182,7 @@ struct ForYouView: View {
         let reloadRevision = recommendationReloadRevision
         let force = force || reloadRevision != handledReloadRevision
         let account = session.activeLibraryIdentifier
-        guard account == LibraryIdentity.account(
-            serverURL: client.baseURL.absoluteString, username: client.username
-        ), recommendationCache.activeServerURL == account else { return }
+        guard account == client.accountIdentity, recommendationCache.activeServerURL == account else { return }
         let revision = UUID()
         loadRevision = revision
         let request = recommendationRequest

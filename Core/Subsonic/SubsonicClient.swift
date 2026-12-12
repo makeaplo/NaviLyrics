@@ -10,6 +10,9 @@ struct SubsonicClient: Sendable {
     let baseURL: URL
     let username: String
     let password: String
+    /// Canonical account identity shared across primary (e.g. Tailscale) and LAN mirror routes
+    /// so stores like FavoritesStore and NaviLyricsStore stay aligned during dual-server switching.
+    let accountIdentity: String
 
     private let authenticationSalt: String
     private let authenticationToken: String
@@ -20,6 +23,7 @@ struct SubsonicClient: Sendable {
 
     init(
         baseURL: URL, username: String, password: String,
+        canonicalServerURL: URL? = nil,
         transport: any SubsonicTransport = URLSessionSubsonicTransport()
     ) {
         self.transport = transport
@@ -31,6 +35,10 @@ struct SubsonicClient: Sendable {
         self.baseURL = baseURL
         self.username = username
         self.password = password
+        self.accountIdentity = LibraryIdentity.account(
+            serverURL: (canonicalServerURL ?? baseURL).absoluteString,
+            username: username
+        )
         authenticationSalt = salt
         authenticationToken = (password + salt).md5
         demoState = nil
@@ -38,9 +46,14 @@ struct SubsonicClient: Sendable {
 
     @MainActor
     private init(demoState: SubsonicDemoState) {
-        baseURL = URL(string: "navi-demo://local-library")!
+        let demoURL = URL(string: "navi-demo://local-library")!
+        baseURL = demoURL
         username = "演示用户"
         password = ""
+        accountIdentity = LibraryIdentity.account(
+            serverURL: demoURL.absoluteString,
+            username: "演示用户"
+        )
         authenticationSalt = ""
         authenticationToken = ""
         self.demoState = demoState

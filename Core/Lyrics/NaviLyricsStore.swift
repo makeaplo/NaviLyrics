@@ -119,10 +119,7 @@ final class NaviLyricsStore {
     }
 
     static func accountCacheKey(for client: SubsonicClient) -> String {
-        LibraryIdentity.account(
-            serverURL: client.baseURL.absoluteString,
-            username: client.username
-        )
+        client.accountIdentity
     }
 
     /// Pre-upgrade lowercased key retained solely for one-time read migration
