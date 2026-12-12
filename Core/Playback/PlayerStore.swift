@@ -26,6 +26,9 @@ final class PlayerStore {
     @ObservationIgnored var shouldPauseOnTrackEnd: (() -> Bool)?
     @ObservationIgnored var isEndOfTrackSleepTimerActive: (() -> Bool)?
     @ObservationIgnored var streamingPolicyProvider: (() -> (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool))?
+    @ObservationIgnored var crossfadePolicyProvider: (() -> (option: CrossfadeOption, skipSameAlbum: Bool))?
+    @ObservationIgnored var onListeningSessionFinished: ((ListeningSessionRecord) -> Void)?
+    @ObservationIgnored var onPlaybackErrorReported: ((String) -> Void)?
     /// 当前播放进度（秒），由时间观察器持续更新，歌词视图 onChange 依赖
     private(set) var progress: TimeInterval = 0
     private(set) var activeStreamWasCellular = false
@@ -142,6 +145,12 @@ final class PlayerStore {
     private var isDemoPlayback = false
     private var pendingRestoreProgress: TimeInterval?
     private var pendingSeekTarget: TimeInterval?
+    private let crossfadeDeck = CrossfadeDeckController()
+    private var currentSessionStartedAt = Date()
+    private var currentSourceContext: PlaybackSourceContext = .unknown
+    private var hasEmittedSessionForCurrentTrack = false
+    private var currentTrackUsedCrossfade = false
+    private var hasTriggeredCrossfadeForCurrentTrack = false
 
     init(defaults: UserDefaults = .standard) {
         persistence = PlaybackPersistenceStore(defaults: defaults)
@@ -226,11 +235,19 @@ final class PlayerStore {
         updateRemoteCommandAvailability()
     }
 
-    func load(song: NowPlayingSong, autoplay: Bool = true) {
-        if currentSong?.id != song.id { recordSkipIfNeeded() }
+    func load(
+        song: NowPlayingSong,
+        autoplay: Bool = true,
+        source: PlaybackSourceContext = .unknown
+    ) {
+        if currentSong?.id != song.id {
+            recordSkipIfNeeded()
+            emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
+        }
         persistPlaybackState(force: true)
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
+        currentSourceContext = source
         originalQueueEntries = []
         queue = [song]
         queueEntryIDs = [UUID()]
@@ -242,12 +259,17 @@ final class PlayerStore {
     func load(
         queue: [NowPlayingSong],
         startingAt index: Int,
-        autoplay: Bool = true
+        autoplay: Bool = true,
+        source: PlaybackSourceContext = .unknown
     ) {
         guard queue.indices.contains(index) else { return }
-        if currentSong?.id != queue[index].id { recordSkipIfNeeded() }
+        if currentSong?.id != queue[index].id {
+            recordSkipIfNeeded()
+            emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
+        }
         persistPlaybackState(force: true)
         isRestoringPlayback = false
+        currentSourceContext = source
         restoreTimeoutTask?.cancel()
         let entries = queue.map { (entryID: UUID(), song: $0) }
         if isShuffleEnabled, entries.count > 1 {
@@ -323,7 +345,9 @@ final class PlayerStore {
     private func loadCurrentSong(
         _ song: NowPlayingSong,
         autoplay: Bool,
-        restoring: Bool = false
+        restoring: Bool = false,
+        outgoingPlayer: AVQueuePlayer? = nil,
+        fadeDuration: TimeInterval = 0
     ) {
         isRestoringPlayback = restoring
         playsAfterRestore = false
@@ -335,8 +359,18 @@ final class PlayerStore {
         playbackGeneration &+= 1
         let generation = playbackGeneration
 
-        tearDownPlayer()
+        if outgoingPlayer == nil {
+            tearDownPlayer()
+        } else {
+            demoProgressTask?.cancel()
+            demoProgressTask = nil
+            isDemoPlayback = false
+        }
         currentSong = song
+        currentSessionStartedAt = Date()
+        hasEmittedSessionForCurrentTrack = false
+        currentTrackUsedCrossfade = outgoingPlayer != nil && fadeDuration >= 1
+        hasTriggeredCrossfadeForCurrentTrack = false
         isPlayingLocalALAC = false
         remoteController.prepareArtwork(
             for: song,
@@ -420,8 +454,17 @@ final class PlayerStore {
         updateNowPlayingInfo(force: true)
 
         if autoplay {
+            if let outgoingPlayer, fadeDuration > 0 {
+                crossfadeDeck.startCrossfade(
+                    outgoing: outgoingPlayer,
+                    incoming: newPlayer,
+                    duration: fadeDuration
+                )
+            }
             play()
         } else {
+            outgoingPlayer?.pause()
+            outgoingPlayer?.removeAllItems()
             persistPlaybackState(force: true)
         }
     }
@@ -629,8 +672,16 @@ final class PlayerStore {
         }
         persistPlaybackState(force: true)
         recordSkipIfNeeded()
+        emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
+        let shouldMicroFade = isPlaying && !isDemoPlayback && (crossfadePolicyProvider?().option ?? .off) != .off
+        let outgoing = shouldMicroFade ? detachCurrentPlayerForFade() : nil
         self.queueIndex = previousIndex
-        loadCurrentSong(queue[previousIndex], autoplay: true)
+        loadCurrentSong(
+            queue[previousIndex],
+            autoplay: true,
+            outgoingPlayer: outgoing,
+            fadeDuration: outgoing != nil ? 0.22 : 0
+        )
     }
 
     func playNext() {
@@ -648,9 +699,22 @@ final class PlayerStore {
             return
         }
         recordSkipIfNeeded()
+        emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
         persistPlaybackState(force: true)
         if nextIndex == queueIndex {
             replayCurrentSong()
+            return
+        }
+        let crossfadeEnabled = (crossfadePolicyProvider?().option ?? .off) != .off
+        if isPlaying, !isDemoPlayback, crossfadeEnabled {
+            let outgoing = detachCurrentPlayerForFade()
+            self.queueIndex = nextIndex
+            loadCurrentSong(
+                queue[nextIndex],
+                autoplay: true,
+                outgoingPlayer: outgoing,
+                fadeDuration: outgoing != nil ? 0.22 : 0
+            )
             return
         }
         if let player,
@@ -817,6 +881,7 @@ final class PlayerStore {
         audioSessionActivationTask = nil
         demoProgressTask?.cancel()
         demoProgressTask = nil
+        crossfadeDeck.cancelAll(restoreVolumeOn: player)
         player?.pause()
         isPlaying = false
         isBuffering = false
@@ -1220,6 +1285,93 @@ final class PlayerStore {
         recordQualifiedPlayIfNeeded()
         persistPlaybackState()
         updateNowPlayingInfo()
+        triggerCrossfadeIfNeeded(at: next)
+    }
+
+    private func triggerCrossfadeIfNeeded(at currentSeconds: TimeInterval) {
+        guard isPlaying,
+              !isDemoPlayback,
+              !isRestoringPlayback,
+              !hasTriggeredCrossfadeForCurrentTrack,
+              let currentSong,
+              let queueIndex,
+              duration > 0 else {
+            return
+        }
+        let nextIndex: Int? = {
+            if queue.indices.contains(queueIndex + 1) {
+                return queueIndex + 1
+            }
+            if repeatMode == .all, queue.count > 1 {
+                return 0
+            }
+            return nil
+        }()
+        guard let nextIndex, nextIndex != queueIndex else { return }
+        let upcoming = queue[nextIndex]
+        let crossfadeConfig = crossfadePolicyProvider?() ?? (.off, true)
+        let fadeDuration = CrossfadePolicy.effectiveDuration(
+            option: crossfadeConfig.option,
+            current: currentSong,
+            next: upcoming,
+            repeatMode: repeatMode,
+            isSleepTimerEndOfTrack: isEndOfTrackSleepTimerActive?() == true,
+            skipSameAlbum: crossfadeConfig.skipSameAlbum
+        )
+        guard fadeDuration > 0 else { return }
+        let remaining = duration - currentSeconds
+        guard remaining <= fadeDuration, remaining > 0.5 else { return }
+
+        hasTriggeredCrossfadeForCurrentTrack = true
+        hasCompletedCurrentPlay = true
+        if hasQualifiedCurrentPlay { emitPlaybackEvent(.completed) }
+        emitListeningSessionIfNeeded(wasSkipped: false, wasCompleted: true)
+
+        let actualFade = max(min(remaining, fadeDuration), 0.6)
+        PlaybackDiagnosticsLog.shared.record(
+            category: "Crossfade",
+            event: "start",
+            fields: [
+                "fromSongID": currentSong.id,
+                "toSongID": upcoming.id,
+                "fadeSeconds": PlaybackDiagnosticsLog.fmtSeconds(actualFade),
+            ]
+        )
+        AnalyticsEventStore.shared.trackUI(
+            "crossfade_transition",
+            screen: "player",
+            properties: ["seconds": "\(Int(actualFade.rounded()))"]
+        )
+
+        let outgoing = detachCurrentPlayerForFade()
+        self.queueIndex = nextIndex
+        loadCurrentSong(
+            upcoming,
+            autoplay: true,
+            outgoingPlayer: outgoing,
+            fadeDuration: actualFade
+        )
+    }
+
+    private func detachCurrentPlayerForFade() -> AVQueuePlayer? {
+        guard let existing = player else { return nil }
+        if let timeObserver {
+            existing.removeTimeObserver(timeObserver)
+        }
+        timeObserver = nil
+        clearItemObservers()
+        timeControlStatusObservation?.invalidate()
+        timeControlStatusObservation = nil
+        currentItemObservation?.invalidate()
+        currentItemObservation = nil
+        for trailing in existing.items().dropFirst() {
+            existing.remove(trailing)
+        }
+        existing.actionAtItemEnd = .pause
+        preloadedNextItem = nil
+        preloadedNextSongID = nil
+        player = nil
+        return existing
     }
 
     // MARK: 时间与播放器观察
@@ -1506,6 +1658,10 @@ final class PlayerStore {
         preloadedNextSongID = nil
         queueIndex = index
         currentSong = song
+        currentSessionStartedAt = Date()
+        hasEmittedSessionForCurrentTrack = false
+        currentTrackUsedCrossfade = false
+        hasTriggeredCrossfadeForCurrentTrack = false
         let policy = currentStreamingPolicy()
         activeStreamWasCellular = policy.isCellular
         activeStreamQuality = policy.isCellular ? policy.quality : .originalLossless
@@ -1621,6 +1777,7 @@ final class PlayerStore {
         playbackErrorMessage = message.map {
             "播放失败：\($0)"
         } ?? "播放失败，请检查网络或音频格式"
+        onPlaybackErrorReported?(playbackErrorMessage ?? "播放失败")
         updateNowPlayingInfo(force: true)
     }
 
@@ -1677,6 +1834,7 @@ final class PlayerStore {
         )
         hasCompletedCurrentPlay = true
         if hasQualifiedCurrentPlay { emitPlaybackEvent(.completed) }
+        emitListeningSessionIfNeeded(wasSkipped: false, wasCompleted: true)
 
         if shouldPauseOnTrackEnd?() == true {
             pause()
@@ -1742,7 +1900,37 @@ final class PlayerStore {
         }
     }
 
+    private func emitListeningSessionIfNeeded(
+        wasSkipped: Bool,
+        wasCompleted: Bool
+    ) {
+        guard !hasEmittedSessionForCurrentTrack,
+              let song = currentSong,
+              song.streamURL.scheme != "navi-demo",
+              accumulatedPlaybackTime >= 3 else {
+            return
+        }
+        hasEmittedSessionForCurrentTrack = true
+        let record = ListeningSessionRecord(
+            startedAt: currentSessionStartedAt,
+            endedAt: Date(),
+            songID: song.id,
+            title: song.title,
+            artist: song.artist,
+            album: song.album,
+            durationSeconds: duration > 0 ? duration : song.duration,
+            playedSeconds: accumulatedPlaybackTime,
+            sourceContext: currentSourceContext,
+            wasSkipped: wasSkipped,
+            wasCompleted: wasCompleted,
+            networkType: activeStreamWasCellular ? "cellular" : "wifi",
+            crossfadeUsed: currentTrackUsedCrossfade
+        )
+        onListeningSessionFinished?(record)
+    }
+
     private func tearDownPlayer() {
+        crossfadeDeck.cancelAll()
         demoProgressTask?.cancel()
         demoProgressTask = nil
         isDemoPlayback = false

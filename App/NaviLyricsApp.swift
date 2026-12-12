@@ -12,6 +12,7 @@ struct NaviLyricsApp: App {
     @State private var catalog = LibrarySongCatalogStore()
     @State private var sleepTimer: SleepTimerController
     @State private var scrobbleSync: ScrobbleSyncStore
+    @State private var analyticsReporter: AnalyticsReporter
 
     init() {
         let settings = AppSettings()
@@ -21,6 +22,7 @@ struct NaviLyricsApp: App {
         let behavior = PlaybackBehaviorStore()
         let sleepTimer = SleepTimerController()
         let scrobbleSync = ScrobbleSyncStore()
+        let analyticsReporter = AnalyticsReporter()
 
         sleepTimer.onTimerExpired = { [weak player] in
             player?.pause()
@@ -36,6 +38,45 @@ struct NaviLyricsApp: App {
             let quality = settings?.cellularStreamingQuality ?? .originalLossless
             let pausePrefetch = settings?.pauseFLACPrefetchOnCellular ?? true
             return (isCellular, quality, pausePrefetch)
+        }
+        player.crossfadePolicyProvider = { [weak settings] in
+            (
+                settings?.crossfadeOption ?? .off,
+                settings?.skipCrossfadeForSameAlbum ?? true
+            )
+        }
+        player.onListeningSessionFinished = { [weak session, weak settings, weak analyticsReporter] record in
+            AnalyticsEventStore.shared.recordListeningSession(record)
+            guard let settings, let analyticsReporter else { return }
+            let activeURL = session?.client?.baseURL.absoluteString
+            let isDemo = session?.isDemoMode ?? false
+            Task { @MainActor in
+                _ = await analyticsReporter.uploadIfEligible(
+                    settings: settings,
+                    activeServerURL: activeURL,
+                    isDemoMode: isDemo,
+                    trigger: "auto_session"
+                )
+            }
+        }
+        player.onPlaybackErrorReported = { [weak session, weak settings, weak analyticsReporter] message in
+            AnalyticsEventStore.shared.trackUI(
+                "playback_error",
+                screen: "player",
+                properties: ["summary": String(message.prefix(120))]
+            )
+            guard let settings, let analyticsReporter else { return }
+            let activeURL = session?.client?.baseURL.absoluteString
+            let isDemo = session?.isDemoMode ?? false
+            Task { @MainActor in
+                _ = await analyticsReporter.uploadIfEligible(
+                    settings: settings,
+                    activeServerURL: activeURL,
+                    isDemoMode: isDemo,
+                    trigger: "error_auto",
+                    includeAllDiagnostics: true
+                )
+            }
         }
         player.onNowPlayingStarted = { [weak session, weak settings, weak scrobbleSync] song in
             guard let session,
@@ -68,19 +109,28 @@ struct NaviLyricsApp: App {
                 }
             }
         }
-        NetworkPathMonitor.shared.onReachabilityRestored = { [weak session, weak settings, weak scrobbleSync] in
+        NetworkPathMonitor.shared.onReachabilityRestored = { [weak session, weak settings, weak scrobbleSync, weak analyticsReporter] in
             guard let session,
                   session.status == .connected,
-                  let client = session.client,
-                  let settings,
-                  let scrobbleSync else { return }
+                  let settings else { return }
             let account = session.activeLibraryIdentifier
             Task { @MainActor in
-                await scrobbleSync.flushPending(
-                    accountKey: account,
-                    using: client,
-                    enabled: settings.scrobbleEnabled
-                )
+                _ = await session.preferFastestServerIfConfigured(using: settings)
+                if let client = session.client, let scrobbleSync {
+                    await scrobbleSync.flushPending(
+                        accountKey: account,
+                        using: client,
+                        enabled: settings.scrobbleEnabled
+                    )
+                }
+                if let analyticsReporter {
+                    _ = await analyticsReporter.uploadIfEligible(
+                        settings: settings,
+                        activeServerURL: session.client?.baseURL.absoluteString,
+                        isDemoMode: session.isDemoMode,
+                        trigger: "network_restored"
+                    )
+                }
             }
         }
 
@@ -91,6 +141,7 @@ struct NaviLyricsApp: App {
         _behavior = State(initialValue: behavior)
         _sleepTimer = State(initialValue: sleepTimer)
         _scrobbleSync = State(initialValue: scrobbleSync)
+        _analyticsReporter = State(initialValue: analyticsReporter)
     }
 
     var body: some Scene {
@@ -106,6 +157,7 @@ struct NaviLyricsApp: App {
                 .environment(catalog)
                 .environment(sleepTimer)
                 .environment(scrobbleSync)
+                .environment(analyticsReporter)
         }
     }
 }

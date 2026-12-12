@@ -37,6 +37,7 @@ struct RootView: View {
     @Environment(LibrarySongCatalogStore.self) private var catalog
     @Environment(SleepTimerController.self) private var sleepTimer
     @Environment(ScrobbleSyncStore.self) private var scrobbleSync
+    @Environment(AnalyticsReporter.self) private var analyticsReporter
     @State private var isPlayerPresented = false
     @State private var navigationPath = NavigationPath()
     @State private var homePath = NavigationPath()
@@ -66,7 +67,10 @@ struct RootView: View {
             }
         }
         .animation(statusAnimation, value: session.status)
-        .onChange(of: selectedTab) { _, _ in navigationPath = NavigationPath() }
+        .onChange(of: selectedTab) { _, newTab in
+            navigationPath = NavigationPath()
+            AnalyticsEventStore.shared.trackUI("tab_switch", screen: "\(newTab)")
+        }
         .alert("收藏操作失败", isPresented: Binding(
             get: { favorites.errorMessage?.hasPrefix("收藏操作失败") == true },
             set: { if !$0 { favorites.dismissError() } }
@@ -109,6 +113,12 @@ struct RootView: View {
                             using: client,
                             enabled: settings.scrobbleEnabled
                         )
+                        _ = await analyticsReporter.uploadIfEligible(
+                            settings: settings,
+                            activeServerURL: client.baseURL.absoluteString,
+                            isDemoMode: session.isDemoMode,
+                            trigger: "auto_launch"
+                        )
                     }
                 } else {
                     player.reset()
@@ -149,10 +159,27 @@ struct RootView: View {
                             using: client,
                             enabled: settings.scrobbleEnabled
                         )
+                        _ = await analyticsReporter.uploadIfEligible(
+                            settings: settings,
+                            activeServerURL: client.baseURL.absoluteString,
+                            isDemoMode: session.isDemoMode,
+                            trigger: "auto_foreground"
+                        )
                     }
                 }
             } else {
                 player.persistPlaybackState(force: true)
+                AnalyticsEventStore.shared.persistNow()
+                if phase == .background {
+                    Task { @MainActor in
+                        _ = await analyticsReporter.uploadIfEligible(
+                            settings: settings,
+                            activeServerURL: session.client?.baseURL.absoluteString,
+                            isDemoMode: session.isDemoMode,
+                            trigger: "auto_background"
+                        )
+                    }
+                }
             }
         }
     }
@@ -203,6 +230,7 @@ struct RootView: View {
         }
         .onChange(of: isPlayerPresented) { _, presented in
             if presented {
+                AnalyticsEventStore.shared.trackUI("open_player", screen: "\(selectedTab)")
                 if !isPlayerMounted {
                     isPlayerExpanded = false
                     isPlayerMounted = true

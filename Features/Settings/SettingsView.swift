@@ -12,10 +12,16 @@ struct SettingsView: View {
     @Environment(PlaybackBehaviorStore.self) private var behavior
     @Environment(PersonalizedRecommendationCache.self) private var recommendationCache
     @Environment(ScrobbleSyncStore.self) private var scrobbleSync
+    @Environment(AnalyticsReporter.self) private var analyticsReporter
     @Environment(\.dismiss) private var dismiss
 
     @State private var showSignOutConfirmation = false
     @State private var cachedLyricsCount = 0
+    @State private var versionTapCount = 0
+    @State private var lastVersionTapAt: Date = .distantPast
+    @State private var versionUnlockHaptic = 0
+    @State private var showAnalyticsSheet = false
+    @State private var versionReportToast: String?
 
     var body: some View {
         NavigationStack {
@@ -117,11 +123,43 @@ struct SettingsView: View {
                         showSignOutConfirmation = true
                     }
                 } footer: {
-                    Text(
-                        session.isDemoMode
-                            ? "演示数据只保存在本次运行中；退出演示不会清除已保存的真实连接。"
-                            : "更换连接会返回登录页并保留当前内容供修改；退出登录会清除账号与本机播放记录。"
-                    )
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(
+                            session.isDemoMode
+                                ? "演示数据只保存在本次运行中；退出演示不会清除已保存的真实连接。"
+                                : "更换连接会返回登录页并保留当前内容供修改；退出登录会清除账号与本机播放记录。"
+                        )
+
+                        // Version footer: tap 5 times consecutively to unlock/trigger
+                        // self-hosted NAS analytics & diagnostic error log reporting.
+                        Button {
+                            handleVersionTap()
+                        } label: {
+                            VStack(spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Text("NaviLyrics v\(appVersionString) (Build \(appBuildString))")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                    if settings.analyticsAutoReportEnabled {
+                                        Circle()
+                                            .fill(Color.green.opacity(0.85))
+                                            .frame(width: 6, height: 6)
+                                    }
+                                }
+                                if let versionReportToast {
+                                    Text(versionReportToast)
+                                        .font(.caption2)
+                                        .foregroundStyle(.blue)
+                                        .multilineTextAlignment(.center)
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 8)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("版本 \(appVersionString)")
+                    }
                 }
             }
             .listStyle(.insetGrouped)
@@ -133,6 +171,10 @@ struct SettingsView: View {
             }
             .onAppear {
                 refreshCounts()
+            }
+            .sensoryFeedback(.success, trigger: versionUnlockHaptic)
+            .sheet(isPresented: $showAnalyticsSheet) {
+                AnalyticsReporterConfigSheet()
             }
             .confirmationDialog(
                 session.isDemoMode ? "退出开发演示？" : "退出当前音乐库？",
@@ -176,9 +218,69 @@ struct SettingsView: View {
         .presentationDragIndicator(.visible)
     }
 
+    private var appVersionString: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0"
+    }
+
+    private var appBuildString: String {
+        Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5"
+    }
+
     private var playbackSummary: String {
         let quality = "Wi-Fi 无损 · \(settings.cellularStreamingQuality.shortSummary)"
+        if settings.crossfadeOption != .off {
+            return "\(quality) · \(settings.crossfadeOption.shortSummary)"
+        }
         return settings.scrobbleEnabled ? "\(quality) · 同步记录" : quality
+    }
+
+    private func handleVersionTap() {
+        let now = Date()
+        if now.timeIntervalSince(lastVersionTapAt) > 2.5 {
+            versionTapCount = 0
+        }
+        lastVersionTapAt = now
+        versionTapCount += 1
+        guard versionTapCount >= 5 else { return }
+
+        versionTapCount = 0
+        versionUnlockHaptic &+= 1
+
+        if settings.analyticsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let suggested = AnalyticsReporter.suggestedEndpoint(from: settings.serverURL)
+            if !suggested.isEmpty {
+                settings.analyticsEndpointURL = suggested
+            }
+        }
+
+        settings.analyticsAutoReportEnabled = true
+        AnalyticsEventStore.shared.trackUI("version_5tap_report", screen: "settings")
+
+        if AnalyticsReporter.resolvedBaseURL(
+            settings: settings,
+            activeServerURL: session.client?.baseURL.absoluteString
+        ) != nil {
+            versionReportToast = "已开启自动上报，正在上传数据与异常日志…"
+            Task { @MainActor in
+                let result = await analyticsReporter.uploadIfEligible(
+                    settings: settings,
+                    activeServerURL: session.client?.baseURL.absoluteString,
+                    isDemoMode: session.isDemoMode,
+                    trigger: "version_5tap",
+                    includeAllDiagnostics: true,
+                    force: true
+                )
+                switch result {
+                case let .success(ui, sessions, diag):
+                    versionReportToast = "上报成功：\(ui) 行为 · \(sessions) 听歌 · \(diag) 诊断日志"
+                case let .failed(message):
+                    versionReportToast = message
+                case let .skipped(reason):
+                    versionReportToast = reason
+                }
+            }
+        }
+        showAnalyticsSheet = true
     }
 
     private var lyricsSummary: String {
@@ -239,9 +341,12 @@ private struct SettingsCategoryRow: View {
 private struct ConnectionSettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
+    @State private var isProbingRoute = false
+    @State private var routeProbeMessage: String?
 
     var body: some View {
-        Form {
+        @Bindable var settings = settings
+        return Form {
             Section("当前音乐库") {
                 if session.isDemoMode {
                     Label("开发演示模式", systemImage: "hammer.fill")
@@ -250,7 +355,7 @@ private struct ConnectionSettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
-                LabeledContent("服务器") {
+                LabeledContent("主服务器") {
                     Text(session.isDemoMode ? "本地演示数据" : settings.serverURL)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.trailing)
@@ -258,6 +363,7 @@ private struct ConnectionSettingsView: View {
                 }
                 if !session.isDemoMode {
                     LabeledContent("用户名", value: settings.username)
+                    LabeledContent("当前通道", value: session.activeServerRouteLabel)
                     Label("连接正常", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
                 }
@@ -266,6 +372,49 @@ private struct ConnectionSettingsView: View {
                     Label(warning, systemImage: "exclamationmark.shield.fill")
                         .font(.footnote)
                         .foregroundStyle(.orange)
+                }
+            }
+
+            if !session.isDemoMode {
+                Section {
+                    TextField(
+                        "局域网加速地址（如 http://192.168.1.10:4533）",
+                        text: $settings.localServerURL
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+
+                    Button {
+                        Task {
+                            isProbingRoute = true
+                            routeProbeMessage = nil
+                            defer { isProbingRoute = false }
+                            let switched = await session.preferFastestServerIfConfigured(using: settings)
+                            routeProbeMessage = switched
+                                ? "已自动切换至：\(session.activeServerRouteLabel)"
+                                : "当前已处于最优通道（\(session.activeServerRouteLabel)）"
+                        }
+                    } label: {
+                        HStack {
+                            Text("立即测速切换通道")
+                            Spacer()
+                            if isProbingRoute {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(isProbingRoute || settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    if let routeProbeMessage {
+                        Text(routeProbeMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("双通道自动切换（局域网优先）")
+                } footer: {
+                    Text("在家连接 Wi-Fi 时优先 1.5 秒内直连局域网 NAS；出门或在蜂窝网络下自动回退至主地址（如 Tailscale）。两条通道共享同一份歌词、收藏与听歌记录。")
                 }
             }
 
@@ -296,6 +445,22 @@ private struct PlaybackSettingsView: View {
     var body: some View {
         @Bindable var settings = settings
         return Form {
+            Section {
+                Picker("切歌羽化过渡", selection: $settings.crossfadeOption) {
+                    ForEach(CrossfadeOption.allCases) { option in
+                        Text(option.title).tag(option)
+                    }
+                }
+
+                if settings.crossfadeOption != .off {
+                    Toggle("同专辑连续曲目保持无缝", isOn: $settings.skipCrossfadeForSameAlbum)
+                }
+            } header: {
+                Text("音乐羽化过渡 (Crossfade)")
+            } footer: {
+                Text("采用等功率正余弦曲线平滑淡出上一首并淡入下一首，切歌无音量塌陷、手动切歌附带 0.2 秒微羽化消音爆。开启「同专辑连续曲目保持无缝」可保护概念专辑原版衔接。")
+            }
+
             Section {
                 LabeledContent("Wi-Fi 音质", value: "无损原格式")
 
@@ -771,5 +936,143 @@ private struct StorageDiagnosticsSettingsView: View {
         cachedLyricsCount = LyricsDiskCache.shared.cachedCount(accountKey: accountKey)
         userSelectedLyricsCount = UserLyricsOverrideStore.shared.overrideCount(accountKey: accountKey)
         cachedAIInsightsCount = AIMusicInsightCache.shared.cachedCount(accountKey: accountKey)
+    }
+}
+
+// MARK: - Hidden 5-Tap Version Analytics & Error Reporting Sheet
+
+private struct AnalyticsReporterConfigSheet: View {
+    @Environment(AppSettings.self) private var settings
+    @Environment(NavidromeSession.self) private var session
+    @Environment(AnalyticsReporter.self) private var reporter
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var connectionResult: (ok: Bool, message: String)?
+    @State private var uploadResultMessage: String?
+
+    var body: some View {
+        @Bindable var settings = settings
+        NavigationStack {
+            Form {
+                Section {
+                    Toggle("自动上报行为埋点与异常日志", isOn: $settings.analyticsAutoReportEnabled)
+
+                    TextField(
+                        "NAS 上报地址（如 http://100.124.22.25:8787）",
+                        text: $settings.analyticsEndpointURL
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+
+                    SecureField("可选校验 Token（未配置留空）", text: $settings.analyticsToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("自托管 NAS 接收服务")
+                } footer: {
+                    Text("仅向你自己部署在 NAS 上的接收服务发送匿名 UI 交互、精细听歌会话与异常诊断日志，绝不包含服务器密码、Token 或 AI API Key。")
+                }
+
+                Section("操作与验证") {
+                    Button {
+                        Task {
+                            let target = settings.analyticsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                ? AnalyticsReporter.suggestedEndpoint(from: session.client?.baseURL.absoluteString ?? settings.serverURL)
+                                : settings.analyticsEndpointURL
+                            connectionResult = await reporter.testConnection(
+                                endpointURL: target,
+                                token: settings.analyticsToken
+                            )
+                        }
+                    } label: {
+                        HStack {
+                            Text("测试连接")
+                            Spacer()
+                            if reporter.isTestingConnection {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(reporter.isTestingConnection || AnalyticsReporter.resolvedBaseURL(settings: settings, activeServerURL: session.client?.baseURL.absoluteString) == nil)
+
+                    if let connectionResult {
+                        Label(
+                            connectionResult.message,
+                            systemImage: connectionResult.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.footnote)
+                        .foregroundStyle(connectionResult.ok ? .green : .orange)
+                    }
+
+                    Button {
+                        Task {
+                            let result = await reporter.uploadIfEligible(
+                                settings: settings,
+                                activeServerURL: session.client?.baseURL.absoluteString,
+                                isDemoMode: session.isDemoMode,
+                                trigger: "manual_test",
+                                includeAllDiagnostics: true,
+                                force: true
+                            )
+                            switch result {
+                            case let .success(ui, sessions, diag):
+                                uploadResultMessage = "上报成功：\(ui) 行为 · \(sessions) 听歌 · \(diag) 诊断日志"
+                            case let .failed(message):
+                                uploadResultMessage = message
+                            case let .skipped(reason):
+                                uploadResultMessage = reason
+                            }
+                        }
+                    } label: {
+                        HStack {
+                            Text("立即上报数据与异常日志")
+                            Spacer()
+                            if reporter.isUploading {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(reporter.isUploading || AnalyticsReporter.resolvedBaseURL(settings: settings, activeServerURL: session.client?.baseURL.absoluteString) == nil)
+
+                    if let uploadResultMessage {
+                        Text(uploadResultMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("本机待上报队列") {
+                    LabeledContent("待上报 UI 埋点", value: "\(AnalyticsEventStore.shared.pendingUIEvents.count) 条")
+                    LabeledContent("待上报听歌会话", value: "\(AnalyticsEventStore.shared.pendingListeningSessions.count) 条")
+                    LabeledContent("本机诊断日志", value: "\(PlaybackDiagnosticsLog.shared.entryCount) 条")
+                    if let lastDate = reporter.lastUploadDate {
+                        LabeledContent("上次成功上报") {
+                            Text(lastDate, style: .relative)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let status = reporter.lastStatusMessage {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let err = reporter.lastErrorMessage {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            .navigationTitle("自动上报与诊断 (NAS)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
     }
 }

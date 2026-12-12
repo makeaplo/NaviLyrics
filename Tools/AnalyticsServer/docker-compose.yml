@@ -1,0 +1,17 @@
+services:
+  navilyrics-analytics:
+    image: python:3.12-alpine
+    container_name: navilyrics-analytics
+    restart: unless-stopped
+    working_dir: /app
+    command: ["python3", "-u", "/app/server.py"]
+    ports:
+      - "8787:8787"
+    environment:
+      NAVILYRICS_PORT: "8787"
+      NAVILYRICS_DATA_DIR: "/app/data"
+      # 可选：自定义上报校验令牌（留空则仅依赖内网/Tailscale隔离）
+      NAVILYRICS_INGEST_TOKEN: ""
+    volumes:
+      # QNAP Container Station 请务必把左侧路径改成你放置 server.py 的绝对目录（挂载目录而非单文件）
+      - /share/Container/navilyrics-analytics:/app

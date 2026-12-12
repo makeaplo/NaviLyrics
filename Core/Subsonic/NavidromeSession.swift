@@ -19,6 +19,8 @@ final class NavidromeSession {
     private(set) var isDemoMode = false
     private(set) var isRefreshing = false
     private(set) var libraryErrorMessage: String?
+    private(set) var activeServerRouteLabel: String = "主地址"
+    private var primaryAccountIdentityOverride: String?
 
     private(set) var loadedAlbumCount = 0
     private var loadRevision = UUID()
@@ -80,6 +82,9 @@ final class NavidromeSession {
     }
 
     var activeLibraryIdentifier: String {
+        if let override = primaryAccountIdentityOverride, !override.isEmpty {
+            return override
+        }
         guard let client else { return "" }
         return LibraryIdentity.account(
             serverURL: client.baseURL.absoluteString, username: client.username
@@ -92,6 +97,8 @@ final class NavidromeSession {
         client = demoClient
         albums = demoClient.demoAlbums()
         isDemoMode = true
+        primaryAccountIdentityOverride = nil
+        activeServerRouteLabel = "本地演示"
         libraryErrorMessage = nil
         status = .connected
     }
@@ -101,13 +108,116 @@ final class NavidromeSession {
             status = .signedOut
             return
         }
+        // Dual-server auto-switching: when a LAN fast-path URL is configured,
+        // probe it with a tight 1.5s timeout first; fall back seamlessly to the
+        // primary (e.g. Tailscale) URL while sharing the exact primary LibraryIdentity.
+        let chosen = await selectReachableServerURL(
+            primaryURLString: settings.serverURL,
+            localURLString: settings.localServerURL,
+            username: settings.username,
+            password: settings.password
+        )
         _ = await signIn(
-            serverURL: settings.serverURL,
+            serverURL: chosen.connectURL,
             username: settings.username,
             password: settings.password,
             settings: settings,
-            savesCredentials: false
+            savesCredentials: false,
+            canonicalPrimaryServerURL: settings.serverURL,
+            routeLabel: chosen.routeLabel
         )
+    }
+
+    /// Re-probes the optional LAN URL vs primary URL (e.g. after network transitions
+    /// between home Wi-Fi and 5G) and silently switches the underlying client if a
+    /// better route is reachable, preserving the exact primary `LibraryIdentity`.
+    @discardableResult
+    func preferFastestServerIfConfigured(using settings: AppSettings) async -> Bool {
+        guard status == .connected,
+              !isDemoMode,
+              settings.hasSavedConnection,
+              !settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let currentClient = client else {
+            return false
+        }
+        let chosen = await selectReachableServerURL(
+            primaryURLString: settings.serverURL,
+            localURLString: settings.localServerURL,
+            username: settings.username,
+            password: settings.password
+        )
+        guard let targetURL = ServerAddress.normalizedURL(from: chosen.connectURL) else {
+            return false
+        }
+        if currentClient.baseURL.absoluteString == targetURL.absoluteString {
+            activeServerRouteLabel = chosen.routeLabel
+            return false
+        }
+        let replacement = SubsonicClient(
+            baseURL: targetURL,
+            username: settings.username.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: settings.password,
+            transport: transport
+        )
+        client = replacement
+        activeServerRouteLabel = chosen.routeLabel
+        if let primaryURL = ServerAddress.normalizedURL(from: settings.serverURL) {
+            primaryAccountIdentityOverride = LibraryIdentity.account(
+                serverURL: primaryURL.absoluteString,
+                username: settings.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+        return true
+    }
+
+    /// Pure probe helper exposed for unit testing dual-server selection.
+    func selectReachableServerURL(
+        primaryURLString: String,
+        localURLString: String,
+        username: String,
+        password: String,
+        localProbeTimeout: TimeInterval = 1.5
+    ) async -> (connectURL: String, routeLabel: String) {
+        let trimmedLocal = localURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedLocal.isEmpty,
+              let localURL = ServerAddress.normalizedURL(from: trimmedLocal),
+              localURL.scheme != "http" || ServerAddress.allowsPlainHTTP(localURL) else {
+            return (primaryURLString, "主地址")
+        }
+
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let probeClient = SubsonicClient(
+            baseURL: localURL,
+            username: cleanUser,
+            password: password,
+            transport: transport
+        )
+        let reachable = await probePingWithTimeout(
+            client: probeClient,
+            timeoutSeconds: localProbeTimeout
+        )
+        if reachable {
+            return (localURL.absoluteString, "局域网加速")
+        }
+        return (primaryURLString, "主地址")
+    }
+
+    private func probePingWithTimeout(
+        client: SubsonicClient,
+        timeoutSeconds: TimeInterval
+    ) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                (try? await client.ping()) == true
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(timeoutSeconds))
+                return false
+            }
+            let first = await group.next() ?? false
+            group.cancelAll()
+            return first
+        }
     }
 
     @discardableResult
@@ -116,7 +226,9 @@ final class NavidromeSession {
         username: String,
         password: String,
         settings: AppSettings,
-        savesCredentials: Bool = true
+        savesCredentials: Bool = true,
+        canonicalPrimaryServerURL: String? = nil,
+        routeLabel: String = "主地址"
     ) async -> Bool {
         let cleanServerURL = serverURL.trimmingCharacters(
             in: .whitespacesAndNewlines
@@ -184,6 +296,16 @@ final class NavidromeSession {
             client = candidate
             albums = firstPage
             loadedAlbumCount = firstPage.count
+            activeServerRouteLabel = routeLabel
+            if let canonical = canonicalPrimaryServerURL,
+               let primaryNormalized = ServerAddress.normalizedURL(from: canonical) {
+                primaryAccountIdentityOverride = LibraryIdentity.account(
+                    serverURL: primaryNormalized.absoluteString,
+                    username: cleanUsername
+                )
+            } else {
+                primaryAccountIdentityOverride = nil
+            }
             if savesCredentials {
                 settings.updateConnection(
                     serverURL: url.absoluteString,
@@ -323,6 +445,8 @@ final class NavidromeSession {
         albums = []
         cachedArtists = []
         isDemoMode = false
+        primaryAccountIdentityOverride = nil
+        activeServerRouteLabel = "主地址"
         libraryErrorMessage = nil
         status = .signedOut
     }

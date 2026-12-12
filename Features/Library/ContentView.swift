@@ -3,6 +3,7 @@ import SwiftUI
 private enum LibraryCatalogSegment: String, CaseIterable, Identifiable {
     case albums
     case artists
+    case songs
 
     var id: String { rawValue }
 
@@ -10,6 +11,58 @@ private enum LibraryCatalogSegment: String, CaseIterable, Identifiable {
         switch self {
         case .albums: "专辑"
         case .artists: "音乐人"
+        case .songs: "歌曲"
+        }
+    }
+}
+
+nonisolated enum AllSongsSortOption: String, CaseIterable, Identifiable, Sendable {
+    case title
+    case artist
+    case album
+    case defaultOrder
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .title: "按歌名"
+        case .artist: "按音乐人"
+        case .album: "按专辑"
+        case .defaultOrder: "按添加顺序"
+        }
+    }
+
+    func sort(_ songs: [SubsonicSong]) -> [SubsonicSong] {
+        switch self {
+        case .defaultOrder:
+            return songs
+        case .title:
+            return songs.sorted {
+                $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case .artist:
+            return songs.sorted {
+                let cmp = $0.artist.localizedStandardCompare($1.artist)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        case .album:
+            return songs.sorted {
+                let cmp = $0.album.localizedStandardCompare($1.album)
+                if cmp != .orderedSame { return cmp == .orderedAscending }
+                return $0.title.localizedStandardCompare($1.title) == .orderedAscending
+            }
+        }
+    }
+
+    static func filter(_ songs: [SubsonicSong], query: String) -> [SubsonicSong] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return songs }
+        return songs.filter { song in
+            song.title.localizedCaseInsensitiveContains(trimmed)
+                || song.artist.localizedCaseInsensitiveContains(trimmed)
+                || song.album.localizedCaseInsensitiveContains(trimmed)
         }
     }
 }
@@ -20,12 +73,21 @@ private enum LibraryCatalogSegment: String, CaseIterable, Identifiable {
 struct ContentView: View {
     @Environment(NavidromeSession.self) private var session
     @Environment(FavoritesStore.self) private var favorites
+    @Environment(PlayerStore.self) private var player
+    @Environment(LibrarySongCatalogStore.self) private var catalog
+    @Environment(\.playerPresentation) private var playerPresentation
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.bottomBarClearance) private var bottomBarClearance
 
     @State private var selectedSegment: LibraryCatalogSegment = .albums
     @State private var albumSort: AlbumLibrarySortOption = .recentlyAdded
+    @State private var songSort: AllSongsSortOption = .title
+    @State private var songFilterQuery: String = ""
+    @State private var allSongs: [SubsonicSong] = []
+    @State private var isLoadingAllSongs = false
+    @State private var allSongsError: String?
+    @State private var allSongsLoadRevision = 0
     @State private var artists: [SubsonicArtist] = []
     @State private var isLoadingArtists = false
     @State private var artistsError: String?
@@ -37,6 +99,7 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var albumsFeatherProgress: Double = 0
     @State private var artistsFeatherProgress: Double = 0
+    @State private var songsFeatherProgress: Double = 0
 
     private let gridColumns = [
         GridItem(.flexible(), spacing: 14),
@@ -52,6 +115,8 @@ struct ContentView: View {
                         albumsGridView(client: client)
                     case .artists:
                         artistsIndexedView(client: client)
+                    case .songs:
+                        allSongsListView(client: client)
                     }
                 }
                 .safeAreaInset(edge: .top, spacing: 0) {
@@ -61,9 +126,7 @@ struct ContentView: View {
                     }
                     .background(
                         TopHeaderFeatherBackground(
-                            visibility: selectedSegment == .albums
-                                ? albumsFeatherProgress
-                                : artistsFeatherProgress
+                            visibility: activeFeatherProgress
                         )
                     )
                 }
@@ -102,7 +165,20 @@ struct ContentView: View {
                 } label: {
                     headerCircleIcon("arrow.up.arrow.down")
                 }
+                .tint(.primary)
                 .accessibilityLabel("专辑排序")
+            } else if selectedSegment == .songs {
+                Menu {
+                    Picker("歌曲排序", selection: $songSort) {
+                        ForEach(AllSongsSortOption.allCases) { option in
+                            Text(option.title).tag(option)
+                        }
+                    }
+                } label: {
+                    headerCircleIcon("arrow.up.arrow.down")
+                }
+                .tint(.primary)
+                .accessibilityLabel("歌曲排序")
             }
 
             Button {
@@ -171,6 +247,14 @@ struct ContentView: View {
         .padding(.bottom, 10)
     }
 
+    private var activeFeatherProgress: Double {
+        switch selectedSegment {
+        case .albums: albumsFeatherProgress
+        case .artists: artistsFeatherProgress
+        case .songs: songsFeatherProgress
+        }
+    }
+
     private var countLabel: String {
         switch selectedSegment {
         case .albums:
@@ -178,6 +262,8 @@ struct ContentView: View {
             return "\(sortPrefix)\(sortedAlbums.count) 张"
         case .artists:
             return artists.isEmpty ? "" : "\(artists.count) 位"
+        case .songs:
+            return filteredAllSongs.isEmpty ? "" : "\(filteredAllSongs.count) 首"
         }
     }
 
@@ -251,6 +337,226 @@ struct ContentView: View {
             await session.refreshLibrary()
             await favorites.refresh(using: client)
         }
+    }
+
+    // MARK: - All Songs Browser
+
+    private var filteredAllSongs: [SubsonicSong] {
+        let filtered = AllSongsSortOption.filter(allSongs, query: songFilterQuery)
+        return songSort.sort(filtered)
+    }
+
+    private func allSongsListView(client: SubsonicClient) -> some View {
+        Group {
+            if isLoadingAllSongs && allSongs.isEmpty {
+                VStack {
+                    Spacer()
+                    ProgressView("正在整理曲库歌曲…")
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else if let allSongsError, allSongs.isEmpty {
+                ContentUnavailableView {
+                    Label("无法载入全部歌曲", systemImage: "music.note")
+                } description: {
+                    Text(allSongsError)
+                } actions: {
+                    Button("重试") { allSongsLoadRevision &+= 1 }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                let displayedSongs = filteredAllSongs
+                List {
+                    Section {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundStyle(.secondary)
+                            TextField("筛选歌名、音乐人或专辑", text: $songFilterQuery)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            if !songFilterQuery.isEmpty {
+                                Button {
+                                    songFilterQuery = ""
+                                } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        if !displayedSongs.isEmpty {
+                            HStack(spacing: 10) {
+                                Button {
+                                    playAllSongs(displayedSongs, startingAt: 0, shuffle: false, client: client)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "play.fill")
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("播放全部")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
+                                    .background(Color.accentColor, in: Capsule(style: .continuous))
+                                    .contentShape(Capsule(style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    playAllSongs(displayedSongs, startingAt: 0, shuffle: true, client: client)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "shuffle")
+                                            .font(.subheadline.weight(.semibold))
+                                        Text("随机播放")
+                                            .font(.subheadline.weight(.semibold))
+                                    }
+                                    .foregroundStyle(Color.accentColor)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 40)
+                                    .background(
+                                        Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.12),
+                                        in: Capsule(style: .continuous)
+                                    )
+                                    .contentShape(Capsule(style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                            .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+                        }
+                    }
+
+                    if displayedSongs.isEmpty {
+                        ContentUnavailableView(
+                            songFilterQuery.isEmpty ? "暂无歌曲" : "未找到匹配歌曲",
+                            systemImage: "music.note"
+                        )
+                        .listRowBackground(Color.clear)
+                    } else {
+                        Section {
+                            ForEach(Array(displayedSongs.enumerated()), id: \.element.id) { index, song in
+                                Button {
+                                    playAllSongs(displayedSongs, startingAt: index, shuffle: false, client: client)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        LibraryArtwork(
+                                            url: client.coverURL(coverArt: song.coverArt, size: 120),
+                                            size: 44
+                                        )
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(song.title)
+                                                .font(.body)
+                                                .foregroundStyle(
+                                                    player.currentSong?.id == song.id
+                                                        ? Color.accentColor
+                                                        : Color.primary
+                                                )
+                                                .lineLimit(1)
+                                            Text([song.artist, song.album].filter { !$0.isEmpty }.joined(separator: " · "))
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer(minLength: 6)
+                                        if song.duration > 0 {
+                                            Text(formatAllSongDuration(Int(song.duration.rounded())))
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button {
+                                        player.enqueue([client.makeNowPlayingSong(from: song)], afterCurrent: true)
+                                    } label: {
+                                        Label("下一首播放", systemImage: "text.insert")
+                                    }
+                                    Button {
+                                        player.enqueue([client.makeNowPlayingSong(from: song)], afterCurrent: false)
+                                    } label: {
+                                        Label("加入播放队尾", systemImage: "text.append")
+                                    }
+                                    Button {
+                                        Task {
+                                            _ = await favorites.toggle(song: song, using: client)
+                                        }
+                                    } label: {
+                                        let starred = favorites.isFavorite(songID: song.id)
+                                        Label(
+                                            starred ? "取消收藏" : "收藏歌曲",
+                                            systemImage: starred ? "heart.slash" : "heart"
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                .listStyle(.insetGrouped)
+                .contentMargins(.top, 4, for: .scrollContent)
+                .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
+                .trackTopHeaderFeather($songsFeatherProgress)
+                .refreshable {
+                    await loadAllSongs(using: client, force: true)
+                }
+            }
+        }
+        .task(id: allSongsLoadRevision) {
+            await loadAllSongs(using: client, force: false)
+        }
+    }
+
+    private func loadAllSongs(using client: SubsonicClient, force: Bool) async {
+        if !force, !allSongs.isEmpty { return }
+        isLoadingAllSongs = true
+        allSongsError = nil
+        defer { isLoadingAllSongs = false }
+        do {
+            let fetched = try await catalog.songs(
+                for: session.albums,
+                using: client,
+                force: force
+            )
+            var seenIDs = Set<String>()
+            allSongs = fetched.filter { seenIDs.insert($0.id).inserted }
+        } catch is CancellationError {
+            return
+        } catch {
+            allSongsError = error.localizedDescription
+        }
+    }
+
+    private func playAllSongs(
+        _ songs: [SubsonicSong],
+        startingAt index: Int,
+        shuffle: Bool,
+        client: SubsonicClient
+    ) {
+        guard !songs.isEmpty else { return }
+        let items = songs.map { client.makeNowPlayingSong(from: $0) }
+        if shuffle {
+            let shuffled = items.shuffled()
+            player.load(queue: shuffled, startingAt: 0, autoplay: true, source: .allSongs)
+        } else {
+            let safeIndex = min(max(index, 0), items.count - 1)
+            player.load(queue: items, startingAt: safeIndex, autoplay: true, source: .allSongs)
+        }
+        AnalyticsEventStore.shared.trackUI(
+            shuffle ? "all_songs_shuffle" : "all_songs_play",
+            screen: "library_songs",
+            properties: ["count": "\(items.count)"]
+        )
+        playerPresentation.wrappedValue = true
+    }
+
+    private func formatAllSongDuration(_ seconds: Int) -> String {
+        let mins = seconds / 60
+        let secs = seconds % 60
+        return String(format: "%d:%02d", mins, secs)
     }
 
     // MARK: - Artists Indexed View (iPhone Contacts-Style A–Z Quick Scroll)

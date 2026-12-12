@@ -1,0 +1,201 @@
+import Foundation
+import Observation
+
+/// On-device privacy-first store for UI interaction telemetry and detailed
+/// listening session ledger records. Persists inside `Application Support/NaviLyrics/Analytics`
+/// so pending records survive restarts until uploaded to the user's own NAS (or pruned by cap).
+@MainActor
+@Observable
+final class AnalyticsEventStore {
+    static let shared = AnalyticsEventStore()
+
+    private struct DiskSnapshot: Codable {
+        var uiEvents: [UIInteractionEvent]
+        var listeningSessions: [ListeningSessionRecord]
+        var lastUploadedDiagnosticTimestamp: Date?
+    }
+
+    private(set) var pendingUIEvents: [UIInteractionEvent] = []
+    private(set) var pendingListeningSessions: [ListeningSessionRecord] = []
+    private(set) var totalRecordedSessionsCount: Int = 0
+    private(set) var lastUploadedDiagnosticTimestamp: Date?
+
+    private let maxPendingUIEvents = 600
+    private let maxPendingSessions = 400
+    private let storageURL: URL
+    private let defaults: UserDefaults
+    private var saveTask: Task<Void, Never>?
+
+    var pendingEventCount: Int {
+        pendingUIEvents.count + pendingListeningSessions.count
+    }
+
+    var anonymousDeviceID: String {
+        let key = "analytics.anonymousDeviceID"
+        if let existing = defaults.string(forKey: key), !existing.isEmpty {
+            return existing
+        }
+        let created = UUID().uuidString
+        defaults.set(created, forKey: key)
+        return created
+    }
+
+    init(
+        storageDirectory: URL? = nil,
+        defaults: UserDefaults = .standard
+    ) {
+        self.defaults = defaults
+        let baseDir: URL
+        if let storageDirectory {
+            baseDir = storageDirectory
+        } else {
+            let appSupport = FileManager.default.urls(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask
+            ).first ?? FileManager.default.temporaryDirectory
+            baseDir = appSupport
+                .appendingPathComponent("NaviLyrics", isDirectory: true)
+                .appendingPathComponent("Analytics", isDirectory: true)
+        }
+        self.storageURL = baseDir.appendingPathComponent("pending_queue.json")
+        self.totalRecordedSessionsCount = defaults.integer(forKey: "analytics.totalSessionsCount")
+        loadFromDisk()
+    }
+
+    func trackUI(
+        _ name: String,
+        screen: String,
+        properties: [String: String] = [:]
+    ) {
+        let event = UIInteractionEvent(
+            name: name,
+            screen: screen,
+            properties: properties
+        )
+        pendingUIEvents.append(event)
+        if pendingUIEvents.count > maxPendingUIEvents {
+            pendingUIEvents.removeFirst(pendingUIEvents.count - maxPendingUIEvents)
+        }
+        schedulePersist()
+    }
+
+    func recordListeningSession(_ record: ListeningSessionRecord) {
+        pendingListeningSessions.append(record)
+        if pendingListeningSessions.count > maxPendingSessions {
+            pendingListeningSessions.removeFirst(pendingListeningSessions.count - maxPendingSessions)
+        }
+        totalRecordedSessionsCount += 1
+        defaults.set(totalRecordedSessionsCount, forKey: "analytics.totalSessionsCount")
+        schedulePersist()
+    }
+
+    func makeUploadBatch(
+        trigger: String,
+        includeAllDiagnostics: Bool = false,
+        diagnosticsLog: PlaybackDiagnosticsLog = .shared
+    ) -> AnalyticsUploadBatch {
+        let allDiag = diagnosticsLog.recentEntries(limit: includeAllDiagnostics ? 250 : 120)
+        let diagToSend: [PlaybackDiagnosticsLog.Entry]
+        if includeAllDiagnostics {
+            diagToSend = allDiag
+        } else if let cutoff = lastUploadedDiagnosticTimestamp {
+            diagToSend = allDiag.filter { $0.timestamp > cutoff }
+        } else {
+            diagToSend = allDiag
+        }
+
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.0"
+        let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "5"
+        let device = AnalyticsDeviceInfo(
+            deviceID: anonymousDeviceID,
+            appVersion: appVersion,
+            buildNumber: buildNumber,
+            osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
+            deviceModel: "iPhone"
+        )
+        return AnalyticsUploadBatch(
+            schemaVersion: 1,
+            batchID: UUID().uuidString,
+            sentAt: Date(),
+            device: device,
+            uiEvents: pendingUIEvents,
+            listeningSessions: pendingListeningSessions,
+            diagnosticLogs: diagToSend,
+            trigger: trigger
+        )
+    }
+
+    func markUploaded(batch: AnalyticsUploadBatch) {
+        let sentUIIDs = Set(batch.uiEvents.map(\.id))
+        let sentSessionIDs = Set(batch.listeningSessions.map(\.id))
+        if !sentUIIDs.isEmpty {
+            pendingUIEvents.removeAll { sentUIIDs.contains($0.id) }
+        }
+        if !sentSessionIDs.isEmpty {
+            pendingListeningSessions.removeAll { sentSessionIDs.contains($0.id) }
+        }
+        if let newestDiag = batch.diagnosticLogs.map(\.timestamp).max() {
+            if let existing = lastUploadedDiagnosticTimestamp {
+                lastUploadedDiagnosticTimestamp = max(existing, newestDiag)
+            } else {
+                lastUploadedDiagnosticTimestamp = newestDiag
+            }
+        }
+        persistNow()
+    }
+
+    func clearPending() {
+        pendingUIEvents.removeAll()
+        pendingListeningSessions.removeAll()
+        lastUploadedDiagnosticTimestamp = nil
+        persistNow()
+    }
+
+    // MARK: - Persistence
+
+    private func schedulePersist() {
+        saveTask?.cancel()
+        saveTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            self?.persistNow()
+        }
+    }
+
+    func persistNow() {
+        saveTask?.cancel()
+        saveTask = nil
+        let snapshot = DiskSnapshot(
+            uiEvents: pendingUIEvents,
+            listeningSessions: pendingListeningSessions,
+            lastUploadedDiagnosticTimestamp: lastUploadedDiagnosticTimestamp
+        )
+        let encoder = Self.makeEncoder()
+        guard let data = try? encoder.encode(snapshot) else { return }
+        let dir = storageURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? data.write(to: storageURL, options: .atomic)
+    }
+
+    private func loadFromDisk() {
+        guard let data = try? Data(contentsOf: storageURL),
+              let snapshot = try? Self.makeDecoder().decode(DiskSnapshot.self, from: data) else {
+            return
+        }
+        pendingUIEvents = snapshot.uiEvents
+        pendingListeningSessions = snapshot.listeningSessions
+        lastUploadedDiagnosticTimestamp = snapshot.lastUploadedDiagnosticTimestamp
+    }
+
+    nonisolated static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        return encoder
+    }
+
+    nonisolated static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+}

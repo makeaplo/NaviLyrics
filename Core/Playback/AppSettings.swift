@@ -225,6 +225,48 @@ final class AppSettings {
             defaults.set(scrobbleEnabled, forKey: "playback.scrobbleEnabled")
         }
     }
+    var crossfadeOption: CrossfadeOption = .fourSeconds {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(crossfadeOption.rawValue, forKey: "playback.crossfadeSeconds")
+        }
+    }
+    var skipCrossfadeForSameAlbum: Bool = true {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(
+                skipCrossfadeForSameAlbum,
+                forKey: "playback.skipCrossfadeForSameAlbum"
+            )
+        }
+    }
+
+    // MARK: 备用局域网服务器与隐藏诊断上报（连点 5 次版本号解锁）
+
+    var localServerURL: String = "" {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(localServerURL, forKey: "connection.localServerURL")
+        }
+    }
+    var analyticsAutoReportEnabled: Bool = true {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(analyticsAutoReportEnabled, forKey: "analytics.autoReportEnabled")
+        }
+    }
+    var analyticsEndpointURL: String = "" {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(analyticsEndpointURL, forKey: "analytics.endpointURL")
+        }
+    }
+    var analyticsToken: String = "" {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(analyticsToken, forKey: "analytics.token")
+        }
+    }
 
     func streamingParameters(isCellular: Bool) -> (format: String, maxBitRate: Int?) {
         guard isCellular else { return ("raw", nil) }
@@ -511,6 +553,21 @@ final class AppSettings {
             "playback.scrobbleEnabled",
             into: &scrobbleEnabled
         )
+        if defaults.object(forKey: "playback.crossfadeSeconds") != nil,
+           let option = CrossfadeOption(rawValue: defaults.integer(forKey: "playback.crossfadeSeconds")) {
+            crossfadeOption = option
+        }
+        loadBoolean(
+            "playback.skipCrossfadeForSameAlbum",
+            into: &skipCrossfadeForSameAlbum
+        )
+        localServerURL = defaults.string(forKey: "connection.localServerURL") ?? ""
+        loadBoolean(
+            "analytics.autoReportEnabled",
+            into: &analyticsAutoReportEnabled
+        )
+        analyticsEndpointURL = defaults.string(forKey: "analytics.endpointURL") ?? ""
+        analyticsToken = defaults.string(forKey: "analytics.token") ?? ""
     }
 
     private func loadAIPreferences() {
