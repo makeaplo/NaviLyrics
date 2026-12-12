@@ -137,18 +137,28 @@ nonisolated struct DeepSeekCreativeService: Sendable {
 
         let targetCount = min(max(count, 4), sample.count)
         let recentText = recentSongs.prefix(5).map { "\($0.title) - \($0.artist)" }.joined(separator: "；")
+        let seedMetaParts: [String] = [
+            seedSong.genre.map { "流派:\($0)" },
+            seedSong.bpm.map { "BPM:\($0)" },
+            seedSong.year.map { "\($0)年" },
+        ].compactMap { $0 }
+        let seedMetaSuffix = seedMetaParts.isEmpty ? "" : "（\(seedMetaParts.joined(separator: " / "))）"
         let catalogLines = sample.map { song in
-            "[\(song.id)] \(song.title) - \(song.artist) (\(song.album))"
+            var meta: [String] = []
+            if let genre = song.genre { meta.append(genre) }
+            if let bpm = song.bpm { meta.append("\(bpm)BPM") }
+            let extra = meta.isEmpty ? "" : " · \(meta.joined(separator: ", "))"
+            return "[\(song.id)] \(song.title) - \(song.artist) (\(song.album)\(extra))"
         }.joined(separator: "\n")
 
         let systemPrompt = """
-        你是私人音乐电台 DJ，负责在当前歌曲播完后无缝续播风格延续的曲目。
-        你只能从候选曲库中挑选精确的 id，绝不编造。请输出纯 JSON：{"ids": ["id1", "id2", ...]}
+        你是私人音乐「心动模式」DJ，负责让音乐永不停歇地无缝续播，保证情绪、氛围与节奏（BPM）自然过渡。
+        你只能从候选曲库中挑选精确的 id，绝不编造；同一位音乐人在本批次尽量不超过 2 首。请输出纯 JSON：{"ids": ["id1", "id2", ...]}
         """
 
         let userPrompt = """
-        当前正在播放：\(seedSong.title) - \(seedSong.artist)（专辑：\(seedSong.album)）
-        \(recentText.isEmpty ? "" : "近期播放上下文：\(recentText)\n")请从下面真实曲库中挑出 \(targetCount) 首情绪与曲风衔接自然的续播曲目：
+        当前正在播放：\(seedSong.title) - \(seedSong.artist)（专辑：\(seedSong.album)）\(seedMetaSuffix)
+        \(recentText.isEmpty ? "" : "近期播放上下文：\(recentText)\n")请从下面真实曲库中挑出 \(targetCount) 首情绪、曲风与曲速衔接自然的心动续播曲目：
 
         \(catalogLines)
         """
@@ -380,5 +390,87 @@ nonisolated struct DeepSeekCreativeService: Sendable {
             trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return trimmed
+    }
+}
+
+/// Deterministic / zero-network fallback selector for Heartbeat Mode ("心动模式"),
+/// ensuring continuous endless playback even without AI credentials or when DeepSeek
+/// is temporarily unreachable. Scores candidates by artist affinity, BPM/genre match,
+/// favorites, and artist diversity.
+nonisolated enum HeartbeatFallbackSelector {
+    static func selectNextSongs(
+        seedSong: NowPlayingSong,
+        recentSongs: [NowPlayingSong],
+        excludingIDs: Set<String>,
+        catalog: [SubsonicSong],
+        favoriteIDs: Set<String>,
+        count: Int = 10
+    ) -> [SubsonicSong] {
+        guard count > 0, !catalog.isEmpty else { return [] }
+        var seen = Set<String>()
+        let unique = catalog.filter { seen.insert($0.id).inserted }
+
+        var eligible = unique.filter { !excludingIDs.contains($0.id) && $0.id != seedSong.id }
+        if eligible.isEmpty {
+            // Library is small; relax exclusion so endless playback never stalls.
+            eligible = unique.filter { $0.id != seedSong.id }
+        }
+        if eligible.isEmpty {
+            eligible = unique
+        }
+
+        let seedArtist = seedSong.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let seedGenre = seedSong.genre?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let recentArtists = Set(
+            recentSongs.map { $0.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        )
+
+        let scored: [(song: SubsonicSong, score: Double)] = eligible.map { song in
+            var score = Double.random(in: 0...1.8)
+            let artistLower = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !seedArtist.isEmpty, artistLower == seedArtist {
+                score += 2.6
+            } else if recentArtists.contains(artistLower) {
+                score += 1.4
+            }
+            if let seedGenre,
+               let songGenre = song.genre?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !seedGenre.isEmpty,
+               songGenre == seedGenre {
+                score += 2.2
+            }
+            if let seedBPM = seedSong.bpm, let songBPM = song.bpm {
+                let diff = abs(seedBPM - songBPM)
+                if diff <= 12 {
+                    score += 2.8
+                } else if diff <= 25 {
+                    score += 1.5
+                }
+            }
+            if favoriteIDs.contains(song.id) || song.isStarred {
+                score += 1.6
+            }
+            return (song, score)
+        }
+        .sorted { $0.score > $1.score }
+
+        var chosen: [SubsonicSong] = []
+        var artistCounts: [String: Int] = [:]
+        for item in scored {
+            let key = item.song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let cap = key == seedArtist ? 2 : 2
+            if artistCounts[key, default: 0] >= cap { continue }
+            chosen.append(item.song)
+            artistCounts[key, default: 0] += 1
+            if chosen.count >= count { break }
+        }
+        if chosen.count < count {
+            let chosenIDs = Set(chosen.map(\.id))
+            for item in scored where !chosenIDs.contains(item.song.id) {
+                chosen.append(item.song)
+                if chosen.count >= count { break }
+            }
+        }
+        return chosen
     }
 }

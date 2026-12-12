@@ -295,6 +295,7 @@ struct PlaylistDetailView: View {
     @State private var editMode: EditMode = .inactive
     @State private var pendingSongRemoval: PendingPlaylistSongRemoval?
     @State private var pendingSortOption: PlaylistSongSortOption?
+    @State private var playlistSongsToAdd: [SubsonicSong]?
 
     var body: some View {
         List {
@@ -348,6 +349,7 @@ struct PlaylistDetailView: View {
                                 songID: song.id
                             ),
                             client: client,
+                            enableTrailingSwipeActions: false,
                             onPlay: { play(at: index) },
                             onToggleFavorite: {
                                 toggleFavorite(song)
@@ -368,6 +370,14 @@ struct PlaylistDetailView: View {
                                 }
                             }
                             .disabled(isMutatingPlaylist || updatingSongIndex != nil)
+
+                            Button {
+                                playlistSongsToAdd = [song]
+                                AnalyticsEventStore.shared.trackUI("swipe_add_to_playlist", screen: "playlist_detail")
+                            } label: {
+                                Label("加入歌单", systemImage: "text.badge.plus")
+                            }
+                            .tint(.indigo)
                         }
                     }
                     .onMove(perform: moveSongs)
@@ -485,6 +495,16 @@ struct PlaylistDetailView: View {
                 existingSongIDs: Set(songs.map(\.id))
             ) {
                 loadRevision &+= 1
+            }
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { playlistSongsToAdd != nil },
+                set: { if !$0 { playlistSongsToAdd = nil } }
+            )
+        ) {
+            if let toAdd = playlistSongsToAdd {
+                PlaylistSelectionView(client: client, songs: toAdd)
             }
         }
         .alert(

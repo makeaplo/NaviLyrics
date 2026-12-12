@@ -84,7 +84,19 @@ def init_storage() -> sqlite3.Connection:
             was_skipped INTEGER NOT NULL,
             was_completed INTEGER NOT NULL,
             network_type TEXT NOT NULL,
-            crossfade_used INTEGER NOT NULL
+            crossfade_used INTEGER NOT NULL,
+            bpm INTEGER,
+            bit_rate INTEGER,
+            sampling_rate INTEGER,
+            bit_depth INTEGER,
+            suffix TEXT,
+            genre TEXT,
+            year INTEGER,
+            playback_rate REAL NOT NULL DEFAULT 1.0,
+            seek_count INTEGER NOT NULL DEFAULT 0,
+            pause_count INTEGER NOT NULL DEFAULT 0,
+            skip_position_seconds REAL,
+            is_heartbeat_mode INTEGER NOT NULL DEFAULT 0
         );
 
         CREATE TABLE IF NOT EXISTS diagnostic_logs (
@@ -124,6 +136,26 @@ def init_storage() -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_track_issues_status ON track_issues(status, created_at);
         """
     )
+    existing_cols = {
+        row[1] for row in conn.execute("PRAGMA table_info(listening_sessions)").fetchall()
+    }
+    session_migrations = [
+        ("bpm", "INTEGER"),
+        ("bit_rate", "INTEGER"),
+        ("sampling_rate", "INTEGER"),
+        ("bit_depth", "INTEGER"),
+        ("suffix", "TEXT"),
+        ("genre", "TEXT"),
+        ("year", "INTEGER"),
+        ("playback_rate", "REAL NOT NULL DEFAULT 1.0"),
+        ("seek_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("pause_count", "INTEGER NOT NULL DEFAULT 0"),
+        ("skip_position_seconds", "REAL"),
+        ("is_heartbeat_mode", "INTEGER NOT NULL DEFAULT 0"),
+    ]
+    for col_name, col_type in session_migrations:
+        if col_name not in existing_cols:
+            conn.execute(f"ALTER TABLE listening_sessions ADD COLUMN {col_name} {col_type}")
     conn.commit()
     return conn
 
@@ -243,6 +275,23 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
                     ),
                 )
 
+        def _opt_int(val: Any) -> int | None:
+            try:
+                if val in (None, ""):
+                    return None
+                n = int(val)
+                return n if n > 0 else None
+            except Exception:
+                return None
+
+        def _opt_float(val: Any) -> float | None:
+            try:
+                if val in (None, ""):
+                    return None
+                return float(val)
+            except Exception:
+                return None
+
         for s in sessions:
             if not isinstance(s, dict):
                 continue
@@ -253,8 +302,10 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
                     title, artist, album, duration_seconds, played_seconds,
                     completion_ratio, hour_of_day, day_of_week, is_weekend,
                     source_context, was_skipped, was_completed, network_type,
-                    crossfade_used
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    crossfade_used, bpm, bit_rate, sampling_rate, bit_depth,
+                    suffix, genre, year, playback_rate, seek_count,
+                    pause_count, skip_position_seconds, is_heartbeat_mode
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(s.get("id") or ""),
@@ -277,6 +328,18 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
                     1 if s.get("wasCompleted") else 0,
                     str(s.get("networkType") or "unknown"),
                     1 if s.get("crossfadeUsed") else 0,
+                    _opt_int(s.get("bpm")),
+                    _opt_int(s.get("bitRate")),
+                    _opt_int(s.get("samplingRate")),
+                    _opt_int(s.get("bitDepth")),
+                    (str(s.get("suffix")).strip() or None) if s.get("suffix") is not None else None,
+                    (str(s.get("genre")).strip() or None) if s.get("genre") is not None else None,
+                    _opt_int(s.get("year")),
+                    float(s.get("playbackRate") or 1.0),
+                    max(int(s.get("seekCount") or 0), 0),
+                    max(int(s.get("pauseCount") or 0), 0),
+                    _opt_float(s.get("skipPositionSeconds")),
+                    1 if s.get("isHeartbeatMode") else 0,
                 ),
             )
 

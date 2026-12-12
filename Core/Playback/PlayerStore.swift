@@ -20,6 +20,9 @@ final class PlayerStore {
     private(set) var queueIndex: Int?
     private(set) var repeatMode: RepeatMode = .off
     private(set) var isShuffleEnabled = false
+    private(set) var isHeartbeatModeEnabled = false
+    private(set) var isHeartbeatReplenishing = false
+    private(set) var heartbeatStatusMessage: String?
     private(set) var qualifiedPlayEvent: PlaybackHistoryEvent?
     @ObservationIgnored var onPlaybackEvent: ((PlaybackHistoryEvent) -> Void)?
     @ObservationIgnored var onNowPlayingStarted: ((NowPlayingSong) -> Void)?
@@ -29,6 +32,9 @@ final class PlayerStore {
     @ObservationIgnored var crossfadePolicyProvider: (() -> (option: CrossfadeOption, skipSameAlbum: Bool))?
     @ObservationIgnored var onListeningSessionFinished: ((ListeningSessionRecord) -> Void)?
     @ObservationIgnored var onPlaybackErrorReported: ((String) -> Void)?
+    /// Invoked when Heartbeat Mode needs more tracks appended to keep playback endless.
+    /// Receives (seedSong, recentSongs, excludedIDs) and returns newly chosen tracks.
+    @ObservationIgnored var onHeartbeatReplenishNeeded: ((NowPlayingSong, [NowPlayingSong], Set<String>) async -> [NowPlayingSong])?
     /// 当前播放进度（秒），由时间观察器持续更新，歌词视图 onChange 依赖
     private(set) var progress: TimeInterval = 0
     private(set) var activeStreamWasCellular = false
@@ -151,11 +157,17 @@ final class PlayerStore {
     private var hasEmittedSessionForCurrentTrack = false
     private var currentTrackUsedCrossfade = false
     private var hasTriggeredCrossfadeForCurrentTrack = false
+    private var currentTrackSeekCount = 0
+    private var currentTrackPauseCount = 0
+    private var heartbeatReplenishTask: Task<Void, Never>?
+    private var heartbeatAdvanceWhenReady = false
+    private var heartbeatRecentIDs: [String] = []
 
     init(defaults: UserDefaults = .standard) {
         persistence = PlaybackPersistenceStore(defaults: defaults)
         repeatMode = persistence.loadRepeatMode()
         isShuffleEnabled = persistence.loadShuffleEnabled()
+        isHeartbeatModeEnabled = persistence.loadHeartbeatModeEnabled()
         prepareAudioSession()
         installAudioSessionObservers()
         configureRemoteCommands()
@@ -371,6 +383,8 @@ final class PlayerStore {
         hasEmittedSessionForCurrentTrack = false
         currentTrackUsedCrossfade = outgoingPlayer != nil && fadeDuration >= 1
         hasTriggeredCrossfadeForCurrentTrack = false
+        currentTrackSeekCount = 0
+        currentTrackPauseCount = 0
         isPlayingLocalALAC = false
         remoteController.prepareArtwork(
             for: song,
@@ -466,6 +480,9 @@ final class PlayerStore {
             outgoingPlayer?.pause()
             outgoingPlayer?.removeAllItems()
             persistPlaybackState(force: true)
+        }
+        if !restoring {
+            checkHeartbeatReplenishIfNeeded()
         }
     }
 
@@ -643,7 +660,115 @@ final class PlayerStore {
 
     var canPlayNext: Bool {
         guard let queueIndex, !queue.isEmpty else { return false }
-        return queue.indices.contains(queueIndex + 1) || repeatMode == .all
+        return queue.indices.contains(queueIndex + 1)
+            || repeatMode == .all
+            || (isHeartbeatModeEnabled && repeatMode != .one && onHeartbeatReplenishNeeded != nil)
+    }
+
+    var remainingUpcomingCount: Int {
+        guard let queueIndex, queue.indices.contains(queueIndex) else { return 0 }
+        return max(0, queue.count - 1 - queueIndex)
+    }
+
+    func setHeartbeatMode(_ enabled: Bool) {
+        guard isHeartbeatModeEnabled != enabled else {
+            if enabled {
+                checkHeartbeatReplenishIfNeeded()
+            }
+            return
+        }
+        isHeartbeatModeEnabled = enabled
+        persistence.saveHeartbeatModeEnabled(enabled)
+        if enabled {
+            if repeatMode == .one {
+                repeatMode = .off
+                persistence.saveRepeatMode(.off)
+            }
+            heartbeatStatusMessage = "心动模式已开启 · 队列不足时自动续播"
+            checkHeartbeatReplenishIfNeeded()
+        } else {
+            heartbeatReplenishTask?.cancel()
+            heartbeatReplenishTask = nil
+            isHeartbeatReplenishing = false
+            heartbeatAdvanceWhenReady = false
+            heartbeatRecentIDs.removeAll()
+            heartbeatStatusMessage = nil
+        }
+        updateRemoteCommandAvailability()
+    }
+
+    func toggleHeartbeatMode() {
+        setHeartbeatMode(!isHeartbeatModeEnabled)
+    }
+
+    func requestHeartbeatReplenishNow(advanceWhenReady: Bool = false) {
+        guard let seed = currentSong,
+              let provider = onHeartbeatReplenishNeeded else {
+            return
+        }
+        if advanceWhenReady {
+            heartbeatAdvanceWhenReady = true
+        }
+        if heartbeatReplenishTask != nil {
+            return
+        }
+        isHeartbeatReplenishing = true
+        heartbeatStatusMessage = "心动模式正在挑选下一批曲目…"
+        let recentWindow = Array(queue.suffix(12))
+        let excludedIDs = Set(queue.suffix(36).map(\.id)).union(heartbeatRecentIDs)
+        let startGeneration = playbackGeneration
+
+        heartbeatReplenishTask = Task { @MainActor [weak self] in
+            let additions = await provider(seed, recentWindow, excludedIDs)
+            guard let self else { return }
+            self.heartbeatReplenishTask = nil
+            self.isHeartbeatReplenishing = false
+
+            let shouldAdvance = self.heartbeatAdvanceWhenReady
+            self.heartbeatAdvanceWhenReady = false
+
+            guard !Task.isCancelled else { return }
+            guard !additions.isEmpty else {
+                self.heartbeatStatusMessage = "曲库暂未匹配到更多新歌"
+                if shouldAdvance {
+                    self.pause()
+                }
+                return
+            }
+
+            let existingUpcomingIDs: Set<String> = {
+                guard let idx = self.queueIndex else { return [] }
+                return Set(self.queue.dropFirst(idx).map(\.id))
+            }()
+            let filtered = additions.filter { !existingUpcomingIDs.contains($0.id) }
+            let toEnqueue = filtered.isEmpty ? additions : filtered
+            self.heartbeatRecentIDs.append(contentsOf: toEnqueue.map(\.id))
+            if self.heartbeatRecentIDs.count > 48 {
+                self.heartbeatRecentIDs = Array(self.heartbeatRecentIDs.suffix(48))
+            }
+            self.enqueue(toEnqueue, afterCurrent: false)
+            self.heartbeatStatusMessage = "心动模式已续播 \(toEnqueue.count) 首歌曲"
+            self.updateRemoteCommandAvailability()
+
+            if shouldAdvance,
+               self.playbackGeneration == startGeneration,
+               let idx = self.queueIndex,
+               self.queue.indices.contains(idx + 1) {
+                self.queueIndex = idx + 1
+                self.loadCurrentSong(self.queue[idx + 1], autoplay: true)
+            }
+        }
+    }
+
+    private func checkHeartbeatReplenishIfNeeded() {
+        guard isHeartbeatModeEnabled,
+              repeatMode != .one,
+              currentSong != nil,
+              onHeartbeatReplenishNeeded != nil,
+              remainingUpcomingCount <= 2 else {
+            return
+        }
+        requestHeartbeatReplenishNow(advanceWhenReady: false)
     }
 
     var canClearUpcomingQueue: Bool {
@@ -694,6 +819,12 @@ final class PlayerStore {
             nextIndex = queueIndex + 1
         } else if repeatMode == .all {
             nextIndex = 0
+        } else if isHeartbeatModeEnabled, onHeartbeatReplenishNeeded != nil {
+            recordSkipIfNeeded()
+            emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
+            persistPlaybackState(force: true)
+            requestHeartbeatReplenishNow(advanceWhenReady: true)
+            return
         } else {
             pause()
             return
@@ -758,6 +889,7 @@ final class PlayerStore {
         persistPlaybackState(force: true)
         syncPreloadedNextItem()
         updateRemoteCommandAvailability()
+        checkHeartbeatReplenishIfNeeded()
     }
 
     func moveQueueItem(from offsets: IndexSet, to destination: Int) {
@@ -817,6 +949,7 @@ final class PlayerStore {
         persistPlaybackState(force: true)
         syncPreloadedNextItem()
         updateRemoteCommandAvailability()
+        checkHeartbeatReplenishIfNeeded()
     }
 
     func play() {
@@ -876,6 +1009,9 @@ final class PlayerStore {
 
     func pause() {
         guard currentSong != nil else { return }
+        if isPlaying {
+            currentTrackPauseCount += 1
+        }
         lastObservedProgress = estimatedProgress()
         audioSessionActivationTask?.cancel()
         audioSessionActivationTask = nil
@@ -935,6 +1071,11 @@ final class PlayerStore {
         flacSwapSeekTask = nil
         remoteSeekCoalesceTask?.cancel()
         remoteSeekCoalesceTask = nil
+        heartbeatReplenishTask?.cancel()
+        heartbeatReplenishTask = nil
+        isHeartbeatReplenishing = false
+        heartbeatAdvanceWhenReady = false
+        heartbeatRecentIDs.removeAll()
         audioSessionActivationTask?.cancel()
         audioSessionActivationTask = nil
         playbackGeneration &+= 1
@@ -966,6 +1107,9 @@ final class PlayerStore {
         guard let currentSong,
               time.isFinite else {
             return
+        }
+        if source != "restore" {
+            currentTrackSeekCount += 1
         }
         let upperBound = duration > 0 ? duration : max(time, 0)
         let target = min(max(time, 0), upperBound)
@@ -1453,6 +1597,7 @@ final class PlayerStore {
                     if self.hasQualifiedCurrentPlay {
                         self.emitPlaybackEvent(.completed)
                     }
+                    self.emitListeningSessionIfNeeded(wasSkipped: false, wasCompleted: true)
                     self.adoptPreloadedItem(currentItem, at: nextIndex, autoplay: self.isPlaying)
                 } else if currentItem == nil, self.isPlaying {
                     self.isBuffering = false
@@ -1662,6 +1807,8 @@ final class PlayerStore {
         hasEmittedSessionForCurrentTrack = false
         currentTrackUsedCrossfade = false
         hasTriggeredCrossfadeForCurrentTrack = false
+        currentTrackSeekCount = 0
+        currentTrackPauseCount = 0
         let policy = currentStreamingPolicy()
         activeStreamWasCellular = policy.isCellular
         activeStreamQuality = policy.isCellular ? policy.quality : .originalLossless
@@ -1707,6 +1854,7 @@ final class PlayerStore {
         updateRemoteCommandAvailability()
         updateNowPlayingInfo(force: true)
         persistPlaybackState(force: true)
+        checkHeartbeatReplenishIfNeeded()
     }
 
     private func handleItemStatus(
@@ -1733,7 +1881,10 @@ final class PlayerStore {
                         id: song.id, title: song.title, artist: song.artist, album: song.album,
                         duration: itemDuration, streamURL: song.streamURL, artworkURL: song.artworkURL,
                         artworkIdentifier: song.artworkIdentifier,
-                        suffix: song.suffix, bitRate: song.bitRate
+                        suffix: song.suffix, bitRate: song.bitRate,
+                        bpm: song.bpm, genre: song.genre, year: song.year,
+                        samplingRate: song.samplingRate, bitDepth: song.bitDepth,
+                        channelCount: song.channelCount
                     )
                     currentSong = resolved
                     if let index = queueIndex, queue.indices.contains(index) {
@@ -1855,6 +2006,10 @@ final class PlayerStore {
             nextIndex = queueIndex + 1
         } else if repeatMode == .all {
             nextIndex = 0
+        } else if isHeartbeatModeEnabled, onHeartbeatReplenishNeeded != nil {
+            persistPlaybackState(force: true)
+            requestHeartbeatReplenishNow(advanceWhenReady: true)
+            return
         } else {
             pause()
             return
@@ -1911,6 +2066,8 @@ final class PlayerStore {
             return
         }
         hasEmittedSessionForCurrentTrack = true
+        let observedRate = Double(player?.rate ?? 0)
+        let effectiveRate = observedRate > 0 ? observedRate : 1.0
         let record = ListeningSessionRecord(
             startedAt: currentSessionStartedAt,
             endedAt: Date(),
@@ -1924,7 +2081,19 @@ final class PlayerStore {
             wasSkipped: wasSkipped,
             wasCompleted: wasCompleted,
             networkType: activeStreamWasCellular ? "cellular" : "wifi",
-            crossfadeUsed: currentTrackUsedCrossfade
+            crossfadeUsed: currentTrackUsedCrossfade,
+            bpm: song.bpm,
+            bitRate: song.bitRate,
+            samplingRate: song.samplingRate,
+            bitDepth: song.bitDepth,
+            suffix: song.suffix,
+            genre: song.genre,
+            year: song.year,
+            playbackRate: effectiveRate,
+            seekCount: currentTrackSeekCount,
+            pauseCount: currentTrackPauseCount,
+            skipPositionSeconds: wasSkipped ? progress : nil,
+            isHeartbeatMode: isHeartbeatModeEnabled
         )
         onListeningSessionFinished?(record)
     }

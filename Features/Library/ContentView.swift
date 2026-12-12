@@ -98,6 +98,7 @@ struct ContentView: View {
     @State private var scrubHapticTrigger = 0
     @State private var showSettings = false
     @State private var flaggingTrack: FlaggableTrack?
+    @State private var playlistSongsToAdd: [SubsonicSong]?
     @State private var albumsFeatherProgress: Double = 0
     @State private var artistsFeatherProgress: Double = 0
     @State private var songsFeatherProgress: Double = 0
@@ -146,6 +147,16 @@ struct ContentView: View {
         }
         .sheet(item: $flaggingTrack) { track in
             TrackIssueFlagSheet(track: track, screen: "library_songs")
+        }
+        .sheet(
+            isPresented: Binding(
+                get: { playlistSongsToAdd != nil },
+                set: { if !$0 { playlistSongsToAdd = nil } }
+            )
+        ) {
+            if let client = session.client, let songs = playlistSongsToAdd {
+                PlaylistSelectionView(client: client, songs: songs)
+            }
         }
     }
 
@@ -487,6 +498,11 @@ struct ContentView: View {
                                         Label("加入播放队尾", systemImage: "text.append")
                                     }
                                     Button {
+                                        playlistSongsToAdd = [song]
+                                    } label: {
+                                        Label("加入歌单", systemImage: "text.badge.plus")
+                                    }
+                                    Button {
                                         Task {
                                             _ = await favorites.toggle(song: song, using: client)
                                         }
@@ -503,6 +519,23 @@ struct ContentView: View {
                                     } label: {
                                         Label("标记异常歌曲", systemImage: "flag")
                                     }
+                                }
+                                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                    Button {
+                                        playlistSongsToAdd = [song]
+                                        AnalyticsEventStore.shared.trackUI("swipe_add_to_playlist", screen: "library_songs")
+                                    } label: {
+                                        Label("加入歌单", systemImage: "text.badge.plus")
+                                    }
+                                    .tint(.indigo)
+
+                                    Button {
+                                        player.enqueue([client.makeNowPlayingSong(from: song)], afterCurrent: true)
+                                        AnalyticsEventStore.shared.trackUI("swipe_play_next", screen: "library_songs")
+                                    } label: {
+                                        Label("下一首", systemImage: "text.insert")
+                                    }
+                                    .tint(.orange)
                                 }
                             }
                         }

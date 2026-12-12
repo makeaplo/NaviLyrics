@@ -9,6 +9,7 @@ struct LibrarySongRow: View {
     let isFavorite: Bool
     let isFavoriteUpdating: Bool
     let quickActionClient: SubsonicClient?
+    let enableTrailingSwipeActions: Bool
     let onPlay: () -> Void
     let onToggleFavorite: () -> Void
 
@@ -21,6 +22,7 @@ struct LibrarySongRow: View {
         isFavorite: Bool,
         isFavoriteUpdating: Bool,
         client: SubsonicClient? = nil,
+        enableTrailingSwipeActions: Bool = true,
         onPlay: @escaping () -> Void,
         onToggleFavorite: @escaping () -> Void
     ) {
@@ -32,6 +34,7 @@ struct LibrarySongRow: View {
         self.isFavorite = isFavorite
         self.isFavoriteUpdating = isFavoriteUpdating
         quickActionClient = client
+        self.enableTrailingSwipeActions = enableTrailingSwipeActions
         self.onPlay = onPlay
         self.onToggleFavorite = onToggleFavorite
     }
@@ -44,7 +47,8 @@ struct LibrarySongRow: View {
                     SongQuickActionsModifier(
                         song: song,
                         client: quickActionClient,
-                        isFavorite: isFavorite
+                        isFavorite: isFavorite,
+                        enableTrailingSwipeActions: enableTrailingSwipeActions
                     )
                 )
         } else {

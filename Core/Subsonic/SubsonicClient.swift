@@ -81,7 +81,13 @@ struct SubsonicClient: Sendable {
             artworkURL: coverURL(coverArt: artworkIdentifier, size: 900),
             artworkIdentifier: artworkIdentifier,
             suffix: song.suffix,
-            bitRate: song.bitRate
+            bitRate: song.bitRate,
+            bpm: song.bpm,
+            genre: song.genre,
+            year: song.year,
+            samplingRate: song.samplingRate,
+            bitDepth: song.bitDepth,
+            channelCount: song.channelCount
         )
     }
 
@@ -719,7 +725,13 @@ struct SubsonicClient: Sendable {
             suffix: entry.suffix,
             bitRate: entry.bitRate,
             coverArt: entry.coverArt,
-            isStarred: entry.starred != nil
+            isStarred: entry.starred != nil,
+            bpm: entry.bpm,
+            genre: entry.genre,
+            year: entry.year,
+            samplingRate: entry.samplingRate,
+            bitDepth: entry.bitDepth,
+            channelCount: entry.channelCount
         )
     }
 

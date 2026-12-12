@@ -276,6 +276,7 @@ struct PlayerView: View {
                     song: song,
                     lyricsHeader: lyricsMenuHeader,
                     isCoverFocusMode: displayMode == .coverFocus,
+                    isHeartbeatModeEnabled: player.isHeartbeatModeEnabled,
                     sleepTimerBadge: sleepTimer.badgeText,
                     canOpenArtist: !song.artist.isEmpty && onOpenArtist != nil,
                     canOpenAlbum: matchingAlbumForCurrentSong != nil && onOpenAlbum != nil,
@@ -288,6 +289,16 @@ struct PlayerView: View {
                     onToggleDisplayMode: {
                         showMoreActions = false
                         switchDisplayMode(to: displayMode == .coverFocus ? .lyrics : .coverFocus)
+                    },
+                    onToggleHeartbeatMode: {
+                        let next = !player.isHeartbeatModeEnabled
+                        player.setHeartbeatMode(next)
+                        AnalyticsEventStore.shared.trackUI(
+                            "toggle_heartbeat_mode",
+                            screen: "player_more",
+                            properties: ["enabled": "\(next)"]
+                        )
+                        showMoreActions = false
                     },
                     onShowSleepTimer: {
                         showMoreActions = false
@@ -1239,8 +1250,7 @@ private struct PlayerQueueView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showSaveQueue = false
     @State private var editMode: EditMode = .inactive
-    @State private var isLoadingSmartRadio = false
-    @State private var smartRadioStatus: String?
+    @State private var playlistSongsToAdd: [SubsonicSong]?
 
     private var currentIndex: Int? {
         guard let queueIndex = player.queueIndex,
@@ -1310,39 +1320,67 @@ private struct PlayerQueueView: View {
                                     .moveDisabled(true)
                                     .deleteDisabled(true)
 
-                                if !session.isDemoMode,
-                                   let client = session.client,
-                                   settings.aiConfiguration != nil {
+                                HStack(spacing: 10) {
+                                    if player.isHeartbeatReplenishing {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "waveform.path.ecg")
+                                            .foregroundStyle(player.isHeartbeatModeEnabled ? Color.pink : Color.secondary)
+                                    }
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("心动模式")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(.primary)
+                                        Text(
+                                            player.heartbeatStatusMessage
+                                                ?? (player.isHeartbeatModeEnabled
+                                                    ? "队列余量不足时自动续播，让音乐不停歇"
+                                                    : "开启后播完队列将自动 AI 续播相似曲目")
+                                        )
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    Spacer(minLength: 6)
+                                    Toggle(
+                                        "",
+                                        isOn: Binding(
+                                            get: { player.isHeartbeatModeEnabled },
+                                            set: { enabled in
+                                                player.setHeartbeatMode(enabled)
+                                                AnalyticsEventStore.shared.trackUI(
+                                                    "toggle_heartbeat_mode",
+                                                    screen: "player_queue",
+                                                    properties: ["enabled": "\(enabled)"]
+                                                )
+                                            }
+                                        )
+                                    )
+                                    .labelsHidden()
+                                    .tint(.pink)
+                                }
+                                .moveDisabled(true)
+                                .deleteDisabled(true)
+
+                                if player.isHeartbeatModeEnabled {
                                     Button {
-                                        Task { await appendSmartRadio(using: client) }
+                                        player.requestHeartbeatReplenishNow(advanceWhenReady: false)
                                     } label: {
-                                        HStack(spacing: 10) {
-                                            if isLoadingSmartRadio {
-                                                ProgressView().controlSize(.small)
-                                            } else {
-                                                Image(systemName: "sparkles")
-                                                    .foregroundStyle(.purple)
-                                            }
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(isLoadingSmartRadio ? "DeepSeek 正在挑选相似曲目…" : "AI 无限电台 · 续播 10 首相似歌曲")
-                                                    .font(.subheadline.weight(.medium))
-                                                    .foregroundStyle(.primary)
-                                                if let smartRadioStatus {
-                                                    Text(smartRadioStatus)
-                                                        .font(.caption)
-                                                        .foregroundStyle(.secondary)
-                                                }
-                                            }
+                                        HStack(spacing: 8) {
+                                            Image(systemName: "sparkles")
+                                                .foregroundStyle(.pink)
+                                            Text(player.isHeartbeatReplenishing ? "心动模式正在挑选下一批曲目…" : "立即补充下一批心动曲目")
+                                                .font(.subheadline)
+                                                .foregroundStyle(.pink)
                                         }
                                     }
-                                    .disabled(isLoadingSmartRadio)
+                                    .disabled(player.isHeartbeatReplenishing)
                                     .moveDisabled(true)
                                     .deleteDisabled(true)
                                 }
                             }
 
                             if !upcomingIndices.isEmpty {
-                                Section("接下来 · \(upcomingIndices.count)") {
+                                Section {
                                     ForEach(upcomingIndices, id: \.self) { index in
                                         queueRow(at: index)
                                     }
@@ -1359,6 +1397,28 @@ private struct PlayerQueueView: View {
                                             to: $1
                                         )
                                     }
+                                } header: {
+                                    Text("接下来 · \(upcomingIndices.count)")
+                                } footer: {
+                                    if player.isHeartbeatModeEnabled {
+                                        Text("心动模式运行中 · 队列接近末尾时将自动为你无缝续播")
+                                    }
+                                }
+                            } else if player.isHeartbeatModeEnabled {
+                                Section {
+                                    HStack(spacing: 10) {
+                                        if player.isHeartbeatReplenishing {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Image(systemName: "waveform.path.ecg")
+                                                .foregroundStyle(.pink)
+                                        }
+                                        Text(player.isHeartbeatReplenishing ? "正在为你续播心动曲目…" : "心动模式已就绪 · 播完本首自动接续下一批")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                } header: {
+                                    Text("接下来")
                                 }
                             }
 
@@ -1451,6 +1511,16 @@ private struct PlayerQueueView: View {
                 )
             }
         }
+        .sheet(
+            isPresented: Binding(
+                get: { playlistSongsToAdd != nil },
+                set: { if !$0 { playlistSongsToAdd = nil } }
+            )
+        ) {
+            if let client = session.client, let songs = playlistSongsToAdd {
+                PlaylistSelectionView(client: client, songs: songs)
+            }
+        }
     }
 
     private func queueRow(at index: Int) -> some View {
@@ -1487,44 +1557,18 @@ private struct PlayerQueueView: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
+        .swipeActions(edge: .leading, allowsFullSwipe: false) {
+            if session.client != nil {
+                Button {
+                    playlistSongsToAdd = [song.asSubsonicSong()]
+                } label: {
+                    Label("加入歌单", systemImage: "text.badge.plus")
+                }
+                .tint(.indigo)
+            }
+        }
         .moveDisabled(player.queueIndex == index)
         .deleteDisabled(player.queueIndex == index)
-    }
-
-    private func appendSmartRadio(using client: SubsonicClient) async {
-        guard let seed = player.currentSong,
-              let config = settings.aiConfiguration else { return }
-        isLoadingSmartRadio = true
-        smartRadioStatus = nil
-        defer { isLoadingSmartRadio = false }
-
-        do {
-            let songs = try await catalog.songs(for: session.albums, using: client)
-            let existingIDs = Set(player.queue.map(\.id))
-            let service = DeepSeekCreativeService()
-            let additions = try await service.generateSmartRadio(
-                seedSong: seed,
-                recentSongs: Array(player.queue.prefix(5)),
-                excludingIDs: existingIDs,
-                catalog: songs,
-                configuration: config,
-                count: 10
-            )
-            let queuedItems = additions.map { client.makeNowPlayingSong(from: $0) }
-            guard !queuedItems.isEmpty else {
-                smartRadioStatus = "曲库中暂未找到更多未入队的相似曲目"
-                return
-            }
-            player.enqueue(queuedItems, afterCurrent: false)
-            AnalyticsEventStore.shared.trackUI(
-                "ai_smart_radio_append",
-                screen: "player_queue",
-                properties: ["count": "\(queuedItems.count)"]
-            )
-            smartRadioStatus = "已续播 \(queuedItems.count) 首相似曲目到队尾"
-        } catch {
-            smartRadioStatus = error.localizedDescription
-        }
     }
 
     private func removeItems(from indices: [Int], at offsets: IndexSet) {
@@ -1651,6 +1695,7 @@ private struct PlayerMoreActionsSheet: View {
     let song: NowPlayingSong
     let lyricsHeader: String
     let isCoverFocusMode: Bool
+    let isHeartbeatModeEnabled: Bool
     let sleepTimerBadge: String?
     let canOpenArtist: Bool
     let canOpenAlbum: Bool
@@ -1661,6 +1706,7 @@ private struct PlayerMoreActionsSheet: View {
     let isTranslatingWithAI: Bool
     let canExportLRC: Bool
     let onToggleDisplayMode: () -> Void
+    let onToggleHeartbeatMode: () -> Void
     let onShowSleepTimer: () -> Void
     let onShowSongInsight: () -> Void
     let onAddToPlaylist: () -> Void
@@ -1703,6 +1749,21 @@ private struct PlayerMoreActionsSheet: View {
                             isCoverFocusMode ? "切换回全屏歌词模式" : "切换为封面聚焦模式",
                             systemImage: isCoverFocusMode ? "quote.bubble" : "photo"
                         )
+                    }
+
+                    Button(action: onToggleHeartbeatMode) {
+                        HStack {
+                            Label(
+                                isHeartbeatModeEnabled ? "关闭心动模式" : "开启心动模式",
+                                systemImage: "waveform.path.ecg"
+                            )
+                            Spacer()
+                            if isHeartbeatModeEnabled {
+                                Text("自动续播中")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.pink)
+                            }
+                        }
                     }
 
                     Button(action: onShowSleepTimer) {

@@ -7,9 +7,9 @@ struct NaviLyricsApp: App {
     @State private var session: NavidromeSession
     @State private var history: ListeningHistoryStore
     @State private var behavior: PlaybackBehaviorStore
-    @State private var favorites = FavoritesStore()
+    @State private var favorites: FavoritesStore
     @State private var recommendationCache = PersonalizedRecommendationCache()
-    @State private var catalog = LibrarySongCatalogStore()
+    @State private var catalog: LibrarySongCatalogStore
     @State private var sleepTimer: SleepTimerController
     @State private var scrobbleSync: ScrobbleSyncStore
     @State private var analyticsReporter: AnalyticsReporter
@@ -20,6 +20,8 @@ struct NaviLyricsApp: App {
         let session = NavidromeSession()
         let history = ListeningHistoryStore()
         let behavior = PlaybackBehaviorStore()
+        let favorites = FavoritesStore()
+        let catalog = LibrarySongCatalogStore()
         let sleepTimer = SleepTimerController()
         let scrobbleSync = ScrobbleSyncStore()
         let analyticsReporter = AnalyticsReporter()
@@ -109,6 +111,66 @@ struct NaviLyricsApp: App {
                 }
             }
         }
+        player.onHeartbeatReplenishNeeded = { [weak session, weak catalog, weak settings, weak favorites] seed, recent, excludedIDs in
+            guard let session,
+                  session.status == .connected,
+                  let client = session.client,
+                  let catalog else {
+                return []
+            }
+            let allSongs: [SubsonicSong]
+            if session.isDemoMode {
+                allSongs = client.demoPreviewSongs()
+            } else {
+                do {
+                    allSongs = try await catalog.songs(for: session.albums, using: client)
+                } catch {
+                    return []
+                }
+            }
+            guard !allSongs.isEmpty else { return [] }
+
+            var selected: [SubsonicSong] = []
+            var engine = "local_fallback"
+            if !session.isDemoMode,
+               let config = settings?.aiConfiguration {
+                let service = DeepSeekCreativeService()
+                if let aiPicked = try? await service.generateSmartRadio(
+                    seedSong: seed,
+                    recentSongs: recent,
+                    excludingIDs: excludedIDs,
+                    catalog: allSongs,
+                    configuration: config,
+                    count: 10
+                ), !aiPicked.isEmpty {
+                    selected = aiPicked
+                    engine = "deepseek"
+                }
+            }
+
+            if selected.isEmpty {
+                let favoriteIDs = Set(favorites?.songs.map(\.id) ?? [])
+                selected = HeartbeatFallbackSelector.selectNextSongs(
+                    seedSong: seed,
+                    recentSongs: recent,
+                    excludingIDs: excludedIDs,
+                    catalog: allSongs,
+                    favoriteIDs: favoriteIDs,
+                    count: 10
+                )
+            }
+
+            AnalyticsEventStore.shared.trackUI(
+                "heartbeat_mode_replenish",
+                screen: "player",
+                properties: [
+                    "engine": engine,
+                    "count": "\(selected.count)",
+                    "seedSongID": seed.id,
+                ]
+            )
+            return selected.map { client.makeNowPlayingSong(from: $0) }
+        }
         NetworkPathMonitor.shared.onReachabilityRestored = { [weak session, weak settings, weak scrobbleSync, weak analyticsReporter] in
             guard let session,
                   session.status == .connected,
@@ -139,6 +201,8 @@ struct NaviLyricsApp: App {
         _session = State(initialValue: session)
         _history = State(initialValue: history)
         _behavior = State(initialValue: behavior)
+        _favorites = State(initialValue: favorites)
+        _catalog = State(initialValue: catalog)
         _sleepTimer = State(initialValue: sleepTimer)
         _scrobbleSync = State(initialValue: scrobbleSync)
         _analyticsReporter = State(initialValue: analyticsReporter)

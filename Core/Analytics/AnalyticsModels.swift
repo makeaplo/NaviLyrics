@@ -4,6 +4,7 @@ import Foundation
 /// and future time/context-aware recommendations without cloud tracking.
 nonisolated enum PlaybackSourceContext: String, Codable, Sendable {
     case homeShuffle = "home_shuffle"
+    case heartbeatMode = "heartbeat_mode"
     case homeRecommend = "home_recommend"
     case homeHeavyRotation = "home_heavy_rotation"
     case homeRediscover = "home_rediscover"
@@ -42,7 +43,7 @@ nonisolated struct UIInteractionEvent: Codable, Sendable, Identifiable, Equatabl
 }
 
 /// High-precision listening session ledger record captured on track completion,
-/// skip, or track switch. Powers self-hosted analytics and upcoming v0.6 recaps.
+/// skip, or track switch. Powers self-hosted analytics, Heartbeat Mode, and recaps.
 nonisolated struct ListeningSessionRecord: Codable, Sendable, Identifiable, Equatable {
     let id: String
     let startedAt: Date
@@ -62,6 +63,19 @@ nonisolated struct ListeningSessionRecord: Codable, Sendable, Identifiable, Equa
     let wasCompleted: Bool
     let networkType: String
     let crossfadeUsed: Bool
+    // v0.7.0 audio & playback-rate telemetry
+    let bpm: Int?
+    let bitRate: Int?
+    let samplingRate: Int?
+    let bitDepth: Int?
+    let suffix: String?
+    let genre: String?
+    let year: Int?
+    let playbackRate: Double
+    let seekCount: Int
+    let pauseCount: Int
+    let skipPositionSeconds: Double?
+    let isHeartbeatMode: Bool
 
     init(
         id: String = UUID().uuidString,
@@ -78,6 +92,18 @@ nonisolated struct ListeningSessionRecord: Codable, Sendable, Identifiable, Equa
         wasCompleted: Bool,
         networkType: String,
         crossfadeUsed: Bool,
+        bpm: Int? = nil,
+        bitRate: Int? = nil,
+        samplingRate: Int? = nil,
+        bitDepth: Int? = nil,
+        suffix: String? = nil,
+        genre: String? = nil,
+        year: Int? = nil,
+        playbackRate: Double = 1.0,
+        seekCount: Int = 0,
+        pauseCount: Int = 0,
+        skipPositionSeconds: Double? = nil,
+        isHeartbeatMode: Bool = false,
         calendar: Calendar = .current
     ) {
         self.id = id
@@ -106,6 +132,54 @@ nonisolated struct ListeningSessionRecord: Codable, Sendable, Identifiable, Equa
         self.wasCompleted = wasCompleted
         self.networkType = networkType
         self.crossfadeUsed = crossfadeUsed
+        self.bpm = bpm.flatMap { $0 > 0 ? $0 : nil }
+        self.bitRate = bitRate.flatMap { $0 > 0 ? $0 : nil }
+        self.samplingRate = samplingRate.flatMap { $0 > 0 ? $0 : nil }
+        self.bitDepth = bitDepth.flatMap { $0 > 0 ? $0 : nil }
+        let trimmedSuffix = suffix?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.suffix = trimmedSuffix?.isEmpty == false ? trimmedSuffix : nil
+        let trimmedGenre = genre?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.genre = trimmedGenre?.isEmpty == false ? trimmedGenre : nil
+        self.year = year.flatMap { $0 > 0 ? $0 : nil }
+        self.playbackRate = playbackRate.isFinite && playbackRate > 0 ? playbackRate : 1.0
+        self.seekCount = max(seekCount, 0)
+        self.pauseCount = max(pauseCount, 0)
+        self.skipPositionSeconds = skipPositionSeconds.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        self.isHeartbeatMode = isHeartbeatMode
+    }
+
+    init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        startedAt = try c.decode(Date.self, forKey: .startedAt)
+        endedAt = try c.decode(Date.self, forKey: .endedAt)
+        songID = try c.decode(String.self, forKey: .songID)
+        title = try c.decode(String.self, forKey: .title)
+        artist = try c.decode(String.self, forKey: .artist)
+        album = try c.decode(String.self, forKey: .album)
+        durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        playedSeconds = try c.decode(Double.self, forKey: .playedSeconds)
+        completionRatio = try c.decode(Double.self, forKey: .completionRatio)
+        hourOfDay = try c.decode(Int.self, forKey: .hourOfDay)
+        dayOfWeek = try c.decode(Int.self, forKey: .dayOfWeek)
+        isWeekend = try c.decode(Bool.self, forKey: .isWeekend)
+        sourceContext = try c.decode(String.self, forKey: .sourceContext)
+        wasSkipped = try c.decode(Bool.self, forKey: .wasSkipped)
+        wasCompleted = try c.decode(Bool.self, forKey: .wasCompleted)
+        networkType = try c.decode(String.self, forKey: .networkType)
+        crossfadeUsed = try c.decode(Bool.self, forKey: .crossfadeUsed)
+        bpm = try c.decodeIfPresent(Int.self, forKey: .bpm)
+        bitRate = try c.decodeIfPresent(Int.self, forKey: .bitRate)
+        samplingRate = try c.decodeIfPresent(Int.self, forKey: .samplingRate)
+        bitDepth = try c.decodeIfPresent(Int.self, forKey: .bitDepth)
+        suffix = try c.decodeIfPresent(String.self, forKey: .suffix)
+        genre = try c.decodeIfPresent(String.self, forKey: .genre)
+        year = try c.decodeIfPresent(Int.self, forKey: .year)
+        playbackRate = try c.decodeIfPresent(Double.self, forKey: .playbackRate) ?? 1.0
+        seekCount = try c.decodeIfPresent(Int.self, forKey: .seekCount) ?? 0
+        pauseCount = try c.decodeIfPresent(Int.self, forKey: .pauseCount) ?? 0
+        skipPositionSeconds = try c.decodeIfPresent(Double.self, forKey: .skipPositionSeconds)
+        isHeartbeatMode = try c.decodeIfPresent(Bool.self, forKey: .isHeartbeatMode) ?? false
     }
 }
 

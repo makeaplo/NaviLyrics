@@ -19,6 +19,7 @@ struct HomeView: View {
     @State private var showSettings = false
     @State private var showRecap = false
     @State private var showAIMoodPlaylist = false
+    @State private var playlistSongsToAdd: [SubsonicSong]?
     @State private var recommendations: [PersonalizedRecommendation] = []
     @State private var isLoadingRecommendations = false
     @State private var recommendationErrorMessage: String?
@@ -95,8 +96,18 @@ struct HomeView: View {
                 AIMoodPlaylistSheet(client: client)
             }
         }
+        .sheet(
+            isPresented: Binding(
+                get: { playlistSongsToAdd != nil },
+                set: { if !$0 { playlistSongsToAdd = nil } }
+            )
+        ) {
+            if let client = session.client, let songs = playlistSongsToAdd {
+                PlaylistSelectionView(client: client, songs: songs)
+            }
+        }
         .alert(
-            "无法随机开听",
+            "无法开启心动模式",
             isPresented: Binding(
                 get: { quickShuffleError != nil },
                 set: { if !$0 { quickShuffleError = nil } }
@@ -144,7 +155,7 @@ struct HomeView: View {
         Section {
             HStack(spacing: 10) {
                 Button {
-                    Task { await startQuickShuffle(using: client) }
+                    Task { await startHeartbeatMode(using: client) }
                 } label: {
                     HStack(spacing: 6) {
                         if isStartingShuffle {
@@ -152,16 +163,23 @@ struct HomeView: View {
                                 .tint(.white)
                                 .controlSize(.small)
                         } else {
-                            Image(systemName: "shuffle")
+                            Image(systemName: "waveform.path.ecg")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        Text(isStartingShuffle ? "挑选曲目…" : "随便听听")
+                        Text(isStartingShuffle ? "调频中…" : (player.isHeartbeatModeEnabled ? "心动模式 · 开" : "心动模式"))
                             .font(.subheadline.weight(.semibold))
                     }
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
                     .frame(height: 44)
-                    .background(Color.accentColor, in: Capsule(style: .continuous))
+                    .background(
+                        LinearGradient(
+                            colors: [Color.pink, Color.orange.opacity(0.9)],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        ),
+                        in: Capsule(style: .continuous)
+                    )
                     .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -405,6 +423,45 @@ struct HomeView: View {
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            playlistSongsToAdd = [
+                                SubsonicSong(
+                                    id: item.id,
+                                    title: item.title,
+                                    artist: item.artist,
+                                    album: item.album,
+                                    duration: item.duration,
+                                    suffix: nil,
+                                    bitRate: nil,
+                                    coverArt: item.artworkIdentifier,
+                                    isStarred: favorites.isFavorite(songID: item.id)
+                                )
+                            ]
+                            AnalyticsEventStore.shared.trackUI("swipe_add_to_playlist", screen: "home_rediscover")
+                        } label: {
+                            Label("加入歌单", systemImage: "text.badge.plus")
+                        }
+                        .tint(.indigo)
+
+                        Button {
+                            let song = NowPlayingSong(
+                                id: item.id,
+                                title: item.title,
+                                artist: item.artist,
+                                album: item.album,
+                                duration: item.duration,
+                                streamURL: client.streamURL(songID: item.id),
+                                artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 900),
+                                artworkIdentifier: item.artworkIdentifier
+                            )
+                            player.enqueue([song], afterCurrent: true)
+                            AnalyticsEventStore.shared.trackUI("swipe_play_next", screen: "home_rediscover")
+                        } label: {
+                            Label("下一首", systemImage: "text.insert")
+                        }
+                        .tint(.orange)
+                    }
                 }
             } header: {
                 HStack {
@@ -472,6 +529,45 @@ struct HomeView: View {
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            playlistSongsToAdd = [
+                                SubsonicSong(
+                                    id: item.id,
+                                    title: item.title,
+                                    artist: item.artist,
+                                    album: item.album,
+                                    duration: item.duration,
+                                    suffix: nil,
+                                    bitRate: nil,
+                                    coverArt: item.artworkIdentifier,
+                                    isStarred: favorites.isFavorite(songID: item.id)
+                                )
+                            ]
+                            AnalyticsEventStore.shared.trackUI("swipe_add_to_playlist", screen: "home_recent")
+                        } label: {
+                            Label("加入歌单", systemImage: "text.badge.plus")
+                        }
+                        .tint(.indigo)
+
+                        Button {
+                            let song = NowPlayingSong(
+                                id: item.id,
+                                title: item.title,
+                                artist: item.artist,
+                                album: item.album,
+                                duration: item.duration,
+                                streamURL: client.streamURL(songID: item.id),
+                                artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 900),
+                                artworkIdentifier: item.artworkIdentifier
+                            )
+                            player.enqueue([song], afterCurrent: true)
+                            AnalyticsEventStore.shared.trackUI("swipe_play_next", screen: "home_recent")
+                        } label: {
+                            Label("下一首", systemImage: "text.insert")
+                        }
+                        .tint(.orange)
+                    }
                 }
             } header: {
                 HStack {
@@ -488,28 +584,46 @@ struct HomeView: View {
 
     // MARK: - Actions & Loading
 
-    private func startQuickShuffle(using client: SubsonicClient) async {
+    private func startHeartbeatMode(using client: SubsonicClient) async {
         guard !isStartingShuffle else { return }
         isStartingShuffle = true
         defer { isStartingShuffle = false }
-        do {
-            let sampleAlbums = Array(session.albums.shuffled().prefix(6))
-            var pool: [SubsonicSong] = []
-            for album in sampleAlbums {
-                if let songs = try? await client.songs(inAlbum: album.id) {
-                    pool.append(contentsOf: songs)
-                }
-                if pool.count >= 30 { break }
-            }
-            let picked = Array(pool.shuffled().prefix(30))
-            guard !picked.isEmpty else {
-                quickShuffleError = "当前音乐库里还没有可播放的歌曲。"
-                return
-            }
-            let queue = picked.map { client.makeNowPlayingSong(from: $0) }
-            player.load(queue: queue, startingAt: 0, source: .homeShuffle)
-            playerPresentation.wrappedValue = true
+
+        var pool: [SubsonicSong] = []
+        var seen = Set<String>()
+
+        // Blend personalized recommendations + favorites + fresh library slices for an instant start.
+        for rec in recommendations.prefix(6) where seen.insert(rec.song.id).inserted {
+            pool.append(rec.song)
         }
+        for fav in favorites.songs.shuffled().prefix(6) where seen.insert(fav.id).inserted {
+            pool.append(fav)
+        }
+        let sampleAlbums = Array(session.albums.shuffled().prefix(6))
+        for album in sampleAlbums {
+            if let songs = try? await client.songs(inAlbum: album.id) {
+                for song in songs.shuffled() where seen.insert(song.id).inserted {
+                    pool.append(song)
+                    if pool.count >= 24 { break }
+                }
+            }
+            if pool.count >= 24 { break }
+        }
+
+        let picked = Array(pool.shuffled().prefix(16))
+        guard !picked.isEmpty else {
+            quickShuffleError = "当前音乐库里还没有可播放的歌曲。"
+            return
+        }
+        let queue = picked.map { client.makeNowPlayingSong(from: $0) }
+        player.setHeartbeatMode(true)
+        player.load(queue: queue, startingAt: 0, source: .heartbeatMode)
+        AnalyticsEventStore.shared.trackUI(
+            "start_heartbeat_mode",
+            screen: "home",
+            properties: ["initialCount": "\(queue.count)"]
+        )
+        playerPresentation.wrappedValue = true
     }
 
     private func playHistoryItems(

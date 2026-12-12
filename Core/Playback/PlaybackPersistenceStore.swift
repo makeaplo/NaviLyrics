@@ -22,6 +22,12 @@ final class PlaybackPersistenceStore {
         let artworkIdentifier: String?
         let suffix: String?
         let bitRate: Int?
+        let bpm: Int?
+        let genre: String?
+        let year: Int?
+        let samplingRate: Int?
+        let bitDepth: Int?
+        let channelCount: Int?
 
         init(song: NowPlayingSong, resolvedDuration: TimeInterval? = nil) {
             id = song.id
@@ -33,6 +39,12 @@ final class PlaybackPersistenceStore {
             artworkIdentifier = song.artworkIdentifier
             suffix = song.suffix
             bitRate = song.bitRate
+            bpm = song.bpm
+            genre = song.genre
+            year = song.year
+            samplingRate = song.samplingRate
+            bitDepth = song.bitDepth
+            channelCount = song.channelCount
         }
 
         @MainActor
@@ -52,7 +64,13 @@ final class PlaybackPersistenceStore {
                 ),
                 artworkIdentifier: artworkIdentifier,
                 suffix: suffix,
-                bitRate: bitRate
+                bitRate: bitRate,
+                bpm: bpm,
+                genre: genre,
+                year: year,
+                samplingRate: samplingRate,
+                bitDepth: bitDepth,
+                channelCount: channelCount
             )
         }
     }
@@ -83,6 +101,7 @@ final class PlaybackPersistenceStore {
     private static let playbackCursorKey = "lastPlaybackCursor.v1."
     private static let repeatModeKey = "playback.repeatMode"
     private static let shuffleEnabledKey = "playback.isShuffleEnabled"
+    private static let heartbeatModeKey = "playback.isHeartbeatModeEnabled"
     private static let cursorPersistenceQueue = DispatchQueue(
         label: "com.makeapp.NaviLyrics.playback-cursor",
         qos: .utility
@@ -112,6 +131,14 @@ final class PlaybackPersistenceStore {
 
     func saveShuffleEnabled(_ enabled: Bool) {
         defaults.set(enabled, forKey: Self.shuffleEnabledKey)
+    }
+
+    func loadHeartbeatModeEnabled() -> Bool {
+        defaults.bool(forKey: Self.heartbeatModeKey)
+    }
+
+    func saveHeartbeatModeEnabled(_ enabled: Bool) {
+        defaults.set(enabled, forKey: Self.heartbeatModeKey)
     }
 
     func loadRestoredState(

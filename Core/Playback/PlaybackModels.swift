@@ -21,6 +21,12 @@ nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
     let artworkIdentifier: String?
     let suffix: String?
     let bitRate: Int?
+    let bpm: Int?
+    let genre: String?
+    let year: Int?
+    let samplingRate: Int?
+    let bitDepth: Int?
+    let channelCount: Int?
 
     init(
         id: String,
@@ -32,7 +38,13 @@ nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
         artworkURL: URL?,
         artworkIdentifier: String? = nil,
         suffix: String? = nil,
-        bitRate: Int? = nil
+        bitRate: Int? = nil,
+        bpm: Int? = nil,
+        genre: String? = nil,
+        year: Int? = nil,
+        samplingRate: Int? = nil,
+        bitDepth: Int? = nil,
+        channelCount: Int? = nil
     ) {
         self.id = id
         self.title = title
@@ -45,6 +57,13 @@ nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
         let trimmedSuffix = suffix?.trimmingCharacters(in: .whitespacesAndNewlines)
         self.suffix = trimmedSuffix?.isEmpty == false ? trimmedSuffix : nil
         self.bitRate = bitRate.flatMap { $0 > 0 ? $0 : nil }
+        self.bpm = bpm.flatMap { $0 > 0 ? $0 : nil }
+        let trimmedGenre = genre?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.genre = trimmedGenre?.isEmpty == false ? trimmedGenre : nil
+        self.year = year.flatMap { $0 > 0 ? $0 : nil }
+        self.samplingRate = samplingRate.flatMap { $0 > 0 ? $0 : nil }
+        self.bitDepth = bitDepth.flatMap { $0 > 0 ? $0 : nil }
+        self.channelCount = channelCount.flatMap { $0 > 0 ? $0 : nil }
     }
 
     // 兼容 MeloX 歌词分享代码的命名
@@ -78,7 +97,13 @@ nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {
             suffix: suffix,
             bitRate: bitRate,
             coverArt: artworkIdentifier,
-            isStarred: isStarred
+            isStarred: isStarred,
+            bpm: bpm,
+            genre: genre,
+            year: year,
+            samplingRate: samplingRate,
+            bitDepth: bitDepth,
+            channelCount: channelCount
         )
     }
 }

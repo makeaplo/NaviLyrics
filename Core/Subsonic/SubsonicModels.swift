@@ -33,6 +33,47 @@ nonisolated struct SubsonicSong: Identifiable, Hashable, Sendable, Codable {
     let bitRate: Int?
     let coverArt: String?
     var isStarred: Bool
+    let bpm: Int?
+    let genre: String?
+    let year: Int?
+    let samplingRate: Int?
+    let bitDepth: Int?
+    let channelCount: Int?
+
+    init(
+        id: String,
+        title: String,
+        artist: String,
+        album: String,
+        duration: TimeInterval,
+        suffix: String?,
+        bitRate: Int?,
+        coverArt: String?,
+        isStarred: Bool,
+        bpm: Int? = nil,
+        genre: String? = nil,
+        year: Int? = nil,
+        samplingRate: Int? = nil,
+        bitDepth: Int? = nil,
+        channelCount: Int? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.duration = duration
+        self.suffix = suffix
+        self.bitRate = bitRate
+        self.coverArt = coverArt
+        self.isStarred = isStarred
+        self.bpm = bpm.flatMap { $0 > 0 ? $0 : nil }
+        let trimmedGenre = genre?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.genre = trimmedGenre?.isEmpty == false ? trimmedGenre : nil
+        self.year = year.flatMap { $0 > 0 ? $0 : nil }
+        self.samplingRate = samplingRate.flatMap { $0 > 0 ? $0 : nil }
+        self.bitDepth = bitDepth.flatMap { $0 > 0 ? $0 : nil }
+        self.channelCount = channelCount.flatMap { $0 > 0 ? $0 : nil }
+    }
 }
 
 nonisolated struct SubsonicSearchResults: Sendable {
@@ -228,6 +269,12 @@ nonisolated struct SongEntry: Decodable, Sendable {
     let bitRate: Int?
     let coverArt: String?
     let starred: String?
+    let bpm: Int?
+    let genre: String?
+    let year: Int?
+    let samplingRate: Int?
+    let bitDepth: Int?
+    let channelCount: Int?
 }
 
 nonisolated struct LyricWrapper: Decodable, Sendable {

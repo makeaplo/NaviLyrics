@@ -4,6 +4,7 @@ struct SongQuickActionsModifier: ViewModifier {
     let song: SubsonicSong
     let client: SubsonicClient
     let isFavorite: Bool
+    let enableTrailingSwipeActions: Bool
 
     @Environment(PlayerStore.self) private var player
     @Environment(FavoritesStore.self) private var favorites
@@ -11,6 +12,18 @@ struct SongQuickActionsModifier: ViewModifier {
     @State private var showPlaylistPicker = false
     @State private var showFlagTrackIssue = false
     @State private var playlistSongs: [SubsonicSong] = []
+
+    init(
+        song: SubsonicSong,
+        client: SubsonicClient,
+        isFavorite: Bool,
+        enableTrailingSwipeActions: Bool = true
+    ) {
+        self.song = song
+        self.client = client
+        self.isFavorite = isFavorite
+        self.enableTrailingSwipeActions = enableTrailingSwipeActions
+    }
 
     func body(content: Content) -> some View {
         content
@@ -64,6 +77,29 @@ struct SongQuickActionsModifier: ViewModifier {
                     showFlagTrackIssue = true
                 } label: {
                     Label("标记异常歌曲", systemImage: "flag")
+                }
+            }
+            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                if enableTrailingSwipeActions {
+                    Button {
+                        playlistSongs = [song]
+                        showPlaylistPicker = true
+                        AnalyticsEventStore.shared.trackUI("swipe_add_to_playlist", screen: "song_list")
+                    } label: {
+                        Label("加入歌单", systemImage: "text.badge.plus")
+                    }
+                    .tint(.indigo)
+
+                    Button {
+                        player.enqueue(
+                            [client.makeNowPlayingSong(from: song)],
+                            afterCurrent: true
+                        )
+                        AnalyticsEventStore.shared.trackUI("swipe_play_next", screen: "song_list")
+                    } label: {
+                        Label("下一首", systemImage: "text.insert")
+                    }
+                    .tint(.orange)
                 }
             }
             .sheet(isPresented: $showPlaylistPicker) {
