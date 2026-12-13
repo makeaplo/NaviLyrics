@@ -11,6 +11,9 @@ final class PlaybackPersistenceStore {
         let queueIndex: Int
         let progress: TimeInterval
         let queueRevision: String
+        let source: PlaybackSourceContext
+        let recommendedEntryIDs: Set<UUID>
+        let heartbeatPausedAfterClear: Bool
     }
 
     private nonisolated struct PersistedSong: Codable, Sendable {
@@ -84,6 +87,10 @@ final class PlaybackPersistenceStore {
         let queueEntryIDs: [UUID]?
         let originalQueue: [PersistedSong]?
         let originalQueueEntryIDs: [UUID]?
+        // Optional for snapshots saved before queue provenance was tracked.
+        let source: String?
+        let recommendedEntryIDs: Set<UUID>?
+        let heartbeatPausedAfterClear: Bool?
     }
 
     private nonisolated struct PersistedPlaybackCursor: Codable, Sendable {
@@ -193,7 +200,10 @@ final class PlaybackPersistenceStore {
             originalQueue: restoredOriginalQueue,
             queueIndex: resolvedIndex,
             progress: resolvedProgress.isFinite ? resolvedProgress : 0,
-            queueRevision: state.queueRevision ?? UUID().uuidString
+            queueRevision: state.queueRevision ?? UUID().uuidString,
+            source: state.source.flatMap(PlaybackSourceContext.init(rawValue:)) ?? .restore,
+            recommendedEntryIDs: (state.recommendedEntryIDs ?? []).intersection(restoredEntryIDs),
+            heartbeatPausedAfterClear: state.heartbeatPausedAfterClear ?? false
         )
     }
 
@@ -205,7 +215,10 @@ final class PlaybackPersistenceStore {
         queueIndex: Int,
         resolvedDuration: TimeInterval,
         progress: TimeInterval,
-        queueRevision: String
+        queueRevision: String,
+        source: PlaybackSourceContext = .restore,
+        recommendedEntryIDs: Set<UUID> = [],
+        heartbeatPausedAfterClear: Bool = false
     ) {
         let persistedOriginal: [PersistedSong]? = originalQueue.isEmpty
             ? nil
@@ -226,7 +239,10 @@ final class PlaybackPersistenceStore {
             queueRevision: queueRevision,
             queueEntryIDs: queueEntryIDs.count == queue.count ? queueEntryIDs : nil,
             originalQueue: persistedOriginal,
-            originalQueueEntryIDs: persistedOriginalIDs
+            originalQueueEntryIDs: persistedOriginalIDs,
+            source: source.rawValue,
+            recommendedEntryIDs: recommendedEntryIDs,
+            heartbeatPausedAfterClear: heartbeatPausedAfterClear
         )
         guard let data = try? JSONEncoder().encode(state) else { return }
         defaults.set(data, forKey: Self.playbackStateKey + account)

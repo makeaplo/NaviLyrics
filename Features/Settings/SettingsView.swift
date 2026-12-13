@@ -740,6 +740,10 @@ private struct AISettingsView: View {
                     }
 
                     Toggle("外语歌词无中文译文时自动翻译", isOn: $settings.aiAutoTranslateLyrics)
+                    Toggle("后台补充心动推荐标签", isOn: $settings.aiRadioAnalysis)
+                    Text("使用 App 时通过 Wi-Fi 将候选歌的歌名、歌手和曲风发给上方配置的 AI 服务，推测氛围与能量。每天最多 2 批，每批 12 首，可能产生 API 费用。关闭后只用本地规则。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
 
                     Button {
                         Task { await testAIConnection() }

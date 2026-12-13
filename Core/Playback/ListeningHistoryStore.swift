@@ -50,15 +50,21 @@ struct PlaybackHistoryEvent: Identifiable {
     let song: NowPlayingSong
     let playedAt: Date
     let kind: PlaybackEventKind
+    let listenedSeconds: TimeInterval?
+    let isAutomaticRecommendation: Bool
 
     init(
         song: NowPlayingSong,
         playedAt: Date,
-        kind: PlaybackEventKind = .qualified
+        kind: PlaybackEventKind = .qualified,
+        listenedSeconds: TimeInterval? = nil,
+        isAutomaticRecommendation: Bool = false
     ) {
         self.song = song
         self.playedAt = playedAt
         self.kind = kind
+        self.listenedSeconds = listenedSeconds
+        self.isAutomaticRecommendation = isAutomaticRecommendation
     }
 }
 

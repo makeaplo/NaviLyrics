@@ -42,6 +42,8 @@ nonisolated struct PersonalizedRecommendationEngine {
         behavior: [PlaybackBehaviorSummary],
         favorites: [SubsonicSong],
         timeOfDayProfile: TimeOfDayAffinityProfile? = nil,
+        excludedSongIDs: Set<String> = [],
+        radio: RadioContext? = nil,
         limit: Int = 8
     ) async throws -> [PersonalizedRecommendation] {
         try Task.checkCancellation()
@@ -49,7 +51,9 @@ nonisolated struct PersonalizedRecommendationEngine {
             songs: songs,
             behavior: behavior,
             favorites: favorites,
+            excludedSongIDs: excludedSongIDs,
             timeOfDayProfile: timeOfDayProfile,
+            radio: radio,
             limit: limit
         )
         try Task.checkCancellation()
@@ -62,6 +66,7 @@ nonisolated struct PersonalizedRecommendationEngine {
         favorites: [SubsonicSong],
         excludedSongIDs: Set<String> = [],
         timeOfDayProfile: TimeOfDayAffinityProfile? = nil,
+        radio: RadioContext? = nil,
         now: Date = Date(),
         limit: Int = 8
     ) -> [PersonalizedRecommendation] {
@@ -77,10 +82,10 @@ nonisolated struct PersonalizedRecommendationEngine {
             favorites.map(\.artist).filter { !$0.isEmpty }
         )
         let favoriteAlbums = Set(
-            favorites.map(\.album).filter { !$0.isEmpty }
+            favorites.filter { !$0.album.isEmpty }.map { albumKey($0.artist, $0.album) }
         )
 
-        guard !favoriteIDs.isEmpty
+        guard radio != nil || !favoriteIDs.isEmpty
                 || behavior.contains(where: \.hasPositiveSignal)
                 || (timeOfDayProfile?.isEmpty == false) else {
             return []
@@ -92,9 +97,10 @@ nonisolated struct PersonalizedRecommendationEngine {
         ).values
 
         let scored = uniqueSongs.compactMap { song -> ScoredSong? in
-            guard !excludedSongIDs.contains(song.id) else { return nil }
+            guard !excludedSongIDs.contains(song.id), song.id != radio?.seed?.id else { return nil }
             let summary = behaviorByID[song.id]
-            let score = score(
+            if radio == nil, summary?.isCoolingDown(at: now) == true { return nil }
+            var score = score(
                 for: song,
                 summary: summary,
                 favoriteIDs: favoriteIDs,
@@ -105,7 +111,9 @@ nonisolated struct PersonalizedRecommendationEngine {
                 timeOfDayProfile: timeOfDayProfile,
                 now: now
             )
-            guard score > 0 else { return nil }
+            if let radio {
+                score += radio.intentBonus(for: song)
+            } else if score <= 0 { return nil }
             return ScoredSong(
                 song: song,
                 score: score,
@@ -127,6 +135,10 @@ nonisolated struct PersonalizedRecommendationEngine {
             return lhs.song.id < rhs.song.id
         }
 
+        if let radio {
+            return radio.sequence(scored, behavior: behaviorByID, favoriteIDs: favoriteIDs, now: now, limit: limit)
+        }
+
         let preferred = scored.filter { item in
             guard let summary = behaviorByID[item.song.id],
                   let lastPlayedAt = summary.lastPlayedAt else {
@@ -140,14 +152,16 @@ nonisolated struct PersonalizedRecommendationEngine {
             }
             return !summary.hasPositiveSignal
         }
-        let pool = unseen.isEmpty
-            ? (preferred.isEmpty ? scored : preferred)
-            : unseen
+        // Keep the discovery-first ordering, but a single unseen song must not
+        // shrink an otherwise useful shelf to one item.
+        let pool = preferred.isEmpty ? scored : unseen + preferred.filter {
+            behaviorByID[$0.song.id]?.hasPositiveSignal == true
+        }
 
         var selected: [PersonalizedRecommendation] = []
         var artistCounts: [String: Int] = [:]
         for item in pool {
-            let artist = item.song.artist
+            let artist = item.song.artist.lowercased()
             if !artist.isEmpty, artistCounts[artist, default: 0] >= 2 {
                 continue
             }
@@ -182,14 +196,13 @@ nonisolated struct PersonalizedRecommendationEngine {
     ) -> Double {
         var score = 8.0
 
+        // The artist, album and song can describe a single favorite action.
         if favoriteIDs.contains(song.id) {
-            score += 40
-        }
-        if favoriteArtists.contains(song.artist) {
-            score += 36
-        }
-        if favoriteAlbums.contains(song.album) {
-            score += 28
+            score += 35
+        } else if favoriteAlbums.contains(albumKey(song.artist, song.album)) {
+            score += 24
+        } else if favoriteArtists.contains(song.artist) {
+            score += 20
         }
         if let profile = timeOfDayProfile {
             if let artistAffinity = profile.artistAffinities[song.artist], artistAffinity > 0 {
@@ -201,20 +214,25 @@ nonisolated struct PersonalizedRecommendationEngine {
         }
 
         if let signal = artistSignals[song.artist] {
-            score += min(Double(signal.playCount) * 6, 30)
-            score += min(Double(signal.completionCount) * 8, 24)
-            score -= min(Double(signal.skipCount) * 6, 18)
+            score += min(Double(signal.playCount) * 3, 12)
+            score += min(Double(signal.completionCount) * 3, 12)
             score += revisitBonus(for: signal.lastPlayedAt, now: now)
         }
-        if let signal = albumSignals[song.album] {
-            score += min(Double(signal.playCount) * 3, 12)
-            score += min(Double(signal.completionCount) * 4, 12)
+        if let signal = albumSignals[albumKey(song.artist, song.album)] {
+            score += min(Double(signal.playCount), 4)
+            score += min(Double(signal.completionCount) * 2, 6)
         }
 
         if let summary {
-            score += min(Double(summary.playCount) * 4, 20)
-            score += min(Double(summary.completionCount) * 7, 21)
-            score -= min(Double(summary.skipCount) * 10, 30)
+            score += min(summary.playWeight * 4, 20)
+            score += min(summary.completionWeight * 7, 21)
+            // One interrupted listen is weak evidence. Repeated recent skips
+            // count more, and a later completed listen clears the penalty.
+            let skips = summary.recentEarlySkips(at: now)
+            if let skipped = skips.max() {
+                let days = max(0, now.timeIntervalSince(skipped) / 86_400)
+                score -= (skips.count >= 2 ? 36.0 : 8.0) * max(0, 1 - days / 14)
+            }
 
             if let lastPlayedAt = summary.lastPlayedAt {
                 let daysSincePlay = max(
@@ -253,7 +271,7 @@ nonisolated struct PersonalizedRecommendationEngine {
         if favoriteArtists.contains(song.artist) {
             return .favoriteArtist(song.artist)
         }
-        if favoriteAlbums.contains(song.album) {
+        if favoriteAlbums.contains(albumKey(song.artist, song.album)) {
             return .favoriteAlbum(song.album)
         }
         if let signal = artistSignals[song.artist],
@@ -288,12 +306,16 @@ nonisolated struct PersonalizedRecommendationEngine {
         return signals
     }
 
+    private static func albumKey(_ artist: String, _ album: String) -> String {
+        artist.lowercased() + "\u{1f}" + album.lowercased()
+    }
+
     private static func makeAlbumSignals(
         from behavior: [PlaybackBehaviorSummary]
     ) -> [String: AlbumSignal] {
         var signals: [String: AlbumSignal] = [:]
         for summary in behavior where !summary.album.isEmpty {
-            signals[summary.album, default: AlbumSignal()].merge(summary)
+            signals[albumKey(summary.artist, summary.album), default: AlbumSignal()].merge(summary)
         }
         return signals
     }
@@ -311,22 +333,20 @@ nonisolated struct PersonalizedRecommendationEngine {
     }
 }
 
-private nonisolated struct ScoredSong {
+nonisolated struct ScoredSong {
     let song: SubsonicSong
     let score: Double
     let reason: RecommendationReason
 }
 
 private nonisolated struct ArtistSignal {
-    var playCount = 0
-    var completionCount = 0
-    var skipCount = 0
+    var playCount = 0.0
+    var completionCount = 0.0
     var lastPlayedAt: Date?
 
     mutating func merge(_ summary: PlaybackBehaviorSummary) {
-        playCount += summary.playCount
-        completionCount += summary.completionCount
-        skipCount += summary.skipCount
+        playCount += summary.playWeight
+        completionCount += summary.completionWeight
         if let date = summary.lastPlayedAt,
            date > (lastPlayedAt ?? .distantPast) {
             lastPlayedAt = date
@@ -335,12 +355,12 @@ private nonisolated struct ArtistSignal {
 }
 
 private nonisolated struct AlbumSignal {
-    var playCount = 0
-    var completionCount = 0
+    var playCount = 0.0
+    var completionCount = 0.0
 
     mutating func merge(_ summary: PlaybackBehaviorSummary) {
-        playCount += summary.playCount
-        completionCount += summary.completionCount
+        playCount += summary.playWeight
+        completionCount += summary.completionWeight
     }
 }
 
@@ -381,41 +401,13 @@ final class PersonalizedRecommendationCache {
     }
 
     private struct PersistedSong: Codable {
-        let id: String
-        let title: String
-        let artist: String
-        let album: String
-        let duration: TimeInterval
-        let suffix: String?
-        let bitRate: Int?
-        let coverArt: String?
-        let isStarred: Bool
+        let value: SubsonicSong
+        init(_ song: SubsonicSong) { value = song }
+        func makeSong() -> SubsonicSong { value }
 
-        init(_ song: SubsonicSong) {
-            id = song.id
-            title = song.title
-            artist = song.artist
-            album = song.album
-            duration = song.duration
-            suffix = song.suffix
-            bitRate = song.bitRate
-            coverArt = song.coverArt
-            isStarred = song.isStarred
-        }
-
-        func makeSong() -> SubsonicSong {
-            SubsonicSong(
-                id: id,
-                title: title,
-                artist: artist,
-                album: album,
-                duration: duration,
-                suffix: suffix,
-                bitRate: bitRate,
-                coverArt: coverArt,
-                isStarred: isStarred
-            )
-        }
+        // Retain the flat on-disk layout used by older snapshots.
+        init(from decoder: Decoder) throws { value = try SubsonicSong(from: decoder) }
+        func encode(to encoder: Encoder) throws { try value.encode(to: encoder) }
     }
 
     private struct PersistedReason: Codable {

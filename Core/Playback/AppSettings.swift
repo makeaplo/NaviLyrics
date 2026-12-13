@@ -298,6 +298,13 @@ final class AppSettings {
             defaults.set(aiModel, forKey: "ai.model")
         }
     }
+    var aiRadioAnalysis = false {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(aiRadioAnalysis, forKey: "ai.radioAnalysis")
+        }
+    }
+
     var aiAutoTranslateLyrics: Bool = true {
         didSet {
             guard !isLoadingAIPreferences else { return }
@@ -535,6 +542,7 @@ final class AppSettings {
     func resetAIPreferences() {
         aiBaseURL = AIConfiguration.defaultBaseURL
         aiModel = AIConfiguration.defaultModel
+        aiRadioAnalysis = false
         aiAutoTranslateLyrics = true
     }
 
@@ -588,6 +596,7 @@ final class AppSettings {
                 aiModel = savedModel
             }
         }
+        loadBoolean("ai.radioAnalysis", into: &aiRadioAnalysis)
         loadBoolean("ai.autoTranslateLyrics", into: &aiAutoTranslateLyrics)
         aiAPIKey = aiKeyStore.load() ?? ""
     }

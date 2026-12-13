@@ -91,11 +91,17 @@ struct NaviLyricsApp: App {
                 enabled: settings.scrobbleEnabled
             )
         }
-        player.onPlaybackEvent = { [weak session, weak history, weak behavior, weak settings, weak scrobbleSync] event in
+        player.onPlaybackEvent = { [weak player, weak session, weak history, weak behavior, weak settings, weak scrobbleSync] event in
             guard let session, session.status == .connected else { return }
             let account = session.activeLibraryIdentifier
             history?.record(event, for: account)
             behavior?.record(event, for: account)
+            if !session.isDemoMode, var fields = player?.recommendationAttribution {
+                fields["songID"] = event.song.id
+                fields["outcome"] = event.kind.rawValue
+                fields["engine"] = RadioContext.version
+                AnalyticsEventStore.shared.trackUI("recommendation_outcome", screen: "player", properties: fields)
+            }
             if event.kind == .qualified,
                let client = session.client,
                let settings,
@@ -111,65 +117,30 @@ struct NaviLyricsApp: App {
                 }
             }
         }
-        player.onHeartbeatReplenishNeeded = { [weak session, weak catalog, weak settings, weak favorites] seed, recent, excludedIDs in
-            guard let session,
-                  session.status == .connected,
-                  let client = session.client,
-                  let catalog else {
-                return []
+        player.onHeartbeatReplenishNeeded = { [weak session, weak catalog, weak settings, weak favorites, weak behavior] seed, recent, excludedIDs in
+            guard let session, session.status == .connected, let client = session.client,
+                  let catalog, let behavior, let settings else { return [] }
+            let account = session.activeLibraryIdentifier
+            let starred = favorites?.activeServerURL == account ? (favorites?.songs ?? []) : []
+            var songs = session.isDemoMode ? client.demoPreviewSongs() : catalog.availableSongs(for: account)
+            if songs.isEmpty {
+                songs = (try? await catalog.songs(for: session.albums, using: client)) ?? []
             }
-            let allSongs: [SubsonicSong]
-            if session.isDemoMode {
-                allSongs = client.demoPreviewSongs()
-            } else {
-                do {
-                    allSongs = try await catalog.songs(for: session.albums, using: client)
-                } catch {
-                    return []
-                }
-            }
-            guard !allSongs.isEmpty else { return [] }
-
-            var selected: [SubsonicSong] = []
-            var engine = "local_fallback"
-            if !session.isDemoMode,
-               let config = settings?.aiConfiguration {
-                let service = DeepSeekCreativeService()
-                if let aiPicked = try? await service.generateSmartRadio(
-                    seedSong: seed,
-                    recentSongs: recent,
-                    excludingIDs: excludedIDs,
-                    catalog: allSongs,
-                    configuration: config,
-                    count: 10
-                ), !aiPicked.isEmpty {
-                    selected = aiPicked
-                    engine = "deepseek"
-                }
-            }
-
-            if selected.isEmpty {
-                let favoriteIDs = Set(favorites?.songs.map(\.id) ?? [])
-                selected = HeartbeatFallbackSelector.selectNextSongs(
-                    seedSong: seed,
-                    recentSongs: recent,
-                    excludingIDs: excludedIDs,
-                    catalog: allSongs,
-                    favoriteIDs: favoriteIDs,
-                    count: 10
+            guard !Task.isCancelled, session.activeLibraryIdentifier == account else { return [] }
+            let selected = await RadioPlanner.choose(
+                from: songs.isEmpty ? starred : songs, seed: seed, recent: recent, avoiding: excludedIDs,
+                behavior: behavior, favorites: starred, settings: settings, session: session, limit: 10
+            )
+            guard !Task.isCancelled, session.activeLibraryIdentifier == account,
+                  let currentClient = session.client else { return [] }
+            if !session.isDemoMode {
+                AnalyticsEventStore.shared.trackUI(
+                    "heartbeat_mode_replenish", screen: "player",
+                    properties: ["engine": RadioContext.version, "count": "\(selected.count)",
+                                 "seedSongID": seed.id, "candidateCount": "\(songs.isEmpty ? starred.count : songs.count)"]
                 )
             }
-
-            AnalyticsEventStore.shared.trackUI(
-                "heartbeat_mode_replenish",
-                screen: "player",
-                properties: [
-                    "engine": engine,
-                    "count": "\(selected.count)",
-                    "seedSongID": seed.id,
-                ]
-            )
-            return selected.map { client.makeNowPlayingSong(from: $0) }
+            return selected.map { currentClient.makeNowPlayingSong(from: $0) }
         }
         NetworkPathMonitor.shared.onNetworkRouteChanged = { [weak session, weak player, weak settings, weak scrobbleSync, weak analyticsReporter] in
             guard let session,
@@ -227,6 +198,11 @@ struct NaviLyricsApp: App {
                 .environment(sleepTimer)
                 .environment(scrobbleSync)
                 .environment(analyticsReporter)
+                .onChange(of: settings.crossfadeOption) { _, _ in player.refreshTransitionPreload() }
+                .onChange(of: settings.skipCrossfadeForSameAlbum) { _, _ in player.refreshTransitionPreload() }
+                .onChange(of: settings.aiRadioAnalysis) { _, _ in RadioTagStore.shared.cancel() }
+                .onChange(of: settings.aiConfiguration) { _, _ in RadioTagStore.shared.cancel() }
+                .onChange(of: session.activeLibraryIdentifier) { _, _ in RadioTagStore.shared.cancel() }
         }
     }
 }

@@ -94,42 +94,117 @@ final class CrossfadeDeckController {
         fadeTask != nil && outgoingPlayer != nil
     }
 
-    /// Runs an equal-power crossfade from `outgoing` (`1 -> 0`) into `incoming` (`0 -> 1`)
-    /// over `duration` seconds. Automatically tears down `outgoing` when finished.
+    private var incomingPlayer: AVQueuePlayer?
+    private var transitionID: String?
+    private var endObserver: NSObjectProtocol?
+
+    /// Retire the outgoing item permanently at the first end/stop/discontinuity.
+    /// Never seek, restart or restore the volume of a retired item.
     func startCrossfade(
         outgoing: AVQueuePlayer,
         incoming: AVQueuePlayer,
-        duration: TimeInterval
+        duration: TimeInterval,
+        transitionID: String? = nil
     ) {
         cancelAll()
-        let safeDuration = max(duration, 0.15)
+        guard outgoing !== incoming else { return }
+        self.transitionID = transitionID
         outgoingPlayer = outgoing
-        incoming.volume = 0
-
-        let steps = max(Int((safeDuration * 30).rounded()), 6)
-        let stepInterval = safeDuration / Double(steps)
-
-        fadeTask = Task { @MainActor [weak self, weak outgoing, weak incoming] in
-            let start = Date()
-            while !Task.isCancelled {
-                let elapsed = Date().timeIntervalSince(start)
-                let progress = min(max(elapsed / safeDuration, 0), 1)
-                let volumes = CrossfadePolicy.equalPowerVolumes(progress: progress)
-                outgoing?.volume = volumes.outgoing
-                incoming?.volume = volumes.incoming
-                if progress >= 1 {
-                    break
-                }
-                try? await Task.sleep(for: .seconds(stepInterval))
+        incomingPlayer = incoming
+        outgoing.actionAtItemEnd = .pause
+        guard let item = outgoing.currentItem,
+              outgoing.timeControlStatus == .playing, outgoing.rate > 0 else {
+            retire(reason: "alreadyStopped")
+            return
+        }
+        let startTime = item.currentTime().seconds
+        guard startTime.isFinite, duration.isFinite, duration > 0 else {
+            retire(reason: "invalidTime")
+            return
+        }
+        let remaining = item.duration.seconds - startTime
+        let window = remaining.isFinite ? min(remaining, duration) : duration
+        guard window > 0 else {
+            retire(reason: "alreadyEnded")
+            return
+        }
+        endObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+        ) { [weak self, weak item] _ in
+            Task { @MainActor [weak self, weak item] in
+                guard let self, let item, self.outgoingPlayer?.currentItem === item else { return }
+                self.retire(reason: "ended")
             }
-            guard !Task.isCancelled else { return }
-            outgoing?.pause()
-            outgoing?.removeAllItems()
-            incoming?.volume = 1
-            self?.outgoingPlayer = nil
-            self?.fadeTask = nil
+        }
+        let clock = ContinuousClock()
+        let start = clock.now
+        let before = outgoing.volume
+        incoming.volume = 0
+        fadeTask = Task { @MainActor [weak self, weak outgoing, weak incoming, weak item] in
+            var highWater = startTime
+            var lastProgress = start
+            while !Task.isCancelled {
+                guard let self, let outgoing, let incoming,
+                      self.outgoingPlayer === outgoing else { return }
+                guard let item, outgoing.currentItem === item, item.status == .readyToPlay,
+                      outgoing.timeControlStatus == .playing, outgoing.rate > 0 else {
+                    self.retire(reason: "endedOrStopped")
+                    return
+                }
+                let now = clock.now
+                let position = item.currentTime().seconds
+                guard position.isFinite, position >= highWater - 0.05 else {
+                    self.retire(reason: "backwardJump")
+                    return
+                }
+                if position > highWater {
+                    highWater = position
+                    lastProgress = now
+                }
+                guard lastProgress.duration(to: now) < .milliseconds(250) else {
+                    self.retire(reason: "stalled")
+                    return
+                }
+                let elapsed = start.duration(to: now).components
+                let wall = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                let progress = max(wall, highWater - startTime) / window
+                guard progress < 1 else {
+                    self.retire(reason: "complete")
+                    return
+                }
+                let levels = CrossfadePolicy.equalPowerVolumes(progress: progress)
+                outgoing.volume = min(outgoing.volume, before * levels.outgoing)
+                incoming.volume = levels.incoming
+                try? await Task.sleep(for: .milliseconds(33))
+            }
         }
     }
+
+    private func retire(reason: String) {
+        if let endObserver {
+            NotificationCenter.default.removeObserver(endObserver)
+            self.endObserver = nil
+        }
+        fadeTask?.cancel()
+        fadeTask = nil
+        let finalTime = outgoingPlayer?.currentItem?.currentTime().seconds
+        outgoingPlayer?.isMuted = true
+        outgoingPlayer?.volume = 0
+        outgoingPlayer?.pause()
+        outgoingPlayer?.removeAllItems()
+        outgoingPlayer = nil
+        incomingPlayer?.volume = 1
+        incomingPlayer = nil
+        if let transitionID {
+            PlaybackDiagnosticsLog.shared.record(
+                category: "Crossfade", event: "finish",
+                fields: ["transitionID": transitionID, "reason": reason,
+                         "outgoingTime": finalTime.map(PlaybackDiagnosticsLog.fmtSeconds) ?? "none"]
+            )
+            self.transitionID = nil
+        }
+    }
+
 
     /// Short micro-fade (`~0.22s`) when manually skipping tracks so audio never pops/clicks.
     func startManualSkipMicroFade(
@@ -140,11 +215,7 @@ final class CrossfadeDeckController {
     }
 
     func cancelAll(restoreVolumeOn activePlayer: AVQueuePlayer? = nil) {
-        fadeTask?.cancel()
-        fadeTask = nil
-        outgoingPlayer?.pause()
-        outgoingPlayer?.removeAllItems()
-        outgoingPlayer = nil
+        retire(reason: "cancelled")
         activePlayer?.volume = 1
     }
 }

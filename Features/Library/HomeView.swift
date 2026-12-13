@@ -5,6 +5,7 @@ import SwiftUI
 /// Heavy Rotation ("最近常听"), Rediscover ("久违好歌"), and Recent Plays.
 /// Zero technical clutter (no LAN/Tailscale badges, no background sync progress bars).
 struct HomeView: View {
+    @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
     @Environment(PlayerStore.self) private var player
     @Environment(ListeningHistoryStore.self) private var history
@@ -21,6 +22,9 @@ struct HomeView: View {
     @State private var showAIMoodPlaylist = false
     @State private var playlistSongsToAdd: [SubsonicSong]?
     @State private var recommendations: [PersonalizedRecommendation] = []
+    @State private var recommendationAccount = ""
+    @State private var shelfID = UUID()
+    @State private var visibleImpressions = Set<String>()
     @State private var isLoadingRecommendations = false
     @State private var recommendationErrorMessage: String?
     @State private var recommendationReloadRevision = 0
@@ -311,15 +315,30 @@ struct HomeView: View {
                                 artworkURL: client.coverURL(coverArt: recommendation.song.coverArt, size: 400),
                                 size: 140
                             ) {
-                                let queue = visibleRecommendations.map {
+                                let snapshot = visibleRecommendations
+                                guard let selected = snapshot.firstIndex(where: { $0.id == recommendation.id }) else { return }
+                                trackRecommendation("recommendation_click", songID: recommendation.id, index: selected)
+                                let queue = snapshot.map {
                                     client.makeNowPlayingSong(from: $0.song)
                                 }
                                 player.load(
                                     queue: queue,
-                                    startingAt: index,
+                                    startingAt: selected,
                                     source: .homeRecommend
                                 )
                                 playerPresentation.wrappedValue = true
+                            }
+                            .onScrollVisibilityChange(threshold: 0.6) { visible in
+                                if visible, visibleImpressions.insert(recommendation.id).inserted {
+                                    trackRecommendation("recommendation_impression", songID: recommendation.id, index: index)
+                                }
+                            }
+                            .contextMenu {
+                                Button {
+                                    behavior.setSnoozed(true, songID: recommendation.id)
+                                    player.removeAutomaticUpcoming(songID: recommendation.id)
+                                    trackRecommendation("recommendation_snooze", songID: recommendation.id, index: index)
+                                } label: { Label("30 天内不推荐这首歌", systemImage: "moon.zzz") }
                             }
                         }
                     }
@@ -604,82 +623,43 @@ struct HomeView: View {
                 && session.isCurrentClient(client)
         }
 
-        var instantPool: [SubsonicSong] = []
-        var seen = Set<String>()
-
-        // Instant zero-wait start from existing recommendations + favorites when available.
-        for rec in recommendations.prefix(8) where seen.insert(rec.song.id).inserted {
-            instantPool.append(rec.song)
+        let account = session.activeLibraryIdentifier
+        let starred = favorites.activeServerURL == account ? favorites.songs : []
+        var candidates = session.isDemoMode ? client.demoPreviewSongs() : catalog.availableSongs(for: account)
+        if candidates.isEmpty {
+            candidates = (recommendationAccount == account ? recommendations.map(\.song) : []) + starred
         }
-        for fav in favorites.songs.shuffled().prefix(8) where seen.insert(fav.id).inserted {
-            instantPool.append(fav)
-        }
-
-        if !instantPool.isEmpty {
-            let initial = Array(instantPool.shuffled().prefix(12))
-            let queue = initial.map { client.makeNowPlayingSong(from: $0) }
-            player.load(queue: queue, startingAt: 0, source: .heartbeatMode)
-            player.setHeartbeatMode(true)
-            let postStartIntent = player.playbackIntentRevision
-            AnalyticsEventStore.shared.trackUI(
-                "start_heartbeat_mode",
-                screen: "home",
-                properties: ["initialCount": "\(queue.count)", "fastStart": "true"]
-            )
-            playerPresentation.wrappedValue = true
-
-            // Enrich tail asynchronously with fresh library cuts without blocking first sound.
-            let sampleAlbums = Array(session.albums.shuffled().prefix(4))
-            let initialSeen = seen
-            Task { @MainActor in
-                var seenIDs = initialSeen
-                var extras: [SubsonicSong] = []
-                for album in sampleAlbums {
-                    guard stillRequested(expectedIntent: postStartIntent),
-                          player.isHeartbeatModeEnabled else { return }
-                    if let songs = try? await client.songs(inAlbum: album.id) {
-                        for song in songs.shuffled().prefix(3) where seenIDs.insert(song.id).inserted {
-                            extras.append(song)
-                            if extras.count >= 8 { break }
-                        }
-                    }
-                    if extras.count >= 8 { break }
-                }
-                guard stillRequested(expectedIntent: postStartIntent),
-                      player.isHeartbeatModeEnabled,
-                      !extras.isEmpty else { return }
-                let mapped = extras.shuffled().map { client.makeNowPlayingSong(from: $0) }
-                player.enqueue(mapped, afterCurrent: false)
-            }
-            return
-        }
-
-        // Cold-start fallback (no favorites or recommendations yet): fetch first available albums quickly.
-        let sampleAlbums = Array(session.albums.shuffled().prefix(5))
-        for album in sampleAlbums {
-            guard stillRequested(expectedIntent: startIntent) else { return }
-            if let songs = try? await client.songs(inAlbum: album.id) {
-                for song in songs.shuffled() where seen.insert(song.id).inserted {
-                    instantPool.append(song)
-                    if instantPool.count >= 16 { break }
+        let fastStart = !candidates.isEmpty
+        if candidates.isEmpty {
+            // A single playable album is enough. Later replenishment can use the full catalog.
+            for album in session.albums.shuffled().prefix(5) {
+                guard stillRequested(expectedIntent: startIntent) else { return }
+                if let songs = try? await client.songs(inAlbum: album.id), !songs.isEmpty {
+                    candidates = songs
+                    break
                 }
             }
-            if instantPool.count >= 10 { break }
         }
-
         guard stillRequested(expectedIntent: startIntent) else { return }
-        let picked = Array(instantPool.shuffled().prefix(16))
-        guard !picked.isEmpty else {
-            quickShuffleError = "当前音乐库里还没有可播放的歌曲。"
+        let seed = player.currentSong
+        var avoid = Set(player.queue.suffix(12).map(\.id))
+        if let seed { avoid.insert(seed.id) }
+        let selected = await RadioPlanner.choose(
+            from: candidates, seed: nil, recent: player.recentQualifiedSongs,
+            avoiding: avoid, behavior: behavior, favorites: starred,
+            settings: settings, session: session, limit: 12
+        )
+        guard stillRequested(expectedIntent: startIntent) else { return }
+        guard !selected.isEmpty else {
+            quickShuffleError = "暂时没有可推荐的歌曲，请检查曲库或稍后再试。"
             return
         }
-        let queue = picked.map { client.makeNowPlayingSong(from: $0) }
-        player.load(queue: queue, startingAt: 0, source: .heartbeatMode)
+        let queue = selected.map { client.makeNowPlayingSong(from: $0) }
+        player.load(queue: queue, startingAt: 0, shuffle: false, source: .heartbeatMode)
         player.setHeartbeatMode(true)
         AnalyticsEventStore.shared.trackUI(
-            "start_heartbeat_mode",
-            screen: "home",
-            properties: ["initialCount": "\(queue.count)", "fastStart": "false"]
+            "start_heartbeat_mode", screen: "home",
+            properties: ["initialCount": "\(queue.count)", "fastStart": "\(fastStart)", "engine": RadioContext.version]
         )
         playerPresentation.wrappedValue = true
     }
@@ -734,9 +714,17 @@ struct HomeView: View {
 
     // MARK: - Recommendations
 
+    private func trackRecommendation(_ event: String, songID: String, index: Int) {
+        guard !session.isDemoMode else { return }
+        AnalyticsEventStore.shared.trackUI(event, screen: "home",
+            properties: ["songID": songID, "rank": "\(index + 1)", "shelfID": shelfID.uuidString,
+                         "engine": RadioContext.version])
+    }
+
     private var visibleRecommendations: [PersonalizedRecommendation] {
-        guard let currentSongID = player.currentSong?.id else { return recommendations }
-        return recommendations.filter { $0.song.id != currentSongID }
+        guard recommendationAccount == session.activeLibraryIdentifier else { return [] }
+        let muted = behavior.mutedIDs()
+        return recommendations.filter { $0.song.id != player.currentSong?.id && !muted.contains($0.song.id) }
     }
 
     private var recommendationRequest: String {
@@ -756,7 +744,8 @@ struct HomeView: View {
         }.joined(separator: "|")
         let favSig = favorites.songs.map(\.id).sorted().joined(separator: ",")
         let slot = ListeningTimeSlot.current().rawValue
-        return "\(slot)||\(behaviorSig)||\(favSig)"
+        let muted = behavior.mutedIDs().sorted().joined(separator: ",")
+        return "\(RadioContext.version)||\(slot)||\(behaviorSig)||\(favSig)||\(muted)"
     }
 
     private func loadRecommendations(
@@ -788,6 +777,11 @@ struct HomeView: View {
                librarySignature: librarySignature,
                signalSignature: signalSignature
            ) {
+            recommendationAccount = account
+            if recommendations != cached {
+                shelfID = UUID()
+                visibleImpressions = []
+            }
             recommendations = cached
             recommendationErrorMessage = nil
             isLoadingRecommendations = false
@@ -822,18 +816,20 @@ struct HomeView: View {
         }
 
         do {
-            let timeProfile = ListeningRecapEngine.buildTimeOfDayProfile(
-                sessions: AnalyticsEventStore.shared.archivedListeningSessions,
-                for: ListeningTimeSlot.current()
-            )
+            let timeProfile = behavior.listeningProfile()
             let loaded = try await PersonalizedRecommendationEngine.recommendInBackground(
                 songs: candidateSongs,
                 behavior: behavior.items,
                 favorites: favorites.songs,
-                timeOfDayProfile: timeProfile.isEmpty ? nil : timeProfile,
+                timeOfDayProfile: timeProfile,
+                excludedSongIDs: behavior.mutedIDs(),
                 limit: 8
             )
-            guard loadRevision == revision else { return }
+            guard loadRevision == revision, session.isCurrentClient(client),
+                  recommendationCache.activeServerURL == account else { return }
+            shelfID = UUID()
+            visibleImpressions = []
+            recommendationAccount = account
             recommendations = loaded
             recommendationCache.save(
                 loaded,

@@ -23,7 +23,7 @@ struct SleepTimerSheet: View {
                             Spacer()
                             Button("取消定时", role: .destructive) {
                                 sleepTimer.cancel()
-                                player.refreshSleepTimerPreloadState()
+                                player.refreshTransitionPreload()
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -36,7 +36,7 @@ struct SleepTimerSheet: View {
                     ForEach(SleepTimerController.Preset.allCases) { preset in
                         Button {
                             sleepTimer.start(preset: preset)
-                            player.refreshSleepTimerPreloadState()
+                            player.refreshTransitionPreload()
                             dismiss()
                         } label: {
                             HStack {

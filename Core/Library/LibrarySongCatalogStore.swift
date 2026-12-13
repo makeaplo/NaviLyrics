@@ -94,6 +94,11 @@ final class LibrarySongCatalogStore {
         }
     }
 
+    func availableSongs(for account: String) -> [SubsonicSong] {
+        guard !account.isEmpty, activeAccount == account, memoryCatalog?.account == account else { return [] }
+        return memoryCatalog?.songs ?? []
+    }
+
     func deactivate() {
         activeAccount = ""
         memoryCatalog = nil

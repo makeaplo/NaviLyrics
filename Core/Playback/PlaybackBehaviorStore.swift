@@ -14,6 +14,24 @@ nonisolated struct PlaybackBehaviorSummary: Codable, Hashable, Identifiable, Sen
     var lastPlayedAt: Date?
     var lastCompletedAt: Date?
     var lastSkippedAt: Date?
+    // Optional so older records remain readable. Legacy skips have no duration.
+    var earlySkips: [Date]?
+    var automaticPlayCount: Int?
+    var automaticCompletionCount: Int?
+
+    var playWeight: Double { Double(playCount) - 0.6 * Double(automaticPlayCount ?? 0) }
+    var completionWeight: Double { Double(completionCount) - 0.6 * Double(automaticCompletionCount ?? 0) }
+
+    func recentEarlySkips(at now: Date) -> [Date] {
+        (earlySkips ?? []).filter { date in
+            date > (lastCompletedAt ?? .distantPast) && date <= now && now.timeIntervalSince(date) < 14 * 86_400
+        }
+    }
+
+    func isCoolingDown(at now: Date) -> Bool {
+        let skips = recentEarlySkips(at: now)
+        return skips.count >= 2 && now.timeIntervalSince(skips.max() ?? .distantPast) < 86_400
+    }
 
     init(song: NowPlayingSong) {
         id = song.id
@@ -53,6 +71,38 @@ final class PlaybackBehaviorStore {
     private let defaults: UserDefaults
     private let storageKey = "playbackBehavior.v1"
 
+    private(set) var mutedUntil: [String: Date] = [:]
+    private var muteKey: String { "radio.mutedUntil.v1." + activeServerURL }
+
+    func mutedIDs(at now: Date = Date()) -> Set<String> {
+        Set(mutedUntil.compactMap { $0.value > now ? $0.key : nil })
+    }
+
+    func setSnoozed(_ snoozed: Bool, songID: String, now: Date = Date()) {
+        guard !activeServerURL.isEmpty, !songID.isEmpty else { return }
+        mutedUntil = mutedUntil.filter { $0.value > now }
+        mutedUntil[songID] = snoozed ? now.addingTimeInterval(30 * 86_400) : nil
+        defaults.set(mutedUntil, forKey: muteKey)
+    }
+
+    // Use this account's own completions. The analytics archive can span multiple accounts.
+    func listeningProfile(now: Date = Date()) -> TimeOfDayAffinityProfile? {
+        let slot = ListeningTimeSlot.current(date: now)
+        var artists = [String: Double]()
+        var songs = [String: Double]()
+        for item in items {
+            guard let end = item.lastCompletedAt, end <= now,
+                  now.timeIntervalSince(end) < 90 * 86_400,
+                  ListeningTimeSlot.slot(forHour: Calendar.current.component(.hour, from: end)) == slot else { continue }
+            let strength = min(1, item.completionWeight / 4)
+            songs[item.id] = strength
+            if !item.artist.isEmpty {
+                artists[item.artist] = min(1, artists[item.artist, default: 0] + strength)
+            }
+        }
+        return songs.isEmpty ? nil : TimeOfDayAffinityProfile(slot: slot, artistAffinities: artists, songAffinities: songs)
+    }
+
     private(set) var activeServerURL = ""
     private(set) var items: [PlaybackBehaviorSummary] = []
 
@@ -65,6 +115,7 @@ final class PlaybackBehaviorStore {
         guard activeServerURL != normalizedURL else { return }
 
         activeServerURL = normalizedURL
+        mutedUntil = defaults.dictionary(forKey: muteKey) as? [String: Date] ?? [:]
         guard !normalizedURL.isEmpty else {
             items = []
             return
@@ -75,6 +126,7 @@ final class PlaybackBehaviorStore {
 
     func deactivate() {
         activeServerURL = ""
+        mutedUntil = [:]
         items = []
     }
 
@@ -100,13 +152,24 @@ final class PlaybackBehaviorStore {
         switch event.kind {
         case .qualified:
             summary.playCount += 1
+            if event.isAutomaticRecommendation {
+                summary.automaticPlayCount = (summary.automaticPlayCount ?? 0) + 1
+            }
             summary.lastPlayedAt = event.playedAt
         case .completed:
             summary.completionCount += 1
+            if event.isAutomaticRecommendation {
+                summary.automaticCompletionCount = (summary.automaticCompletionCount ?? 0) + 1
+            }
+            summary.earlySkips = []
             summary.lastCompletedAt = event.playedAt
         case .skipped:
             summary.skipCount += 1
             summary.lastSkippedAt = event.playedAt
+            if let seconds = event.listenedSeconds, seconds >= 3, seconds < 15,
+               event.song.duration <= 0 || seconds < event.song.duration * 0.5 {
+                summary.earlySkips = Array((summary.recentEarlySkips(at: event.playedAt) + [event.playedAt]).suffix(3))
+            }
         }
 
         items[index] = summary
@@ -117,6 +180,8 @@ final class PlaybackBehaviorStore {
     func clearCurrentServerBehavior() {
         guard !activeServerURL.isEmpty else { return }
         items = []
+        mutedUntil = [:]
+        defaults.removeObject(forKey: muteKey)
         var behavior = persistedBehavior()
         behavior.entriesByServer.removeValue(forKey: activeServerURL)
         save(behavior)
@@ -177,6 +242,9 @@ final class PlaybackBehaviorStore {
                 existing.playCount += item.playCount
                 existing.completionCount += item.completionCount
                 existing.skipCount += item.skipCount
+                existing.earlySkips = Array(((existing.earlySkips ?? []) + (item.earlySkips ?? [])).sorted().suffix(3))
+                existing.automaticPlayCount = (existing.automaticPlayCount ?? 0) + (item.automaticPlayCount ?? 0)
+                existing.automaticCompletionCount = (existing.automaticCompletionCount ?? 0) + (item.automaticCompletionCount ?? 0)
                 existing.lastPlayedAt = [existing.lastPlayedAt, item.lastPlayedAt].compactMap { $0 }.max()
                 existing.lastCompletedAt = [existing.lastCompletedAt, item.lastCompletedAt].compactMap { $0 }.max()
                 existing.lastSkippedAt = [existing.lastSkippedAt, item.lastSkippedAt].compactMap { $0 }.max()

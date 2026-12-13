@@ -45,6 +45,100 @@ final class PlaybackIntentTests: XCTestCase {
         try await body(player, songs, batch)
     }
 
+    @MainActor func testClearHeartbeatStopsEvenWithRepeatAndInvalidatesHomeFill() async throws {
+        try await withPlayer { player, songs, _ in
+            player.load(queue: Array(songs.prefix(5)), startingAt: 1, source: .heartbeatMode)
+            player.setHeartbeatMode(true)
+            player.setRepeatMode(.all)
+            let homeFillIntent = player.playbackIntentRevision
+            player.clearUpcomingQueue()
+            XCTAssertNotEqual(homeFillIntent, player.playbackIntentRevision)
+            XCTAssertNil(player.nextSong, "Do not preload or crossfade to the first track")
+            player.setRepeatMode(.one)
+            player.advanceDemoPlayback(by: player.duration + 1)
+            XCTAssertFalse(player.isPlaying)
+            XCTAssertEqual(player.currentSong?.id, songs[1].id)
+        }
+    }
+
+    @MainActor func testRefreshKeepsManualEntriesAndDoesNotSendUnplayedContext() async throws {
+        try await withPlayer { player, songs, batch in
+            var recentIDs: [String] = []
+            player.onHeartbeatReplenishNeeded = { _, recent, _ in
+                recentIDs = recent.map(\.id)
+                return await batch.fetch()
+            }
+            player.load(queue: Array(songs.prefix(4)), startingAt: 0, source: .heartbeatMode)
+            player.setHeartbeatMode(true)
+            player.enqueue([songs[1]], afterCurrent: true)
+            player.enqueue([songs[4]], afterCurrent: false)
+            let before = player.queue
+            player.refreshHeartbeatUpcoming()
+            let task = try XCTUnwrap(player.heartbeatReplenishTask)
+            await batch.waitForStart()
+            XCTAssertEqual(player.queue, before)
+            XCTAssertTrue(recentIDs.isEmpty)
+            batch.deliver([songs[5]])
+            await task.value
+            XCTAssertEqual(player.queue.map(\.id), [0, 1, 4, 5].map { songs[$0].id })
+        }
+    }
+
+    @MainActor func testFailedRefreshRetainsExistingQueue() async throws {
+        try await withPlayer { player, songs, batch in
+            player.load(queue: Array(songs.prefix(4)), startingAt: 0, source: .heartbeatMode)
+            player.setHeartbeatMode(true)
+            let before = player.queue
+            player.refreshHeartbeatUpcoming()
+            let task = try XCTUnwrap(player.heartbeatReplenishTask)
+            await batch.waitForStart()
+            batch.deliver([])
+            await task.value
+            XCTAssertEqual(player.queue.map(\.id), before.map(\.id))
+        }
+    }
+
+    @MainActor func testReplenishmentContextExcludesUpcomingAndUnheardEntries() async throws {
+        try await withPlayer { player, songs, _ in
+            var recentIDs: [String] = []
+            player.onHeartbeatReplenishNeeded = { _, recent, _ in
+                recentIDs = recent.map(\.id)
+                return []
+            }
+            player.load(queue: Array(songs.prefix(4)), startingAt: 0, source: .playlist)
+            for _ in 0..<31 { player.advanceDemoPlayback(by: 1) }
+            player.playNext()
+            player.setHeartbeatMode(true)
+            let task = try XCTUnwrap(player.heartbeatReplenishTask)
+            await task.value
+            XCTAssertEqual(recentIDs, [songs[0].id])
+        }
+    }
+
+    @MainActor func testRestoreRetainsSourceAndSeparatesManualCopies() async throws {
+        let name = "HeartbeatRestore.\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let client = SubsonicClient.demo()
+        let songs = client.demoPreviewSongs().map { client.makeNowPlayingSong(from: $0) }
+        let ids = [UUID(), UUID(), UUID()]
+        let store = PlaybackPersistenceStore(defaults: defaults)
+        store.saveSnapshot(account: name, queue: [songs[0], songs[1], songs[1]], queueEntryIDs: ids,
+                           queueIndex: 0, resolvedDuration: 180, progress: 1, queueRevision: "abc",
+                           source: .heartbeatMode, recommendedEntryIDs: [ids[0], ids[2]])
+        let snapshot = try XCTUnwrap(store.loadRestoredState(for: name, using: client))
+        XCTAssertEqual(snapshot.source, .heartbeatMode)
+        XCTAssertEqual(snapshot.recommendedEntryIDs, [ids[0], ids[2]])
+        let oldKey = try XCTUnwrap(defaults.dictionaryRepresentation().keys.first { $0.hasSuffix(name) })
+        let data = try XCTUnwrap(defaults.data(forKey: oldKey))
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        for key in ["recommendedEntryIDs", "source", "heartbeatPausedAfterClear"] { legacy.removeValue(forKey: key) }
+        defaults.set(try JSONSerialization.data(withJSONObject: legacy), forKey: oldKey)
+        let restored = try XCTUnwrap(store.loadRestoredState(for: name, using: client))
+        XCTAssertEqual(restored.source, .restore)
+        XCTAssertTrue(restored.recommendedEntryIDs.isEmpty)
+    }
+
     @MainActor func testPauseWinsOverPendingNext() async throws {
         try await withPlayer { player, songs, batch in
             player.load(song: songs[0])

@@ -23,7 +23,7 @@ struct PlayerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var coverMorphNamespace
     @State private var displayMode: PlayerDisplayMode = .lyrics
-    @State private var coverIdleSecondsRemaining = 8
+    @State private var coverIdleSecondsRemaining = Self.coverAutoReturnSeconds
     @State private var coverIdleTask: Task<Void, Never>?
     @State private var lyricsStore: NaviLyricsStore?
     @State private var highlightedLyricID: LyricLine.ID?
@@ -547,7 +547,11 @@ struct PlayerView: View {
         guard let client = session.client else { return }
         let subsonicSong = song.asSubsonicSong(isStarred: isCurrentSongFavorite)
         Task {
-            _ = await favorites.toggle(song: subsonicSong, using: client)
+            if let liked = await favorites.toggle(song: subsonicSong, using: client) {
+                AnalyticsEventStore.shared.trackUI("recommendation_feedback", screen: "player",
+                    properties: ["songID": song.id, "action": liked ? "favorite" : "unfavorite",
+                                 "engine": RadioContext.version])
+            }
         }
     }
 
@@ -1703,6 +1707,8 @@ private struct IdentifiableURL: Identifiable {
 /// Clean bottom sheet for player & lyrics actions — avoids iOS Liquid Glass floating Menu
 /// vibrancy text flickering over animated lyrics and gives every action a full unclipped line.
 private struct PlayerMoreActionsSheet: View {
+    @Environment(PlaybackBehaviorStore.self) private var behavior
+    @Environment(PlayerStore.self) private var player
     let song: NowPlayingSong
     let lyricsHeader: String
     let isCoverFocusMode: Bool
@@ -1788,6 +1794,21 @@ private struct PlayerMoreActionsSheet: View {
                             }
                         }
                     }
+
+                    let snoozed = behavior.mutedIDs().contains(song.id)
+                    Button {
+                        behavior.setSnoozed(!snoozed, songID: song.id)
+                        if !snoozed { player.removeAutomaticUpcoming(songID: song.id) }
+                        AnalyticsEventStore.shared.trackUI(
+                            "recommendation_feedback", screen: "player",
+                            properties: ["songID": song.id, "action": snoozed ? "undo" : "snooze_30d",
+                                         "engine": RadioContext.version]
+                        )
+                    } label: {
+                        Label(snoozed ? "恢复推荐这首歌" : "30 天内不推荐这首歌",
+                              systemImage: snoozed ? "arrow.uturn.backward" : "moon.zzz")
+                    }
+                    .disabled(behavior.activeServerURL.isEmpty)
 
                     Button(action: onShowSongInsight) {
                         Label("AI 歌曲赏析", systemImage: "sparkles")

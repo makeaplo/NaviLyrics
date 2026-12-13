@@ -95,7 +95,7 @@ final class PlayerStore {
 
     /// 下一首将自动播放的歌曲（用于歌词预取；单曲循环时无需额外预取）。
     var nextSong: NowPlayingSong? {
-        guard let queueIndex, !queue.isEmpty, repeatMode != .one else {
+        guard let queueIndex, !queue.isEmpty, repeatMode != .one, !heartbeatPausedAfterClear else {
             return nil
         }
         if queue.indices.contains(queueIndex + 1) {
@@ -110,6 +110,9 @@ final class PlayerStore {
     // MARK: 播放器
 
     private var player: AVQueuePlayer?
+    @ObservationIgnored private weak var observedItem: AVPlayerItem?
+    private var preparedFadePlayer: AVQueuePlayer?
+    private var preparingFadeCache: Task<Void, Never>?
     private var preloadedNextItem: AVPlayerItem?
     private var preloadedNextSongID: String?
     private var timeObserver: Any?
@@ -144,6 +147,8 @@ final class PlayerStore {
 
     /// Exposed for regression testing of gapless next-item prebuffering.
     var preloadedUpcomingSongID: String? { preloadedNextSongID }
+    var activeDeckItemCount: Int { player?.items().count ?? 0 }
+    var isCrossfading: Bool { crossfadeDeck.isCrossfading }
     private var accumulatedPlaybackTime: TimeInterval = 0
     private var lastObservedProgress: TimeInterval?
     private var hasQualifiedCurrentPlay = false
@@ -165,6 +170,13 @@ final class PlayerStore {
     private var pendingHeartbeatAdvance: Int?
     private var heartbeatRecentIDs: [String] = []
     private var heartbeatPausedAfterClear = false
+    // Track occurrences, not song IDs: a manual insertion may duplicate a recommendation.
+    private var recommendedEntryIDs: Set<UUID> = []
+    private var currentEntryWasRecommended: Bool {
+        guard let i = queueIndex, queueEntryIDs.indices.contains(i) else { return false }
+        return recommendedEntryIDs.contains(queueEntryIDs[i])
+    }
+    private(set) var recentQualifiedSongs: [NowPlayingSong] = []
     @ObservationIgnored private(set) var playbackIntentRevision = 0
     private var failedItemGeneration: Int?
 
@@ -180,7 +192,7 @@ final class PlayerStore {
 
     // MARK: 控制
 
-    func refreshSleepTimerPreloadState() {
+    func refreshTransitionPreload() {
         syncPreloadedNextItem()
     }
 
@@ -270,6 +282,7 @@ final class PlayerStore {
         originalQueueEntries = []
         queue = [song]
         queueEntryIDs = [UUID()]
+        recommendedEntryIDs = source == .heartbeatMode ? Set(queueEntryIDs) : []
         queueIndex = 0
         markQueueSnapshotDirty()
         loadCurrentSong(song, autoplay: autoplay)
@@ -320,6 +333,7 @@ final class PlayerStore {
             self.queueEntryIDs = entries.map(\.entryID)
             queueIndex = index
         }
+        recommendedEntryIDs = source == .heartbeatMode ? Set(queueEntryIDs) : []
         markQueueSnapshotDirty()
         loadCurrentSong(self.queue[queueIndex ?? 0], autoplay: autoplay)
     }
@@ -361,8 +375,7 @@ final class PlayerStore {
         if let player, let preloaded = preloadedNextItem, player.currentItem !== preloaded {
             player.remove(preloaded)
         }
-        preloadedNextItem = nil
-        preloadedNextSongID = nil
+        clearPreload()
         syncPreloadedNextItem()
         PlaybackDiagnosticsLog.shared.record(
             category: "Network",
@@ -395,7 +408,8 @@ final class PlayerStore {
     /// If nothing is playing yet, the first song starts immediately.
     func enqueue(
         _ songs: [NowPlayingSong],
-        afterCurrent: Bool
+        afterCurrent: Bool,
+        recommended: Bool = false
     ) {
         guard !songs.isEmpty else { return }
         guard let currentIndex = queueIndex,
@@ -410,6 +424,12 @@ final class PlayerStore {
             ? currentIndex + 1
             : queue.count
         let newEntries = songs.map { (entryID: UUID(), song: $0) }
+        if recommended {
+            recommendedEntryIDs.formUnion(newEntries.map(\.entryID))
+        } else if heartbeatPausedAfterClear {
+            heartbeatPausedAfterClear = false
+            heartbeatStatusMessage = nil
+        }
         queue.insert(contentsOf: songs, at: insertionIndex)
         queueEntryIDs.insert(contentsOf: newEntries.map(\.entryID), at: insertionIndex)
         if !originalQueueEntries.isEmpty {
@@ -436,7 +456,9 @@ final class PlayerStore {
         autoplay: Bool,
         restoring: Bool = false,
         outgoingPlayer: AVQueuePlayer? = nil,
-        fadeDuration: TimeInterval = 0
+        fadeDuration: TimeInterval = 0,
+        preparedPlayer: AVQueuePlayer? = nil,
+        transitionID: String? = nil
     ) {
         playbackIntentRevision &+= 1
         pendingHeartbeatAdvance = nil
@@ -521,8 +543,18 @@ final class PlayerStore {
                 )
             }
         }
-        let item = Self.makePlayerItem(url: resolvedURL)
-        let newPlayer = AVQueuePlayer(items: [item])
+        let item: AVPlayerItem
+        let newPlayer: AVQueuePlayer
+        if let preparedPlayer, let ready = preparedPlayer.currentItem,
+           (ready.asset as? AVURLAsset)?.url == resolvedURL {
+            item = ready
+            item.preferredForwardBufferDuration = 0
+            newPlayer = preparedPlayer
+            if outgoingPlayer == nil { newPlayer.volume = 1 }
+        } else {
+            item = Self.makePlayerItem(url: resolvedURL)
+            newPlayer = AVQueuePlayer(items: [item])
+        }
         newPlayer.actionAtItemEnd = .pause
         newPlayer.automaticallyWaitsToMinimizeStalling = true
         playerInstanceGeneration &+= 1
@@ -552,7 +584,8 @@ final class PlayerStore {
                 crossfadeDeck.startCrossfade(
                     outgoing: outgoingPlayer,
                     incoming: newPlayer,
-                    duration: fadeDuration
+                    duration: fadeDuration,
+                    transitionID: transitionID
                 )
             }
             play()
@@ -586,6 +619,9 @@ final class PlayerStore {
         originalQueueEntries = restored.originalQueue
         queue = restored.queue
         queueEntryIDs = restored.queueEntryIDs
+        currentSourceContext = restored.source
+        recommendedEntryIDs = restored.recommendedEntryIDs
+        heartbeatPausedAfterClear = isHeartbeatModeEnabled && restored.heartbeatPausedAfterClear
         queueIndex = restored.queueIndex
         queueRevision = restored.queueRevision
         isQueueSnapshotDirty = false
@@ -700,7 +736,10 @@ final class PlayerStore {
                 queueIndex: queueIndex,
                 resolvedDuration: duration,
                 progress: currentProgress,
-                queueRevision: queueRevision
+                queueRevision: queueRevision,
+                source: currentSourceContext,
+                recommendedEntryIDs: recommendedEntryIDs,
+                heartbeatPausedAfterClear: heartbeatPausedAfterClear
             )
             isQueueSnapshotDirty = false
             lastPersistedProgress = currentProgress
@@ -788,8 +827,8 @@ final class PlayerStore {
         heartbeatStatusMessage = nil
     }
 
-    func requestHeartbeatReplenishNow(advanceWhenReady: Bool = false) {
-        guard isHeartbeatModeEnabled, let seed = currentSong,
+    func requestHeartbeatReplenishNow(advanceWhenReady: Bool = false, replacingRecommendations: Bool = false) {
+        guard isHeartbeatModeEnabled, let current = currentSong,
               let provider = onHeartbeatReplenishNeeded else {
             return
         }
@@ -802,8 +841,14 @@ final class PlayerStore {
         }
         isHeartbeatReplenishing = true
         heartbeatStatusMessage = "心动模式正在挑选下一批曲目…"
-        let recentWindow = Array(queue.suffix(12))
-        let excludedIDs = Set(queue.suffix(36).map(\.id)).union(heartbeatRecentIDs)
+        // Appending should flow from the last queued song. A refresh replaces
+        // the automatic tail, so continue after the last manual selection.
+        let upcoming = queue.indices.dropFirst((queueIndex ?? 0) + 1)
+        let boundary = upcoming.last { !replacingRecommendations || !recommendedEntryIDs.contains(queueEntryIDs[$0]) }
+        let seed = boundary.map { queue[$0] } ?? current
+        let recentWindow = recentQualifiedSongs.filter { $0.id != seed.id }
+        let replaceable = replacingRecommendations ? recommendedEntryIDs : []
+        let excludedIDs = Set(queue.suffix(80).map(\.id)).union(heartbeatRecentIDs)
         heartbeatReplenishTask = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
             let additions = await provider(seed, recentWindow, excludedIDs)
@@ -828,13 +873,38 @@ final class PlayerStore {
                 guard let idx = self.queueIndex else { return [] }
                 return Set(self.queue.dropFirst(idx).map(\.id))
             }()
-            let filtered = additions.filter { !existingUpcomingIDs.contains($0.id) }
-            let toEnqueue = filtered.isEmpty ? additions : filtered
-            self.heartbeatRecentIDs.append(contentsOf: toEnqueue.map(\.id))
-            if self.heartbeatRecentIDs.count > 48 {
-                self.heartbeatRecentIDs = Array(self.heartbeatRecentIDs.suffix(48))
+            var seen = existingUpcomingIDs
+            let filtered = additions.filter { seen.insert($0.id).inserted }
+            if replacingRecommendations && filtered.isEmpty {
+                self.heartbeatStatusMessage = "没有新的推荐，已保留原队列"
+                if shouldAdvance { self.pause() }
+                return
             }
-            self.enqueue(toEnqueue, afterCurrent: false)
+            // A tiny library can return only songs already waiting. Do not
+            // duplicate them or the current song; retry as the queue advances.
+            guard !filtered.isEmpty else {
+                self.heartbeatStatusMessage = "暂无其他可推荐的歌曲"
+                if shouldAdvance { self.pause() }
+                return
+            }
+            let toEnqueue = filtered
+            // Commit only after a usable result. Keep manual entries, moved rows and
+            // songs already reached while waiting for the provider.
+            if replacingRecommendations, let index = self.queueIndex {
+                let removed = replaceable.intersection(self.recommendedEntryIDs)
+                    .intersection(self.queueEntryIDs.dropFirst(index + 1))
+                for i in self.queueEntryIDs.indices.reversed() where removed.contains(self.queueEntryIDs[i]) {
+                    self.queueEntryIDs.remove(at: i)
+                    self.queue.remove(at: i)
+                }
+                self.recommendedEntryIDs.subtract(removed)
+                self.originalQueueEntries.removeAll { removed.contains($0.entryID) }
+            }
+            self.heartbeatRecentIDs.append(contentsOf: toEnqueue.map(\.id))
+            if self.heartbeatRecentIDs.count > 80 {
+                self.heartbeatRecentIDs = Array(self.heartbeatRecentIDs.suffix(80))
+            }
+            self.enqueue(toEnqueue, afterCurrent: false, recommended: true)
             self.heartbeatStatusMessage = "心动模式已续播 \(toEnqueue.count) 首歌曲"
             self.updateRemoteCommandAvailability()
 
@@ -849,27 +919,15 @@ final class PlayerStore {
 
     /// Replaces upcoming tracks with a fresh Heartbeat Mode batch while keeping the current song playing.
     func refreshHeartbeatUpcoming() {
-        guard isHeartbeatModeEnabled, let currentIndex = queueIndex else { return }
+        guard isHeartbeatModeEnabled, queueIndex != nil else { return }
+        playbackIntentRevision &+= 1
         heartbeatReplenishTask?.cancel()
         heartbeatReplenishTask = nil
         isHeartbeatReplenishing = false
         pendingHeartbeatAdvance = nil
         heartbeatPausedAfterClear = false
 
-        if canClearUpcomingQueue {
-            ensureQueueEntryIDsAligned()
-            let removedEntryIDs = Set(queueEntryIDs.dropFirst(currentIndex + 1))
-            queue = Array(queue.prefix(currentIndex + 1))
-            queueEntryIDs = Array(queueEntryIDs.prefix(currentIndex + 1))
-            if !originalQueueEntries.isEmpty {
-                originalQueueEntries.removeAll { removedEntryIDs.contains($0.entryID) }
-            }
-            markQueueSnapshotDirty()
-            persistPlaybackState(force: true)
-            syncPreloadedNextItem()
-            updateRemoteCommandAvailability()
-        }
-        requestHeartbeatReplenishNow(advanceWhenReady: false)
+        requestHeartbeatReplenishNow(replacingRecommendations: true)
     }
 
     private func checkHeartbeatReplenishIfNeeded() {
@@ -951,13 +1009,15 @@ final class PlayerStore {
         }
         let crossfadeEnabled = (crossfadePolicyProvider?().option ?? .off) != .off
         if isPlaying, !isDemoPlayback, crossfadeEnabled {
+            let standby = takePreparedPlayer(for: queue[nextIndex])
             let outgoing = detachCurrentPlayerForFade()
             self.queueIndex = nextIndex
             loadCurrentSong(
                 queue[nextIndex],
                 autoplay: true,
                 outgoingPlayer: outgoing,
-                fadeDuration: outgoing != nil ? 0.22 : 0
+                fadeDuration: outgoing != nil ? 0.22 : 0,
+                preparedPlayer: standby
             )
             return
         }
@@ -974,6 +1034,14 @@ final class PlayerStore {
         }
         self.queueIndex = nextIndex
         loadCurrentSong(queue[nextIndex], autoplay: true)
+    }
+
+    func removeAutomaticUpcoming(songID: String) {
+        guard let index = queueIndex else { return }
+        let matches = queue.indices.filter {
+            $0 > index && queue[$0].id == songID && recommendedEntryIDs.contains(queueEntryIDs[$0])
+        }
+        if !matches.isEmpty { removeQueueItems(at: IndexSet(matches)) }
     }
 
     func removeQueueItems(at offsets: IndexSet) {
@@ -997,6 +1065,7 @@ final class PlayerStore {
         let removedBeforeCurrent = validOffsets.filter {
             $0 < currentIndex
         }.count
+        recommendedEntryIDs.subtract(removedEntryIDs)
         queueIndex = currentIndex - removedBeforeCurrent
         markQueueSnapshotDirty()
         persistPlaybackState(force: true)
@@ -1017,6 +1086,7 @@ final class PlayerStore {
         ensureQueueEntryIDsAligned()
         let item = queue.remove(at: source)
         let entryID = queueEntryIDs.remove(at: source)
+        recommendedEntryIDs.remove(entryID)
         var insertionIndex = destination
         if source < destination {
             insertionIndex -= 1
@@ -1052,6 +1122,7 @@ final class PlayerStore {
             return
         }
         // Respect explicit clear: cancel any pending auto-refill and pause Heartbeat until resumed.
+        playbackIntentRevision &+= 1
         heartbeatReplenishTask?.cancel()
         heartbeatReplenishTask = nil
         isHeartbeatReplenishing = false
@@ -1063,6 +1134,7 @@ final class PlayerStore {
 
         ensureQueueEntryIDsAligned()
         let removedEntryIDs = Set(queueEntryIDs.dropFirst(currentIndex + 1))
+        recommendedEntryIDs.subtract(removedEntryIDs)
         queue = Array(queue.prefix(currentIndex + 1))
         queueEntryIDs = Array(queueEntryIDs.prefix(currentIndex + 1))
         if !originalQueueEntries.isEmpty {
@@ -1212,6 +1284,10 @@ final class PlayerStore {
         currentSong = nil
         queue = []
         queueEntryIDs = []
+        recommendedEntryIDs.removeAll()
+        recentQualifiedSongs.removeAll()
+        heartbeatPausedAfterClear = false
+        currentSourceContext = .unknown
         originalQueueEntries = []
         queueIndex = nil
         isQueueSnapshotDirty = false
@@ -1560,53 +1636,48 @@ final class PlayerStore {
         recordQualifiedPlayIfNeeded()
         persistPlaybackState()
         updateNowPlayingInfo()
-        triggerCrossfadeIfNeeded(at: next)
+        triggerCrossfadeIfNeeded()
     }
 
-    private func triggerCrossfadeIfNeeded(at currentSeconds: TimeInterval) {
-        guard isPlaying,
-              !isDemoPlayback,
-              !isRestoringPlayback,
-              !hasTriggeredCrossfadeForCurrentTrack,
-              let currentSong,
-              let queueIndex,
-              duration > 0 else {
-            return
-        }
-        let nextIndex: Int? = {
-            if queue.indices.contains(queueIndex + 1) {
-                return queueIndex + 1
-            }
-            if repeatMode == .all, queue.count > 1 {
-                return 0
-            }
-            return nil
-        }()
-        guard let nextIndex, nextIndex != queueIndex else { return }
-        let upcoming = queue[nextIndex]
-        let crossfadeConfig = crossfadePolicyProvider?() ?? (.off, true)
-        let fadeDuration = CrossfadePolicy.effectiveDuration(
-            option: crossfadeConfig.option,
-            current: currentSong,
-            next: upcoming,
-            repeatMode: repeatMode,
+    private func configuredFade(from current: NowPlayingSong, to next: NowPlayingSong) -> TimeInterval {
+        let config = crossfadePolicyProvider?() ?? (.off, true)
+        return CrossfadePolicy.effectiveDuration(
+            option: config.option, current: current, next: next, repeatMode: repeatMode,
             isSleepTimerEndOfTrack: isEndOfTrackSleepTimerActive?() == true,
-            skipSameAlbum: crossfadeConfig.skipSameAlbum
+            skipSameAlbum: config.skipSameAlbum
         )
+    }
+
+    private func triggerCrossfadeIfNeeded() {
+        guard isPlaying, !isDemoPlayback, !isRestoringPlayback, pendingSeekTarget == nil,
+              !hasTriggeredCrossfadeForCurrentTrack, !hasCompletedCurrentPlay,
+              let player, player.timeControlStatus == .playing, player.rate > 0,
+              let item = player.currentItem, item === observedItem,
+              let currentSong, let upcoming = nextSong,
+              let nextIndex = nextQueueIndexMatching(songID: upcoming.id) else { return }
+        let fadeDuration = configuredFade(from: currentSong, to: upcoming)
         guard fadeDuration > 0 else { return }
-        let remaining = duration - currentSeconds
-        guard remaining <= fadeDuration, remaining > 0.5 else { return }
+        let end = item.duration.seconds
+        let position = item.currentTime().seconds
+        let remaining = end - position
+        // A late callback or a cold next track must fall through to ordinary end-of-item.
+        guard end.isFinite, position.isFinite, remaining <= fadeDuration, remaining > 0.5,
+              let incoming = takePreparedPlayer(for: upcoming) else { return }
 
         hasTriggeredCrossfadeForCurrentTrack = true
         hasCompletedCurrentPlay = true
         if hasQualifiedCurrentPlay { emitPlaybackEvent(.completed) }
         emitListeningSessionIfNeeded(wasSkipped: false, wasCompleted: true)
 
-        let actualFade = max(min(remaining, fadeDuration), 0.6)
+        let actualFade = remaining
+        let transitionID = UUID().uuidString
         PlaybackDiagnosticsLog.shared.record(
             category: "Crossfade",
             event: "start",
             fields: [
+                "transitionID": transitionID,
+                "outgoingTime": PlaybackDiagnosticsLog.fmtSeconds(position),
+                "outgoingDuration": PlaybackDiagnosticsLog.fmtSeconds(end),
                 "fromSongID": currentSong.id,
                 "toSongID": upcoming.id,
                 "fadeSeconds": PlaybackDiagnosticsLog.fmtSeconds(actualFade),
@@ -1624,12 +1695,15 @@ final class PlayerStore {
             upcoming,
             autoplay: true,
             outgoingPlayer: outgoing,
-            fadeDuration: actualFade
+            fadeDuration: actualFade,
+            preparedPlayer: incoming,
+            transitionID: transitionID
         )
     }
 
     private func detachCurrentPlayerForFade() -> AVQueuePlayer? {
         guard let existing = player else { return nil }
+        existing.actionAtItemEnd = .pause
         if let timeObserver {
             existing.removeTimeObserver(timeObserver)
         }
@@ -1642,9 +1716,7 @@ final class PlayerStore {
         for trailing in existing.items().dropFirst() {
             existing.remove(trailing)
         }
-        existing.actionAtItemEnd = .pause
-        preloadedNextItem = nil
-        preloadedNextSongID = nil
+        clearPreload()
         player = nil
         return existing
     }
@@ -1662,15 +1734,12 @@ final class PlayerStore {
                     preferredTimescale: 600
                 ),
                 queue: .main
-            ) { [weak self] time in
-                let seconds = time.seconds
-                guard seconds.isFinite else { return }
+            ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self,
-                          self.playerInstanceGeneration == instanceGeneration else {
-                        return
-                    }
-                    self.recordPlaybackProgress(seconds)
+                    // A queued tick can outlive its item after gapless advancement.
+                    guard let self, self.playerInstanceGeneration == instanceGeneration,
+                          let item = self.player?.currentItem, item === self.observedItem else { return }
+                    self.recordPlaybackProgress(item.currentTime().seconds)
                 }
             }
         }
@@ -1738,7 +1807,7 @@ final class PlayerStore {
     }
 
     private func nextQueueIndexMatching(songID: String) -> Int? {
-        guard let queueIndex, !queue.isEmpty else { return nil }
+        guard let queueIndex, !queue.isEmpty, !heartbeatPausedAfterClear else { return nil }
         if queue.indices.contains(queueIndex + 1), queue[queueIndex + 1].id == songID {
             return queueIndex + 1
         }
@@ -1753,6 +1822,7 @@ final class PlayerStore {
         generation: Int
     ) {
         clearItemObservers()
+        observedItem = item
         playbackEndObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: item,
@@ -1835,6 +1905,7 @@ final class PlayerStore {
     }
 
     private func clearItemObservers() {
+        observedItem = nil
         if let playbackEndObserver {
             NotificationCenter.default.removeObserver(playbackEndObserver)
         }
@@ -1849,47 +1920,63 @@ final class PlayerStore {
         itemDurationObservation = nil
     }
 
-    /// Prebuffers the upcoming song inside `AVQueuePlayer` once the current track is ready
-    /// so natural track transitions are gapless and manual skips start immediately.
+    private func clearPreload() {
+        preparingFadeCache?.cancel()
+        preparingFadeCache = nil
+        preparedFadePlayer?.pause()
+        preparedFadePlayer?.removeAllItems()
+        preparedFadePlayer = nil
+        preloadedNextItem = nil
+        preloadedNextSongID = nil
+    }
+
+    private func stageFade(url: URL) {
+        let item = Self.makePlayerItem(url: url)
+        item.preferredForwardBufferDuration = 5
+        let standby = AVQueuePlayer(items: [item])
+        standby.actionAtItemEnd = .pause
+        standby.volume = 0
+        preparedFadePlayer = standby
+    }
+
+    private func takePreparedPlayer(for song: NowPlayingSong) -> AVQueuePlayer? {
+        guard preloadedNextSongID == song.id, let standby = preparedFadePlayer,
+              let item = standby.currentItem, item.status == .readyToPlay,
+              let url = (item.asset as? AVURLAsset)?.url else { return nil }
+        let policy = currentStreamingPolicy()
+        let cached = Self.isStreamingFLAC(song) && !(policy.isCellular && policy.quality.isTranscoded)
+            ? LosslessFLACCache.shared.cachedALACURL(for: song.id) : nil
+        guard url == (cached ?? resolvedPlaybackURL(for: song, policy: policy)) else { return nil }
+        preparedFadePlayer = nil
+        return standby
+    }
+
+    /// Either queue an item for gapless advancement or prepare a separate, paused
+    /// player for overlap. Never let both paths own the same transition.
     private func syncPreloadedNextItem() {
-        guard !isDemoPlayback,
-              !isRestoringPlayback,
-              let player,
-              let currentItem = player.currentItem,
-              currentItem.status == .readyToPlay else {
-            return
+        guard !isDemoPlayback, !isRestoringPlayback, let currentSong, let player,
+              let currentItem = player.currentItem, currentItem === observedItem,
+              currentItem.status == .readyToPlay else { return }
+
+        let desiredNext = nextSong.flatMap { candidate in
+            candidate.id != currentSong.id && candidate.streamURL.scheme != "navi-demo"
+                && isEndOfTrackSleepTimerActive?() != true ? candidate : nil
+        }
+        let usesFade = desiredNext.map { configuredFade(from: currentSong, to: $0) > 0 } ?? false
+        if let desiredNext, preloadedNextSongID == desiredNext.id {
+            if usesFade, preparedFadePlayer != nil || preparingFadeCache != nil { return }
+            if !usesFade, let existing = preloadedNextItem, player.items().contains(existing) {
+                player.actionAtItemEnd = .advance
+                return
+            }
         }
 
-        let desiredNext: NowPlayingSong? = {
-            if isEndOfTrackSleepTimerActive?() == true {
-                return nil
-            }
-            guard let candidate = nextSong,
-                  candidate.id != currentSong?.id,
-                  candidate.streamURL.scheme != "navi-demo" else {
-                return nil
-            }
-            return candidate
-        }()
-
-        if let desiredNext,
-           preloadedNextSongID == desiredNext.id,
-           let existing = preloadedNextItem,
-           player.items().contains(existing) {
-            player.actionAtItemEnd = .advance
-            return
-        }
-
+        player.actionAtItemEnd = .pause
         for trailingItem in player.items().dropFirst() {
             player.remove(trailingItem)
         }
-        preloadedNextItem = nil
-        preloadedNextSongID = nil
-
-        guard let desiredNext else {
-            player.actionAtItemEnd = .pause
-            return
-        }
+        clearPreload()
+        guard let desiredNext else { return }
         let policy = currentStreamingPolicy()
         let nextURL: URL
         if !(policy.isCellular && policy.quality.isTranscoded),
@@ -1899,11 +1986,27 @@ final class PlayerStore {
         } else {
             nextURL = resolvedPlaybackURL(for: desiredNext, policy: policy)
             if shouldPrefetchFLAC(for: desiredNext, policy: policy) {
-                LosslessFLACCache.shared.prepareLosslessFile(
+                let job = LosslessFLACCache.shared.prepareLosslessFile(
                     songID: desiredNext.id,
                     streamURL: desiredNext.streamURL
                 )
+                if usesFade {
+                    preloadedNextSongID = desiredNext.id
+                    preparingFadeCache = Task { @MainActor [weak self] in
+                        let local = await job.value
+                        guard !Task.isCancelled, let self,
+                              self.preloadedNextSongID == desiredNext.id else { return }
+                        self.preparingFadeCache = nil
+                        self.stageFade(url: local ?? nextURL)
+                    }
+                    return
+                }
             }
+        }
+        if usesFade {
+            preloadedNextSongID = desiredNext.id
+            stageFade(url: nextURL)
+            return
         }
         let nextItem = Self.makePlayerItem(url: nextURL)
         nextItem.preferredForwardBufferDuration = 5
@@ -1932,8 +2035,7 @@ final class PlayerStore {
         playbackGeneration &+= 1
         let generation = playbackGeneration
 
-        preloadedNextItem = nil
-        preloadedNextSongID = nil
+        clearPreload()
         queueIndex = index
         currentSong = song
         currentSessionStartedAt = Date()
@@ -2090,7 +2192,20 @@ final class PlayerStore {
         }
 
         hasQualifiedCurrentPlay = true
+        if let song = currentSong {
+            recentQualifiedSongs.append(song)
+            if recentQualifiedSongs.count > 12 { recentQualifiedSongs.removeFirst() }
+        }
         emitPlaybackEvent(.qualified)
+    }
+
+    var recommendationAttribution: [String: String]? {
+        guard let index = queueIndex, queueEntryIDs.indices.contains(index) else { return nil }
+        let entry = queueEntryIDs[index]
+        guard recommendedEntryIDs.contains(entry) || currentSourceContext == .homeRecommend else { return nil }
+        return ["entryID": entry.uuidString, "source": currentSourceContext.rawValue,
+                "automatic": "\(recommendedEntryIDs.contains(entry))",
+                "position": "\(index)", "playedSeconds": "\(Int(accumulatedPlaybackTime))"]
     }
 
     private func emitPlaybackEvent(_ kind: PlaybackEventKind) {
@@ -2098,14 +2213,16 @@ final class PlayerStore {
         let event = PlaybackHistoryEvent(
             song: currentSong,
             playedAt: Date(),
-            kind: kind
+            kind: kind,
+            listenedSeconds: accumulatedPlaybackTime,
+            isAutomaticRecommendation: currentEntryWasRecommended
         )
         qualifiedPlayEvent = event
         onPlaybackEvent?(event)
     }
 
     private func recordSkipIfNeeded() {
-        guard currentSong != nil, accumulatedPlaybackTime >= 3,
+        guard failedItemGeneration != playbackGeneration, currentSong != nil, accumulatedPlaybackTime >= 3,
               !hasCompletedCurrentPlay else { return }
         emitPlaybackEvent(.skipped)
     }
@@ -2127,7 +2244,7 @@ final class PlayerStore {
         if hasQualifiedCurrentPlay { emitPlaybackEvent(.completed) }
         emitListeningSessionIfNeeded(wasSkipped: false, wasCompleted: true)
 
-        if shouldPauseOnTrackEnd?() == true {
+        if shouldPauseOnTrackEnd?() == true || heartbeatPausedAfterClear {
             pause()
             return
         }
@@ -2144,9 +2261,9 @@ final class PlayerStore {
         let nextIndex: Int
         if queue.indices.contains(queueIndex + 1) {
             nextIndex = queueIndex + 1
-        } else if repeatMode == .all, !heartbeatPausedAfterClear {
+        } else if repeatMode == .all {
             nextIndex = 0
-        } else if isHeartbeatModeEnabled, !heartbeatPausedAfterClear, onHeartbeatReplenishNeeded != nil {
+        } else if isHeartbeatModeEnabled, onHeartbeatReplenishNeeded != nil {
             persistPlaybackState(force: true)
             requestHeartbeatReplenishNow(advanceWhenReady: true)
             return
@@ -2173,8 +2290,9 @@ final class PlayerStore {
                 return
             }
         }
+        let standby = takePreparedPlayer(for: queue[nextIndex])
         self.queueIndex = nextIndex
-        loadCurrentSong(queue[nextIndex], autoplay: true)
+        loadCurrentSong(queue[nextIndex], autoplay: true, preparedPlayer: standby)
     }
 
     private func replayCurrentSong() {
@@ -2244,8 +2362,7 @@ final class PlayerStore {
         demoProgressTask?.cancel()
         demoProgressTask = nil
         isDemoPlayback = false
-        preloadedNextItem = nil
-        preloadedNextSongID = nil
+        clearPreload()
         player?.pause()
         if let timeObserver, let player {
             player.removeTimeObserver(timeObserver)

@@ -9,6 +9,7 @@ import Observation
 final class NetworkPathMonitor {
     static let shared = NetworkPathMonitor()
 
+    private(set) var isWiFi = false
     private(set) var isCellular = false
     private(set) var isReachable = true
 
@@ -27,8 +28,10 @@ final class NetworkPathMonitor {
                 let cellular = path.usesInterfaceType(.cellular)
                     && !path.usesInterfaceType(.wifi)
                     && !path.usesInterfaceType(.wiredEthernet)
+                let wifi = path.usesInterfaceType(.wifi)
                 let reachable = path.status == .satisfied
                 Task { @MainActor [weak self] in
+                    self?.isWiFi = wifi && reachable
                     self?.applyPathState(isCellular: cellular, isReachable: reachable)
                 }
             }
