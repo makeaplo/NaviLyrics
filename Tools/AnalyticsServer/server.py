@@ -12,20 +12,23 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 import sqlite3
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 HOST = os.environ.get("NAVILYRICS_HOST", "0.0.0.0")
 PORT = int(os.environ.get("NAVILYRICS_PORT", "8787"))
 DATA_DIR = Path(os.environ.get("NAVILYRICS_DATA_DIR", "/data"))
 INGEST_TOKEN = os.environ.get("NAVILYRICS_INGEST_TOKEN", "").strip()
 MAX_BODY_BYTES = int(os.environ.get("NAVILYRICS_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
-SERVER_VERSION = "0.7.1"
+SERVER_VERSION = "0.7.4"
 SCHEMA_MIGRATION = 3
-CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07"]
+CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07", "dashboard_v1"]
+DASHBOARD_HTML_PATH = Path(__file__).resolve().with_name("dashboard.html")
 
 DB_LOCK = threading.Lock()
 
@@ -561,6 +564,688 @@ def resolve_track_issues(issue_ids: list[str], status: str = "resolved", note: s
     return {"status": "ok", "updated": updated, "newStatus": clean_status}
 
 
+_ARTIST_SPLIT_RE = re.compile(
+    r"\s*(?:feat\.|ft\.|featuring|with|/|∕|、|，|,|&|;|；|\bx\b|×)\s*",
+    re.IGNORECASE,
+)
+
+
+def _artist_tokens(artist: str) -> set[str]:
+    cleaned = (artist or "").strip().lower()
+    if not cleaned:
+        return set()
+    tokens: set[str] = set()
+    for part in _ARTIST_SPLIT_RE.split(cleaned):
+        token = part.strip(" ()（）[]")
+        if token:
+            tokens.add(token)
+    return tokens
+
+
+def _artists_overlap(lhs: str, rhs: str) -> bool:
+    left = _artist_tokens(lhs)
+    right = _artist_tokens(rhs)
+    return bool(left and right and (left & right))
+
+
+def _is_early_skip(was_skipped: int, played_seconds: float, duration_seconds: float) -> bool:
+    if not was_skipped:
+        return False
+    if played_seconds < 3.0 or played_seconds >= 15.0:
+        return False
+    if duration_seconds > 0 and played_seconds >= duration_seconds * 0.5:
+        return False
+    return True
+
+
+def _cutoff_iso(days_param: str) -> str | None:
+    if days_param in ("", "all"):
+        return None
+    try:
+        days = int(days_param)
+        if days <= 0:
+            return None
+    except ValueError:
+        return None
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
+    return cutoff.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def build_dashboard(days_param: str = "all", build_param: str = "all") -> dict[str, Any]:
+    cutoff = _cutoff_iso(days_param)
+    build_filter = build_param.strip() if build_param and build_param.strip() != "all" else None
+
+    def _where(ts_col: str, batch_alias: str = "b") -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if cutoff is not None:
+            clauses.append(f"{ts_col} >= ?")
+            params.append(cutoff)
+        if build_filter is not None:
+            clauses.append(f"{batch_alias}.build_number = ?")
+            params.append(build_filter)
+        return (" WHERE " + " AND ".join(clauses)) if clauses else "", params
+
+    with DB_LOCK:
+        cur = DB_CONN.cursor()
+
+        # Available builds (unfiltered so selector always shows all known builds)
+        build_rows = cur.execute(
+            """
+            SELECT b.app_version, b.build_number, COUNT(DISTINCT b.batch_id),
+                   COALESCE(SUM(b.session_count), 0), COALESCE(SUM(b.ui_event_count), 0),
+                   MAX(b.received_at)
+            FROM batches b
+            GROUP BY b.app_version, b.build_number
+            ORDER BY CAST(b.build_number AS INTEGER) DESC, b.app_version DESC
+            """
+        ).fetchall()
+        available_builds = [
+            {
+                "appVersion": r[0] or "?",
+                "buildNumber": r[1] or "?",
+                "batches": r[2],
+                "sessions": r[3],
+                "uiEvents": r[4],
+                "lastSeen": r[5],
+            }
+            for r in build_rows
+        ]
+
+        # Batches count in current filter
+        b_where, b_params = _where("b.received_at", "b")
+        batches_count = cur.execute(
+            f"SELECT COUNT(*) FROM batches b{b_where}", b_params
+        ).fetchone()[0]
+
+        # Listening sessions in current filter
+        s_where, s_params = _where("s.started_at", "b")
+        session_rows = cur.execute(
+            f"""
+            SELECT s.id, s.started_at, s.ended_at, s.song_id, s.title, s.artist, s.album,
+                   s.duration_seconds, s.played_seconds, s.completion_ratio,
+                   s.hour_of_day, s.day_of_week, s.is_weekend, s.source_context,
+                   s.was_skipped, s.was_completed, s.network_type, s.crossfade_used,
+                   s.bpm, s.bit_rate, s.suffix, s.genre, s.seek_count, s.pause_count,
+                   s.is_heartbeat_mode, b.app_version, b.build_number
+            FROM listening_sessions s
+            LEFT JOIN batches b ON b.batch_id = s.batch_id
+            {s_where}
+            ORDER BY s.started_at DESC
+            """,
+            s_params,
+        ).fetchall()
+
+        # Song lookup map for enriching UI feedback events
+        song_meta_map: dict[str, dict[str, str]] = {}
+        for row in cur.execute(
+            "SELECT song_id, title, artist, album FROM listening_sessions ORDER BY started_at DESC"
+        ).fetchall():
+            if row[0] and row[0] not in song_meta_map:
+                song_meta_map[row[0]] = {"title": row[1], "artist": row[2], "album": row[3]}
+
+        # UI events in current filter
+        u_where, u_params = _where("u.timestamp", "b")
+        ui_rows = cur.execute(
+            f"""
+            SELECT u.id, u.timestamp, u.name, u.screen, u.properties_json,
+                   b.app_version, b.build_number
+            FROM ui_events u
+            LEFT JOIN batches b ON b.batch_id = u.batch_id
+            {u_where}
+            ORDER BY u.timestamp DESC
+            """,
+            u_params,
+        ).fetchall()
+
+        # Diagnostic logs in current filter
+        d_where, d_params = _where("d.timestamp", "b")
+        diag_rows = cur.execute(
+            f"""
+            SELECT d.timestamp, d.category, d.event, d.fields_json,
+                   b.app_version, b.build_number
+            FROM diagnostic_logs d
+            LEFT JOIN batches b ON b.batch_id = d.batch_id
+            {d_where}
+            ORDER BY d.row_id DESC
+            """,
+            d_params,
+        ).fetchall()
+
+        open_issues_count = cur.execute(
+            "SELECT COUNT(*) FROM track_issues WHERE status = 'open'"
+        ).fetchone()[0]
+
+    # --- Aggregate Sessions ---
+    total_sessions = len(session_rows)
+    completed_sessions = 0
+    skipped_sessions = 0
+    early_skip_sessions = 0
+    total_played_sec = 0.0
+    heartbeat_sessions = 0
+    unique_songs: set[str] = set()
+    unique_artists: set[str] = set()
+    min_started: str | None = None
+    max_started: str | None = None
+
+    hourly_map = {
+        h: {"hour": h, "total": 0, "weekday": 0, "weekend": 0, "seconds": 0.0}
+        for h in range(24)
+    }
+    artist_agg: dict[str, dict[str, Any]] = {}
+    song_agg: dict[str, dict[str, Any]] = {}
+    source_agg: dict[str, dict[str, Any]] = {}
+    format_agg: dict[str, dict[str, Any]] = {}
+    genre_agg: dict[str, dict[str, Any]] = {}
+    network_agg: dict[str, int] = {}
+    build_sessions_map: dict[tuple[str, str], list[tuple[Any, ...]]] = {}
+
+    for r in session_rows:
+        (
+            _sid, started_at, _ended_at, song_id, title, artist, album,
+            dur, played, comp_ratio, hour, _dow, is_weekend, source_ctx,
+            was_skipped, was_completed, net_type, crossfade_used,
+            bpm, _bit_rate, suffix, genre, _seek_cnt, _pause_cnt,
+            is_hb, app_ver, build_no,
+        ) = r
+        dur = float(dur or 0.0)
+        played = float(played or 0.0)
+        completed = 1 if was_completed else 0
+        skipped = 1 if was_skipped else 0
+        early = 1 if _is_early_skip(skipped, played, dur) else 0
+
+        completed_sessions += completed
+        skipped_sessions += skipped
+        early_skip_sessions += early
+        total_played_sec += played
+        if is_hb:
+            heartbeat_sessions += 1
+        if song_id:
+            unique_songs.add(song_id)
+        if artist:
+            unique_artists.add(artist)
+        if started_at:
+            if min_started is None or started_at < min_started:
+                min_started = started_at
+            if max_started is None or started_at > max_started:
+                max_started = started_at
+
+        h_bucket = hourly_map.get(int(hour or 0) % 24)
+        if h_bucket is not None:
+            h_bucket["total"] += 1
+            h_bucket["seconds"] += played
+            if is_weekend:
+                h_bucket["weekend"] += 1
+            else:
+                h_bucket["weekday"] += 1
+
+        a_key = (artist or "").strip() or "未知歌手"
+        a_entry = artist_agg.setdefault(
+            a_key, {"artist": a_key, "sessions": 0, "completed": 0, "skipped": 0, "seconds": 0.0}
+        )
+        a_entry["sessions"] += 1
+        a_entry["completed"] += completed
+        a_entry["skipped"] += skipped
+        a_entry["seconds"] += played
+
+        s_key = song_id or f"{title}::{artist}"
+        s_entry = song_agg.setdefault(
+            s_key,
+            {
+                "songID": song_id,
+                "title": title or "未知曲目",
+                "artist": artist or "未知歌手",
+                "album": album or "",
+                "suffix": (suffix or "").lower(),
+                "sessions": 0,
+                "completed": 0,
+                "skipped": 0,
+                "seconds": 0.0,
+            },
+        )
+        s_entry["sessions"] += 1
+        s_entry["completed"] += completed
+        s_entry["skipped"] += skipped
+        s_entry["seconds"] += played
+
+        src_key = (source_ctx or "unknown").strip() or "unknown"
+        src_entry = source_agg.setdefault(
+            src_key, {"source": src_key, "sessions": 0, "completed": 0, "skipped": 0, "seconds": 0.0}
+        )
+        src_entry["sessions"] += 1
+        src_entry["completed"] += completed
+        src_entry["skipped"] += skipped
+        src_entry["seconds"] += played
+
+        fmt_key = (suffix or "unknown").strip().lower() or "unknown"
+        fmt_entry = format_agg.setdefault(fmt_key, {"format": fmt_key, "sessions": 0, "seconds": 0.0})
+        fmt_entry["sessions"] += 1
+        fmt_entry["seconds"] += played
+
+        gen_key = (genre or "").strip() or "未标注"
+        gen_entry = genre_agg.setdefault(gen_key, {"genre": gen_key, "sessions": 0, "seconds": 0.0})
+        gen_entry["sessions"] += 1
+        gen_entry["seconds"] += played
+
+        net_key = (net_type or "unknown").strip().lower() or "unknown"
+        network_agg[net_key] = network_agg.get(net_key, 0) + 1
+
+        b_key = (str(app_ver or "?"), str(build_no or "?"))
+        build_sessions_map.setdefault(b_key, []).append(r)
+
+    hourly = [
+        {
+            "hour": v["hour"],
+            "total": v["total"],
+            "weekday": v["weekday"],
+            "weekend": v["weekend"],
+            "minutes": round(v["seconds"] / 60.0, 1),
+        }
+        for _, v in sorted(hourly_map.items())
+    ]
+
+    top_artists = sorted(
+        (
+            {
+                "artist": v["artist"],
+                "sessions": v["sessions"],
+                "completed": v["completed"],
+                "skipped": v["skipped"],
+                "minutes": round(v["seconds"] / 60.0, 1),
+                "completionRate": round(v["completed"] / v["sessions"], 3) if v["sessions"] else 0.0,
+            }
+            for v in artist_agg.values()
+        ),
+        key=lambda x: (-x["minutes"], -x["sessions"], x["artist"]),
+    )[:12]
+
+    top_songs = sorted(
+        (
+            {
+                "songID": v["songID"],
+                "title": v["title"],
+                "artist": v["artist"],
+                "album": v["album"],
+                "suffix": v["suffix"],
+                "sessions": v["sessions"],
+                "completed": v["completed"],
+                "skipped": v["skipped"],
+                "minutes": round(v["seconds"] / 60.0, 1),
+            }
+            for v in song_agg.values()
+        ),
+        key=lambda x: (-x["sessions"], -x["minutes"], x["title"]),
+    )[:12]
+
+    sources = sorted(
+        (
+            {
+                "source": v["source"],
+                "sessions": v["sessions"],
+                "completed": v["completed"],
+                "skipped": v["skipped"],
+                "minutes": round(v["seconds"] / 60.0, 1),
+            }
+            for v in source_agg.values()
+        ),
+        key=lambda x: (-x["sessions"], x["source"]),
+    )
+
+    formats = sorted(
+        (
+            {"format": v["format"], "sessions": v["sessions"], "minutes": round(v["seconds"] / 60.0, 1)}
+            for v in format_agg.values()
+        ),
+        key=lambda x: (-x["sessions"], x["format"]),
+    )
+
+    genres = sorted(
+        (
+            {"genre": v["genre"], "sessions": v["sessions"], "minutes": round(v["seconds"] / 60.0, 1)}
+            for v in genre_agg.values()
+        ),
+        key=lambda x: (-x["sessions"], x["genre"]),
+    )[:10]
+
+    recent_sessions = [
+        {
+            "startedAt": r[1],
+            "songID": r[3],
+            "title": r[4],
+            "artist": r[5],
+            "album": r[6],
+            "durationSeconds": round(float(r[7] or 0.0), 1),
+            "playedSeconds": round(float(r[8] or 0.0), 1),
+            "completionRatio": round(float(r[9] or 0.0), 3),
+            "sourceContext": r[13],
+            "wasSkipped": bool(r[14]),
+            "wasCompleted": bool(r[15]),
+            "earlySkip": _is_early_skip(1 if r[14] else 0, float(r[8] or 0.0), float(r[7] or 0.0)),
+            "networkType": r[16],
+            "crossfadeUsed": bool(r[17]),
+            "bpm": r[18],
+            "suffix": (r[20] or "").lower() or None,
+            "genre": r[21],
+            "isHeartbeatMode": bool(r[24]),
+            "appVersion": r[25] or "?",
+            "buildNumber": r[26] or "?",
+        }
+        for r in session_rows[:40]
+    ]
+
+    # --- Per-Build Recommendation Quality (including adjacent same-artist rate) ---
+    by_build: list[dict[str, Any]] = []
+    for (app_ver, build_no), rows in sorted(
+        build_sessions_map.items(),
+        key=lambda item: (int(item[0][1]) if item[0][1].isdigit() else -1, item[0][0]),
+        reverse=True,
+    ):
+        chron = list(reversed(rows))  # oldest -> newest
+        hb_rows = [x for x in chron if x[24] or x[13] == "heartbeat_mode"]
+        comp = sum(1 for x in rows if x[15])
+        skip = sum(1 for x in rows if x[14])
+        early = sum(1 for x in rows if _is_early_skip(1 if x[14] else 0, float(x[8] or 0.0), float(x[7] or 0.0)))
+        adj_pairs = 0
+        comp_pairs = 0
+        def _iso_ts(val: str | None) -> float | None:
+            if not val:
+                return None
+            try:
+                return dt.datetime.fromisoformat(str(val).replace("Z", "+00:00")).timestamp()
+            except Exception:
+                return None
+
+        for prev_s, cur_s in zip(hb_rows, hb_rows[1:]):
+            t1 = _iso_ts(prev_s[2] or prev_s[1])
+            t2 = _iso_ts(cur_s[1])
+            if t1 is not None and t2 is not None and (t2 - t1) > 1800:
+                continue
+            if prev_s[5] and cur_s[5]:
+                comp_pairs += 1
+                if _artists_overlap(str(prev_s[5]), str(cur_s[5])):
+                    adj_pairs += 1
+        by_build.append(
+            {
+                "appVersion": app_ver,
+                "buildNumber": build_no,
+                "sessions": len(rows),
+                "heartbeatSessions": len(hb_rows),
+                "completed": comp,
+                "skipped": skip,
+                "earlySkipped": early,
+                "completionRate": round(comp / len(rows), 3) if rows else 0.0,
+                "earlySkipRate": round(early / len(rows), 3) if rows else 0.0,
+                "adjacentSameArtistPairs": adj_pairs,
+                "comparablePairs": comp_pairs,
+                "adjacentSameArtistRate": round(adj_pairs / comp_pairs, 3) if comp_pairs else None,
+            }
+        )
+
+    # --- Aggregate UI Events (Recommendation Outcomes, Feedback, Replenishes) ---
+    engine_stats: dict[str, dict[str, Any]] = {}
+    feedback_counts: dict[tuple[str, str, str], int] = {}
+    recent_feedback: list[dict[str, Any]] = []
+    replenish_history: list[dict[str, Any]] = []
+    top_ui_counts: dict[str, int] = {}
+
+    def _eng(name: str) -> dict[str, Any]:
+        key = (name or "unknown").strip() or "unknown"
+        return engine_stats.setdefault(
+            key,
+            {
+                "engine": key,
+                "impressions": 0,
+                "clicks": 0,
+                "qualified": 0,
+                "completed": 0,
+                "skipped": 0,
+                "earlySkipped": 0,
+                "replenishes": 0,
+                "favorites": 0,
+                "snoozes": 0,
+            },
+        )
+
+    for _uid, ts, name, screen, props_raw, app_ver, build_no in ui_rows:
+        top_ui_counts[name] = top_ui_counts.get(name, 0) + 1
+        try:
+            props = json.loads(props_raw or "{}")
+            if not isinstance(props, dict):
+                props = {}
+        except Exception:
+            props = {}
+
+        if name == "recommendation_impression":
+            _eng(str(props.get("engine") or "legacy"))["impressions"] += 1
+        elif name == "recommendation_click":
+            _eng(str(props.get("engine") or "legacy"))["clicks"] += 1
+        elif name == "recommendation_outcome":
+            e = _eng(str(props.get("engine") or "legacy"))
+            outcome = str(props.get("outcome") or "")
+            if outcome == "qualified":
+                e["qualified"] += 1
+            elif outcome == "completed":
+                e["completed"] += 1
+            elif outcome == "skipped":
+                e["skipped"] += 1
+                try:
+                    psec = float(props.get("playedSeconds") or 0)
+                    if 3 <= psec < 15:
+                        e["earlySkipped"] += 1
+                except Exception:
+                    pass
+        elif name in ("recommendation_feedback", "recommendation_snooze"):
+            action = "snooze_30d" if name == "recommendation_snooze" else str(props.get("action") or "unknown")
+            engine_name = str(props.get("engine") or "legacy")
+            src_name = str(props.get("source") or "unattributed")
+            auto_flag = str(props.get("automatic") or "unattributed")
+            feedback_counts[(action, src_name, auto_flag)] = feedback_counts.get((action, src_name, auto_flag), 0) + 1
+            if action == "favorite":
+                _eng(engine_name)["favorites"] += 1
+            elif action == "snooze_30d":
+                _eng(engine_name)["snoozes"] += 1
+            if len(recent_feedback) < 20:
+                sid = str(props.get("songID") or "")
+                meta = song_meta_map.get(sid, {})
+                recent_feedback.append(
+                    {
+                        "timestamp": ts,
+                        "screen": screen,
+                        "action": action,
+                        "engine": engine_name,
+                        "source": src_name,
+                        "automatic": auto_flag,
+                        "songID": sid,
+                        "title": meta.get("title") or sid,
+                        "artist": meta.get("artist") or "",
+                        "buildNumber": build_no or "?",
+                    }
+                )
+        elif name in ("heartbeat_mode_replenish", "start_heartbeat_mode"):
+            engine_name = str(props.get("engine") or "legacy")
+            if name == "heartbeat_mode_replenish":
+                _eng(engine_name)["replenishes"] += 1
+            if len(replenish_history) < 20:
+                replenish_history.append(
+                    {
+                        "timestamp": ts,
+                        "event": name,
+                        "engine": engine_name,
+                        "count": props.get("count") or props.get("initialCount"),
+                        "candidateCount": props.get("candidateCount"),
+                        "seedSongID": props.get("seedSongID"),
+                        "buildNumber": build_no or "?",
+                    }
+                )
+
+    by_engine = sorted(engine_stats.values(), key=lambda x: (-x["qualified"] - x["impressions"], x["engine"]))
+    feedback_breakdown = sorted(
+        (
+            {"action": k[0], "source": k[1], "automatic": k[2], "count": v}
+            for k, v in feedback_counts.items()
+        ),
+        key=lambda x: (-x["count"], x["action"]),
+    )
+
+    # --- Aggregate Diagnostics (Crossfade, ALAC, Lyrics, Errors) ---
+    cf_starts = 0
+    cf_finishes = 0
+    cf_reasons: dict[str, int] = {}
+    cf_recent: list[dict[str, Any]] = []
+    alac_converted = 0
+    alac_seek_wait = 0
+    alac_seek_swap = 0
+    lyrics_loaded = 0
+    lyrics_empty = 0
+    error_groups: dict[tuple[str, str, str], int] = {}
+    recent_errors: list[dict[str, Any]] = []
+
+    for ts, cat, ev, fields_raw, app_ver, build_no in diag_rows:
+        try:
+            fields = json.loads(fields_raw or "{}")
+            if not isinstance(fields, dict):
+                fields = {}
+        except Exception:
+            fields = {}
+
+        if cat == "Crossfade":
+            if ev == "start":
+                cf_starts += 1
+            elif ev == "finish":
+                cf_finishes += 1
+                reason = str(fields.get("reason") or "unknown")
+                cf_reasons[reason] = cf_reasons.get(reason, 0) + 1
+                if len(cf_recent) < 15:
+                    cf_recent.append(
+                        {
+                            "timestamp": ts,
+                            "reason": reason,
+                            "outgoingTime": fields.get("outgoingTime"),
+                            "transitionID": fields.get("transitionID"),
+                            "buildNumber": build_no or "?",
+                        }
+                    )
+        elif cat == "AudioCache":
+            if ev == "flacConvertedToALAC":
+                alac_converted += 1
+            elif ev == "awaitingLocalALACForSeek":
+                alac_seek_wait += 1
+            elif ev == "swappedToLocalALAC":
+                alac_seek_swap += 1
+        elif cat == "Lyrics":
+            if ev == "loaded":
+                lyrics_loaded += 1
+            elif ev == "empty":
+                lyrics_empty += 1
+
+        ev_lower = (ev or "").lower()
+        if "fail" in ev_lower or "error" in ev_lower or "timeout" in ev_lower:
+            msg = str(fields.get("message") or fields.get("error") or ev)
+            error_groups[(cat, ev, msg)] = error_groups.get((cat, ev, msg), 0) + 1
+            if len(recent_errors) < 25:
+                sid = str(fields.get("songID") or "")
+                meta = song_meta_map.get(sid, {})
+                recent_errors.append(
+                    {
+                        "timestamp": ts,
+                        "category": cat,
+                        "event": ev,
+                        "message": msg,
+                        "songID": sid,
+                        "title": meta.get("title") or "",
+                        "artist": meta.get("artist") or "",
+                        "fields": fields,
+                        "appVersion": app_ver or "?",
+                        "buildNumber": build_no or "?",
+                    }
+                )
+
+    lyrics_total = lyrics_loaded + lyrics_empty
+    all_issues = list_track_issues("all")["issues"]
+
+    return {
+        "status": "ok",
+        "meta": {
+            "serverVersion": SERVER_VERSION,
+            "serverTime": utc_now_iso(),
+            "authRequired": bool(INGEST_TOKEN),
+            "filters": {"days": days_param or "all", "build": build_filter or "all"},
+            "availableBuilds": available_builds,
+            "sampleNote": (
+                f"当前筛选范围内仅 {total_sessions} 条听歌会话，适合观察方向与明细，暂不做强统计推断。"
+                if total_sessions < 50
+                else None
+            ),
+        },
+        "overview": {
+            "batches": batches_count,
+            "uiEvents": len(ui_rows),
+            "diagnostics": len(diag_rows),
+            "totalSessions": total_sessions,
+            "completedSessions": completed_sessions,
+            "skippedSessions": skipped_sessions,
+            "earlySkipSessions": early_skip_sessions,
+            "completionRate": round(completed_sessions / total_sessions, 3) if total_sessions else 0.0,
+            "earlySkipRate": round(early_skip_sessions / total_sessions, 3) if total_sessions else 0.0,
+            "totalMinutes": round(total_played_sec / 60.0, 1),
+            "uniqueSongs": len(unique_songs),
+            "uniqueArtists": len(unique_artists),
+            "heartbeatSessions": heartbeat_sessions,
+            "openTrackIssues": open_issues_count,
+            "errorCount": sum(error_groups.values()),
+            "dateRange": {"min": min_started, "max": max_started},
+        },
+        "portrait": {
+            "hourly": hourly,
+            "topArtists": top_artists,
+            "topSongs": top_songs,
+            "sources": sources,
+            "formats": formats,
+            "genres": genres,
+            "recentSessions": recent_sessions,
+        },
+        "recommendations": {
+            "byEngine": by_engine,
+            "byBuild": by_build,
+            "feedbackBreakdown": feedback_breakdown,
+            "recentFeedback": recent_feedback,
+            "replenishHistory": replenish_history,
+        },
+        "health": {
+            "crossfade": {
+                "starts": cf_starts,
+                "finishes": cf_finishes,
+                "byReason": cf_reasons,
+                "recent": cf_recent,
+            },
+            "alacCache": {
+                "converted": alac_converted,
+                "seekWait": alac_seek_wait,
+                "seekSwap": alac_seek_swap,
+            },
+            "lyrics": {
+                "loaded": lyrics_loaded,
+                "empty": lyrics_empty,
+                "hitRate": round(lyrics_loaded / lyrics_total, 3) if lyrics_total else None,
+            },
+            "networks": [
+                {"network": k, "sessions": v}
+                for k, v in sorted(network_agg.items(), key=lambda x: (-x[1], x[0]))
+            ],
+            "errorGroups": [
+                {"category": k[0], "event": k[1], "message": k[2], "count": v}
+                for k, v in sorted(error_groups.items(), key=lambda x: (-x[1], x[0]))
+            ],
+            "recentErrors": recent_errors,
+            "topUIEvents": [
+                {"name": k, "count": v}
+                for k, v in sorted(top_ui_counts.items(), key=lambda x: (-x[1], x[0]))[:12]
+            ],
+        },
+        "issues": all_issues,
+    }
+
+
 class AnalyticsHandler(BaseHTTPRequestHandler):
     server_version = "NaviLyricsAnalytics/1.0"
 
@@ -572,6 +1257,15 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _send_html(self, status_code: int, html: str) -> None:
+        raw = html.encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
     def _is_authorized(self) -> bool:
         if not INGEST_TOKEN:
             return True
@@ -579,7 +1273,21 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
         return auth == f"Bearer {INGEST_TOKEN}"
 
     def do_GET(self) -> None:
-        path = self.path.split("?", 1)[0]
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path in ("/", "/dashboard"):
+            if DASHBOARD_HTML_PATH.exists():
+                self._send_html(200, DASHBOARD_HTML_PATH.read_text(encoding="utf-8"))
+            else:
+                self._send_html(
+                    404,
+                    "<!doctype html><meta charset='utf-8'><title>NaviLyrics</title>"
+                    "<p>dashboard.html 未找到，请将 dashboard.html 与 server.py 放在同一目录。</p>",
+                )
+            return
+
         if path == "/health":
             self._send_json(
                 200,
@@ -603,15 +1311,22 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             self._send_json(200, build_summary())
             return
 
+        if path == "/api/v1/dashboard":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            days_param = (qs.get("days") or ["all"])[0]
+            build_param = (qs.get("build") or ["all"])[0]
+            self._send_json(200, build_dashboard(days_param=days_param, build_param=build_param))
+            return
+
         if path == "/api/v1/issues":
             if not self._is_authorized():
                 self._send_json(401, {"status": "error", "message": "Unauthorized"})
                 return
-            status_filter = "open"
-            if "status=all" in self.path:
-                status_filter = "all"
-            elif "status=resolved" in self.path:
-                status_filter = "resolved"
+            status_filter = (qs.get("status") or ["open"])[0]
+            if status_filter not in ("open", "resolved", "ignored", "all"):
+                status_filter = "open"
             self._send_json(200, list_track_issues(status_filter))
             return
 

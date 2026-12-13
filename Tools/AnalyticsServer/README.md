@@ -15,8 +15,13 @@
    - 首次会弹出隐藏的「自动上报与诊断」配置页（已自动根据你的 Navidrome 服务器 IP 预填 `http://<NAS_IP>:8787`），点 **「测试连接」** 验证通过后即自动开启后台上报并立即上报一次。
    - 后续再连点 5 次版本号，会直接触发一次立即上报（埋点 + 异常日志）并弹出状态管理页。
 
-## 3. 查看收集到的数据
+## 3. 查看收集到的数据与个人看板
 
+- **可视化数据看板（浏览器直接打开）**：`http://<NAS_IP>:8787/dashboard`（访问根路径 `/` 同样进入看板）
+  - 包含 4 个模块：听歌画像（24 小时作息、歌手/歌曲/流派/格式与流水）、推荐效果对照（按版本/引擎对比完播率、早跳率与相邻同歌手率）、播放健康与排障（Crossfade 退场、ALAC 缓存、歌词命中、报错明细）、曲库异常销项台（一键关闭手机标记的 `track_issues`）。
+  - 零外网 CDN 依赖，局域网 / Tailscale 离线秒开；升级部署时只需把 `server.py` 与 `dashboard.html` 一起放入 `/share/Container/navilyrics-analytics/` 并重启容器。
+- 聚合看板接口：`GET http://<NAS_IP>:8787/api/v1/dashboard?days=all&build=all`
 - 健康检查：`GET http://<NAS_IP>:8787/health`
 - 统计摘要：`GET http://<NAS_IP>:8787/api/v1/summary`
+- 异常待办：`GET http://<NAS_IP>:8787/api/v1/issues?status=open`
 - 原始文件：`data/analytics.db`（SQLite）和 `data/logs/YYYY-MM-DD.jsonl`（可直接发给 AI 分析）

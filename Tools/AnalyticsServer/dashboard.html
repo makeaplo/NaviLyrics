@@ -1,0 +1,1284 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NaviLyrics · 个人音乐数据看板</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f5f5f7;
+      --card: #ffffff;
+      --card-2: #f9fafb;
+      --border: #e5e7eb;
+      --text: #111827;
+      --muted: #6b7280;
+      --accent: #fa2d48;
+      --accent-soft: rgba(250, 45, 72, 0.12);
+      --blue: #2563eb;
+      --blue-soft: rgba(37, 99, 235, 0.12);
+      --green: #16a34a;
+      --green-soft: rgba(22, 163, 74, 0.12);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.14);
+      --red: #dc2626;
+      --red-soft: rgba(220, 38, 38, 0.12);
+      --purple: #7c3aed;
+      --track: rgba(17, 24, 39, 0.08);
+      --shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    }
+
+    [data-theme="dark"] {
+      --bg: #0d0f12;
+      --card: #16191f;
+      --card-2: #1c2028;
+      --border: #262b36;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --accent: #ff375f;
+      --accent-soft: rgba(255, 55, 95, 0.16);
+      --blue: #60a5fa;
+      --blue-soft: rgba(96, 165, 250, 0.16);
+      --green: #4ade80;
+      --green-soft: rgba(74, 222, 128, 0.16);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.16);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.16);
+      --purple: #a78bfa;
+      --track: rgba(255, 255, 255, 0.1);
+      --shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: color-mix(in srgb, var(--bg) 88%, transparent);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-bottom: 1px solid var(--border);
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 0 16px;
+    }
+
+    .header-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 0 10px;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .logo {
+      width: 32px;
+      height: 32px;
+      border-radius: 9px;
+      background: var(--accent);
+      color: #fff;
+      font-weight: 700;
+      font-size: 13px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand-title { font-size: 15px; font-weight: 700; line-height: 1.2; }
+    .brand-sub { font-size: 12px; color: var(--muted); }
+
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+
+    select, input[type="text"], input[type="password"] {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      outline: none;
+    }
+    select:focus, input:focus { border-color: var(--accent); }
+
+    .btn {
+      background: var(--card);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 11px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s, opacity 0.15s;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn-primary {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+    }
+    .btn-primary:hover { opacity: 0.9; }
+    .btn-sm { padding: 4px 9px; font-size: 12px; }
+    .btn-success { background: var(--green-soft); color: var(--green); border-color: color-mix(in srgb, var(--green) 35%, transparent); }
+    .btn-warn { background: var(--amber-soft); color: var(--amber); border-color: color-mix(in srgb, var(--amber) 35%, transparent); }
+
+    .seg {
+      display: inline-flex;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg button {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 9px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .seg button.active {
+      background: var(--accent);
+      color: #fff;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 10px;
+      scrollbar-width: none;
+    }
+    .tabs::-webkit-scrollbar { display: none; }
+    .tab-btn {
+      white-space: nowrap;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      padding: 6px 13px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .tab-btn.active {
+      background: var(--text);
+      color: var(--bg);
+      border-color: var(--text);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      line-height: 1.3;
+    }
+    .b-accent { background: var(--accent-soft); color: var(--accent); }
+    .b-blue { background: var(--blue-soft); color: var(--blue); }
+    .b-green { background: var(--green-soft); color: var(--green); }
+    .b-amber { background: var(--amber-soft); color: var(--amber); }
+    .b-red { background: var(--red-soft); color: var(--red); }
+    .b-muted { background: var(--track); color: var(--muted); }
+
+    main { padding: 18px 0 48px; }
+
+    .banner {
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 12px;
+      margin-bottom: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: var(--amber-soft);
+      color: var(--amber);
+      border: 1px solid color-mix(in srgb, var(--amber) 30%, transparent);
+    }
+
+    .grid-kpi {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+      margin-bottom: 14px;
+    }
+
+    @media (max-width: 960px) {
+      .grid-kpi { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+      .grid-2, .grid-3 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 560px) {
+      .grid-kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: var(--shadow);
+      min-width: 0;
+    }
+
+    .kpi-label { font-size: 12px; color: var(--muted); }
+    .kpi-val {
+      font-size: 24px;
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+      margin: 4px 0 2px;
+      letter-spacing: -0.02em;
+    }
+    .kpi-sub { font-size: 12px; color: var(--muted); }
+
+    .card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .card-title { font-size: 15px; font-weight: 700; margin: 0; }
+    .card-sub { font-size: 12px; color: var(--muted); }
+
+    .bar-list { display: flex; flex-direction: column; gap: 10px; }
+    .bar-item { display: flex; flex-direction: column; gap: 4px; }
+    .bar-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .bar-name {
+      font-weight: 500;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+    .bar-meta {
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      flex-shrink: 0;
+    }
+    .bar-track {
+      height: 7px;
+      border-radius: 999px;
+      background: var(--track);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--accent);
+    }
+
+    .table-wrap { overflow-x: auto; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12px;
+    }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+    }
+    th {
+      color: var(--muted);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    tr:last-child td { border-bottom: 0; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .issue-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card-2);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .issue-top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .issue-actions {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 4px;
+    }
+    .issue-actions input { flex: 1; min-width: 180px; }
+
+    .empty {
+      text-align: center;
+      padding: 28px 12px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.52);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      z-index: 60;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      width: 100%;
+      max-width: 380px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: var(--text);
+      color: var(--bg);
+      padding: 10px 14px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(8px);
+      transition: opacity 0.2s, transform 0.2s;
+      z-index: 70;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="container">
+      <div class="header-top">
+        <div class="brand">
+          <span class="logo">NL</span>
+          <div>
+            <div class="brand-title">NaviLyrics 个人数据看板</div>
+            <div id="status-line" class="brand-sub">正在连接 NAS 分析服务…</div>
+          </div>
+        </div>
+        <div class="controls">
+          <select id="build-select" aria-label="按版本筛选">
+            <option value="all">全部构建版本</option>
+          </select>
+          <div class="seg" role="group" aria-label="时间范围">
+            <button type="button" data-days="all" class="active">全部</button>
+            <button type="button" data-days="1">24h</button>
+            <button type="button" data-days="7">7天</button>
+            <button type="button" data-days="30">30天</button>
+          </div>
+          <button id="btn-refresh" type="button" class="btn">刷新</button>
+          <button id="btn-theme" type="button" class="btn" title="切换深浅主题">☀/🌙</button>
+          <button id="btn-auth" type="button" class="btn hidden">令牌</button>
+        </div>
+      </div>
+
+      <nav class="tabs" role="tablist">
+        <button type="button" class="tab-btn active" data-tab="portrait">听歌画像</button>
+        <button type="button" class="tab-btn" data-tab="recommendations">推荐效果对照</button>
+        <button type="button" class="tab-btn" data-tab="health">播放健康与排障</button>
+        <button type="button" class="tab-btn" data-tab="issues">
+          曲库异常销项台 <span id="issues-badge" class="badge b-red hidden">0</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="sample-banner" class="banner hidden"></div>
+    <div id="error-banner" class="banner hidden" style="background:var(--red-soft);color:var(--red);border-color:color-mix(in srgb,var(--red) 35%,transparent);"></div>
+
+    <!-- KPI Strip -->
+    <section id="kpi-strip" class="grid-kpi"></section>
+
+    <!-- TAB 1: PORTRAIT -->
+    <section id="tab-portrait" class="tab-panel">
+      <div class="card" style="margin-bottom:14px;">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">24 小时听歌作息分布</h2>
+            <div class="card-sub">按设备本地小时统计（深色：周末，浅色：工作日）</div>
+          </div>
+          <div id="hourly-summary" class="card-sub"></div>
+        </div>
+        <div id="hourly-chart" class="table-wrap"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">最常听歌手 Top 12</h2>
+            <span class="card-sub">按累计听歌分钟排序</span>
+          </div>
+          <div id="top-artists" class="bar-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">最常听歌曲 Top 12</h2>
+            <span class="card-sub">按播放次数与时长排序</span>
+          </div>
+          <div id="top-songs" class="bar-list"></div>
+        </div>
+      </div>
+
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-head"><h2 class="card-title">播放入口分布</h2></div>
+          <div id="source-list" class="bar-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2 class="card-title">曲风流派分布</h2></div>
+          <div id="genre-list" class="bar-list"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2 class="card-title">音频格式构成</h2></div>
+          <div id="format-list" class="bar-list"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">最近 40 条听歌流水</h2>
+            <div class="card-sub">可按歌名、歌手或来源快速过滤</div>
+          </div>
+          <input id="session-search" type="text" placeholder="搜索歌名 / 歌手 / 来源…" />
+        </div>
+        <div id="recent-sessions" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: RECOMMENDATIONS -->
+    <section id="tab-recommendations" class="tab-panel hidden">
+      <div class="card" style="margin-bottom:14px;">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">按构建版本对照（完播率 · 主动早跳率 · 相邻同歌手率）</h2>
+            <div class="card-sub">主动早跳定义：听满 3 秒但不足 15 秒且未过半曲被跳过；相邻同歌手仅统计 30 分钟内连续心动曲目</div>
+          </div>
+        </div>
+        <div id="build-compare" class="table-wrap"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">按推荐引擎对照（local-v2 / 未来 local-v3）</h2>
+              <div class="card-sub">基于 recommendation_outcome 与反馈埋点统计</div>
+            </div>
+          </div>
+          <div id="engine-compare" class="table-wrap"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">心动补歌与启动记录</h2>
+              <div class="card-sub">验证候选库规模与每次续播数量</div>
+            </div>
+          </div>
+          <div id="replenish-list" class="table-wrap"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">推荐反馈流水（收藏 / 取消收藏 / 30 天不推荐）</h2>
+            <div class="card-sub">Build 13 起已准确区分「手动听专辑收藏」与「推荐自动播放收藏」</div>
+          </div>
+        </div>
+        <div id="feedback-list" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: HEALTH -->
+    <section id="tab-health" class="tab-panel hidden">
+      <div class="grid-3">
+        <div class="card">
+          <div class="card-head"><h2 class="card-title">Crossfade 交叉淡出体检</h2></div>
+          <div id="crossfade-summary"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2 class="card-title">ALAC 缓存与歌词命中</h2></div>
+          <div id="cache-lyrics-summary"></div>
+        </div>
+        <div class="card">
+          <div class="card-head"><h2 class="card-title">网络路由与高频交互</h2></div>
+          <div id="network-ui-summary"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">错误 / 超时 / 解码异常明细</h2>
+            <span id="error-total-badge" class="badge b-green">0 条</span>
+          </div>
+          <div id="error-list" class="table-wrap"></div>
+        </div>
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">最近 Crossfade 退场记录</h2>
+            <span class="card-sub">正常应为 complete / ended</span>
+          </div>
+          <div id="crossfade-recent" class="table-wrap"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: ISSUES -->
+    <section id="tab-issues" class="tab-panel hidden">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">曲库异常销项台（手机标问题 → NAS 修文件 → 这里一键闭环）</h2>
+            <div class="card-sub">修改状态会直接写入 NAS SQLite 的 track_issues 表</div>
+          </div>
+          <div class="seg" id="issue-filter" role="group">
+            <button type="button" data-status="open" class="active">待处理</button>
+            <button type="button" data-status="resolved">已解决</button>
+            <button type="button" data-status="ignored">已忽略</button>
+            <button type="button" data-status="all">全部</button>
+          </div>
+        </div>
+        <div id="issues-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Auth Token Modal -->
+  <div id="auth-modal" class="modal-backdrop">
+    <div class="modal">
+      <h3 style="margin:0;font-size:16px;">输入 NAS 分析服务令牌</h3>
+      <div class="card-sub">当前服务开启了 <code>NAVILYRICS_INGEST_TOKEN</code> 校验，令牌仅保存在当前浏览器会话中。</div>
+      <input id="token-input" type="password" placeholder="粘贴 Bearer Token" />
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button id="token-cancel" type="button" class="btn">取消</button>
+        <button id="token-save" type="button" class="btn btn-primary">确认连接</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const SOURCE_LABELS = {
+      heartbeat_mode: '心动模式',
+      album: '专辑播放',
+      playlist: '歌单播放',
+      home_recommend: '首页推荐',
+      home_rediscover: '久违好歌',
+      home_heavy_rotation: '最近常听',
+      home_recent: '最近播放',
+      home_shuffle: '首页随机',
+      favorites: '收藏列表',
+      all_songs: '全部歌曲',
+      artist: '歌手页',
+      search: '搜索播放',
+      queue: '队列点播',
+      restore: '冷启动恢复',
+      unknown: '未标记来源',
+      unattributed: '旧版未归因',
+      other: '其他'
+    };
+
+    const ACTION_LABELS = {
+      favorite: '红心收藏',
+      unfavorite: '取消收藏',
+      snooze_30d: '30天不推荐',
+      undo: '恢复推荐'
+    };
+
+    let state = {
+      days: 'all',
+      build: 'all',
+      tab: 'portrait',
+      issueFilter: 'open',
+      token: sessionStorage.getItem('nl_analytics_token') || '',
+      data: null
+    };
+
+    function esc(s) {
+      return String(s == null ? '' : s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function pct(v) {
+      if (v == null || Number.isNaN(v)) return '—';
+      return (v * 100).toFixed(1) + '%';
+    }
+
+    function fmtTime(iso) {
+      if (!iso) return '—';
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      const pad = n => String(n).padStart(2, '0');
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function fmtDur(sec) {
+      sec = Math.max(0, Math.round(Number(sec || 0)));
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return `${m}:${String(s).padStart(2, '0')}`;
+    }
+
+    function toast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.add('show');
+      setTimeout(() => el.classList.remove('show'), 2200);
+    }
+
+    // Theme init
+    (function initTheme() {
+      const saved = localStorage.getItem('nl_theme');
+      const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      document.documentElement.dataset.theme = saved || (prefersDark ? 'dark' : 'light');
+    })();
+
+    document.getElementById('btn-theme').addEventListener('click', () => {
+      const cur = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+      document.documentElement.dataset.theme = cur;
+      localStorage.setItem('nl_theme', cur);
+    });
+
+    function authHeaders() {
+      const h = { 'Accept': 'application/json' };
+      if (state.token) h['Authorization'] = 'Bearer ' + state.token;
+      return h;
+    }
+
+    async function loadDashboard() {
+      const errEl = document.getElementById('error-banner');
+      errEl.classList.add('hidden');
+      try {
+        const params = new URLSearchParams({ days: state.days, build: state.build });
+        const res = await fetch('/api/v1/dashboard?' + params.toString(), { headers: authHeaders() });
+        if (res.status === 401) {
+          document.getElementById('btn-auth').classList.remove('hidden');
+          document.getElementById('auth-modal').classList.add('open');
+          return;
+        }
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        state.data = data;
+        if (data.meta && data.meta.authRequired) {
+          document.getElementById('btn-auth').classList.remove('hidden');
+        }
+        renderAll();
+      } catch (err) {
+        errEl.textContent = '加载失败：' + (err.message || err);
+        errEl.classList.remove('hidden');
+      }
+    }
+
+    function renderAll() {
+      const d = state.data;
+      if (!d) return;
+
+      // Status line
+      const nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      document.getElementById('status-line').textContent =
+        `服务 v${d.meta.serverVersion} 在线 · 共 ${d.overview.batches} 批上传 · 更新于 ${nowStr}`;
+
+      // Populate build selector (keep current selection)
+      const sel = document.getElementById('build-select');
+      const prevVal = state.build;
+      const options = ['<option value="all">全部构建版本</option>'].concat(
+        (d.meta.availableBuilds || []).map(b =>
+          `<option value="${esc(b.buildNumber)}">v${esc(b.appVersion)} (Build ${esc(b.buildNumber)}) · ${b.sessions} 会话</option>`
+        )
+      );
+      sel.innerHTML = options.join('');
+      sel.value = prevVal;
+
+      // Sample warning banner
+      const banner = document.getElementById('sample-banner');
+      if (d.meta.sampleNote) {
+        banner.textContent = '提示：' + d.meta.sampleNote;
+        banner.classList.remove('hidden');
+      } else {
+        banner.classList.add('hidden');
+      }
+
+      // Open issues badge
+      const openBadge = document.getElementById('issues-badge');
+      if (d.overview.openTrackIssues > 0) {
+        openBadge.textContent = d.overview.openTrackIssues;
+        openBadge.classList.remove('hidden');
+      } else {
+        openBadge.classList.add('hidden');
+      }
+
+      renderKPIs(d.overview);
+      renderPortrait(d.portrait);
+      renderRecommendations(d.recommendations);
+      renderHealth(d.health);
+      renderIssues(d.issues);
+    }
+
+    function renderKPIs(o) {
+      const hrs = (o.totalMinutes / 60).toFixed(1);
+      const cards = [
+        { label: '累计有效听歌', val: `${o.totalMinutes} 分`, sub: `约 ${hrs} 小时 · ${o.totalSessions} 次会话` },
+        { label: '整体完播率', val: pct(o.completionRate), sub: `完播 ${o.completedSessions} · 跳过 ${o.skippedSessions}` },
+        { label: '3–15s 主动早跳', val: pct(o.earlySkipRate), sub: `共 ${o.earlySkipSessions} 次早跳` },
+        { label: '覆盖曲目 / 歌手', val: `${o.uniqueSongs} 首`, sub: `${o.uniqueArtists} 位歌手 · 心动 ${o.heartbeatSessions} 次` },
+        { label: '播放故障 / 超时', val: `${o.errorCount}`, sub: o.errorCount === 0 ? '当前范围零报错 ✓' : '点击「播放健康」查看' },
+        { label: '待处理曲库异常', val: `${o.openTrackIssues}`, sub: o.openTrackIssues === 0 ? '已全部闭环 ✓' : '点击「异常销项台」处理' }
+      ];
+      document.getElementById('kpi-strip').innerHTML = cards.map(c => `
+        <div class="card">
+          <div class="kpi-label">${esc(c.label)}</div>
+          <div class="kpi-val">${esc(c.val)}</div>
+          <div class="kpi-sub">${esc(c.sub)}</div>
+        </div>
+      `).join('');
+    }
+
+    function renderBarList(elId, rows, maxVal, colorVar, renderMeta) {
+      const el = document.getElementById(elId);
+      if (!rows || !rows.length) {
+        el.innerHTML = '<div class="empty">当前筛选下暂无数据</div>';
+        return;
+      }
+      const denom = Math.max(maxVal || 1, 1);
+      el.innerHTML = rows.map(r => {
+        const w = Math.max(2, Math.round((r._val / denom) * 100));
+        return `
+          <div class="bar-item">
+            <div class="bar-row">
+              <span class="bar-name" title="${esc(r._label)}">${esc(r._label)}</span>
+              <span class="bar-meta">${renderMeta(r)}</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill" style="width:${w}%;background:${colorVar};"></div>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function renderHourlySVG(hourly) {
+      const total = hourly.reduce((s, x) => s + x.total, 0);
+      const peak = hourly.reduce((best, x) => x.total > best.total ? x : best, { hour: 0, total: 0 });
+      document.getElementById('hourly-summary').textContent =
+        total > 0 ? `最高峰：${String(peak.hour).padStart(2, '0')}:00（${peak.total} 次 / ${peak.minutes} 分）` : '暂无数据';
+
+      if (total === 0) {
+        document.getElementById('hourly-chart').innerHTML = '<div class="empty">当前筛选下暂无听歌记录</div>';
+        return;
+      }
+
+      const maxCnt = Math.max(...hourly.map(h => h.total), 1);
+      const W = 760, H = 170, padL = 28, padR = 12, padT = 16, padB = 26;
+      const plotW = W - padL - padR, plotH = H - padT - padB;
+      const slotW = plotW / 24;
+      const barW = Math.max(10, slotW - 7);
+
+      let bars = '';
+      hourly.forEach((h, i) => {
+        const x = padL + i * slotW + (slotW - barW) / 2;
+        const totalH = (h.total / maxCnt) * plotH;
+        const wkndH = (h.weekend / maxCnt) * plotH;
+        const wkdyH = Math.max(0, totalH - wkndH);
+        const yTotal = padT + plotH - totalH;
+        const yWknd = padT + plotH - wkndH;
+
+        if (wkdyH > 0) {
+          bars += `<rect x="${x.toFixed(1)}" y="${yTotal.toFixed(1)}" width="${barW.toFixed(1)}" height="${wkdyH.toFixed(1)}" rx="3" fill="var(--blue)" opacity="0.72"><title>${String(h.hour).padStart(2,'0')}:00 工作日 ${h.weekday} 次</title></rect>`;
+        }
+        if (wkndH > 0) {
+          bars += `<rect x="${x.toFixed(1)}" y="${yWknd.toFixed(1)}" width="${barW.toFixed(1)}" height="${wkndH.toFixed(1)}" rx="3" fill="var(--accent)"><title>${String(h.hour).padStart(2,'0')}:00 周末 ${h.weekend} 次 · 共 ${h.minutes} 分钟</title></rect>`;
+        }
+        if (h.total > 0 && h.total === maxCnt) {
+          bars += `<text x="${(x + barW / 2).toFixed(1)}" y="${Math.max(12, yTotal - 4).toFixed(1)}" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent)">${h.total}</text>`;
+        }
+        if (i % 2 === 0) {
+          bars += `<text x="${(x + barW / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="var(--muted)">${String(h.hour).padStart(2, '0')}</text>`;
+        }
+      });
+
+      document.getElementById('hourly-chart').innerHTML = `
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%;min-width:560px;height:auto;display:block;">
+          <line x1="${padL}" y1="${padT + plotH}" x2="${W - padR}" y2="${padT + plotH}" stroke="var(--border)" stroke-width="1" />
+          <line x1="${padL}" y1="${padT + plotH / 2}" x2="${W - padR}" y2="${padT + plotH / 2}" stroke="var(--border)" stroke-dasharray="3 3" stroke-width="1" />
+          <text x="4" y="${padT + plotH / 2 + 4}" font-size="11" fill="var(--muted)">${Math.round(maxCnt / 2)}</text>
+          <text x="4" y="${padT + 4}" font-size="11" fill="var(--muted)">${maxCnt}</text>
+          ${bars}
+        </svg>
+      `;
+    }
+
+    function renderPortrait(p) {
+      renderHourlySVG(p.hourly || []);
+
+      const artists = (p.topArtists || []).map(a => ({ ...a, _label: a.artist, _val: a.minutes }));
+      renderBarList('top-artists', artists, artists[0]?._val, 'var(--accent)',
+        a => `${a.minutes}分 · ${a.sessions}次 · 完播${pct(a.completionRate)}`);
+
+      const songs = (p.topSongs || []).map(s => ({ ...s, _label: `${s.title} — ${s.artist}`, _val: s.sessions * 100 + s.minutes }));
+      renderBarList('top-songs', songs, songs[0]?._val, 'var(--blue)',
+        s => `${s.sessions}次 · ${s.minutes}分 · 完播${s.completed}`);
+
+      const srcs = (p.sources || []).map(s => ({ ...s, _label: SOURCE_LABELS[s.source] || s.source, _val: s.sessions }));
+      renderBarList('source-list', srcs, srcs[0]?._val, 'var(--purple)',
+        s => `${s.sessions}次 · 完播${s.completed}`);
+
+      const gens = (p.genres || []).map(g => ({ ...g, _label: g.genre, _val: g.sessions }));
+      renderBarList('genre-list', gens, gens[0]?._val, 'var(--green)',
+        g => `${g.sessions}次 · ${g.minutes}分`);
+
+      const fmts = (p.formats || []).map(f => ({ ...f, _label: f.format.toUpperCase(), _val: f.sessions }));
+      renderBarList('format-list', fmts, fmts[0]?._val, 'var(--amber)',
+        f => `${f.sessions}次 · ${f.minutes}分`);
+
+      renderSessionTable();
+    }
+
+    function renderSessionTable() {
+      const d = state.data;
+      if (!d) return;
+      const q = (document.getElementById('session-search').value || '').trim().toLowerCase();
+      const rows = (d.portrait.recentSessions || []).filter(s => {
+        if (!q) return true;
+        const src = SOURCE_LABELS[s.sourceContext] || s.sourceContext;
+        return `${s.title} ${s.artist} ${s.album} ${src} ${s.genre || ''}`.toLowerCase().includes(q);
+      });
+      const el = document.getElementById('recent-sessions');
+      if (!rows.length) {
+        el.innerHTML = '<div class="empty">没有匹配的听歌记录</div>';
+        return;
+      }
+      el.innerHTML = `
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th><th>歌曲 / 歌手</th><th>来源</th><th>结果</th>
+              <th class="num">播放 / 总长</th><th>格式 / 流派</th><th class="num">构建</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${rows.map(s => `
+              <tr>
+                <td class="mono" style="white-space:nowrap;">${esc(fmtTime(s.startedAt))}</td>
+                <td>
+                  <div style="font-weight:600;">${esc(s.title)}</div>
+                  <div class="card-sub">${esc(s.artist)}${s.album ? ' · ' + esc(s.album) : ''}</div>
+                </td>
+                <td>
+                  <span class="badge ${s.isHeartbeatMode ? 'b-accent' : 'b-muted'}">${esc(SOURCE_LABELS[s.sourceContext] || s.sourceContext)}</span>
+                </td>
+                <td>
+                  ${s.wasCompleted
+                    ? '<span class="badge b-green">完播</span>'
+                    : (s.earlySkip ? '<span class="badge b-red">早跳</span>' : '<span class="badge b-amber">跳过</span>')}
+                  ${s.crossfadeUsed ? ' <span class="badge b-blue">淡出</span>' : ''}
+                </td>
+                <td class="num">${fmtDur(s.playedSeconds)} / ${fmtDur(s.durationSeconds)}</td>
+                <td>${esc((s.suffix || '—').toUpperCase())}${s.genre ? ' · ' + esc(s.genre) : ''}</td>
+                <td class="num mono">#${esc(s.buildNumber)}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    function renderRecommendations(r) {
+      const bc = document.getElementById('build-compare');
+      if (!r.byBuild || !r.byBuild.length) {
+        bc.innerHTML = '<div class="empty">暂无版本数据</div>';
+      } else {
+        bc.innerHTML = `
+          <table>
+            <thead>
+              <tr>
+                <th>版本 / 构建</th><th class="num">总会话</th><th class="num">心动会话</th>
+                <th class="num">完播率</th><th class="num">3–15s 早跳率</th>
+                <th class="num">相邻同歌手率（心动）</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${r.byBuild.map(b => `
+                <tr>
+                  <td><strong>v${esc(b.appVersion)}</strong> <span class="mono card-sub">Build ${esc(b.buildNumber)}</span></td>
+                  <td class="num">${b.sessions}</td>
+                  <td class="num">${b.heartbeatSessions}</td>
+                  <td class="num"><span class="badge ${b.completionRate >= 0.7 ? 'b-green' : 'b-amber'}">${pct(b.completionRate)}</span> (${b.completed}/${b.sessions})</td>
+                  <td class="num"><span class="badge ${b.earlySkipRate <= 0.1 ? 'b-green' : 'b-red'}">${pct(b.earlySkipRate)}</span> (${b.earlySkipped})</td>
+                  <td class="num">${b.comparablePairs > 0 ? `${pct(b.adjacentSameArtistRate)} (${b.adjacentSameArtistPairs}/${b.comparablePairs})` : '—'}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      }
+
+      const ec = document.getElementById('engine-compare');
+      if (!r.byEngine || !r.byEngine.length) {
+        ec.innerHTML = '<div class="empty">Build 12+ 产生推荐事件后将自动汇总于此</div>';
+      } else {
+        ec.innerHTML = `
+          <table>
+            <thead>
+              <tr>
+                <th>引擎</th><th class="num">曝光</th><th class="num">点击</th>
+                <th class="num">达标</th><th class="num">完播</th><th class="num">跳过(早跳)</th>
+                <th class="num">收藏 / 屏蔽</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${r.byEngine.map(e => `
+                <tr>
+                  <td><span class="badge b-blue mono">${esc(e.engine)}</span></td>
+                  <td class="num">${e.impressions}</td>
+                  <td class="num">${e.clicks}</td>
+                  <td class="num">${e.qualified}</td>
+                  <td class="num">${e.completed}</td>
+                  <td class="num">${e.skipped} (${e.earlySkipped})</td>
+                  <td class="num">${e.favorites} / ${e.snoozes}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      }
+
+      const rl = document.getElementById('replenish-list');
+      if (!r.replenishHistory || !r.replenishHistory.length) {
+        rl.innerHTML = '<div class="empty">暂无心动启动或补歌事件</div>';
+      } else {
+        rl.innerHTML = `
+          <table>
+            <thead><tr><th>时间</th><th>事件</th><th>引擎</th><th class="num">补歌数</th><th class="num">候选库</th><th class="num">构建</th></tr></thead>
+            <tbody>
+              ${r.replenishHistory.map(x => `
+                <tr>
+                  <td class="mono">${esc(fmtTime(x.timestamp))}</td>
+                  <td>${x.event === 'start_heartbeat_mode' ? '<span class="badge b-accent">启动心动</span>' : '<span class="badge b-blue">自动续播</span>'}</td>
+                  <td class="mono">${esc(x.engine)}</td>
+                  <td class="num">${esc(x.count || '—')}</td>
+                  <td class="num">${esc(x.candidateCount || '—')}</td>
+                  <td class="num mono">#${esc(x.buildNumber)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      }
+
+      const fl = document.getElementById('feedback-list');
+      if (!r.recentFeedback || !r.recentFeedback.length) {
+        fl.innerHTML = '<div class="empty">暂无收藏或 30 天不推荐反馈事件</div>';
+      } else {
+        fl.innerHTML = `
+          <table>
+            <thead><tr><th>时间</th><th>动作</th><th>歌曲</th><th>来源归因</th><th>自动推荐</th><th class="num">构建</th></tr></thead>
+            <tbody>
+              ${r.recentFeedback.map(f => `
+                <tr>
+                  <td class="mono">${esc(fmtTime(f.timestamp))}</td>
+                  <td><span class="badge ${f.action === 'favorite' ? 'b-accent' : (f.action === 'snooze_30d' ? 'b-amber' : 'b-muted')}">${esc(ACTION_LABELS[f.action] || f.action)}</span></td>
+                  <td><strong>${esc(f.title)}</strong>${f.artist ? ' <span class="card-sub">— ' + esc(f.artist) + '</span>' : ''}</td>
+                  <td>${esc(SOURCE_LABELS[f.source] || f.source)}</td>
+                  <td>${f.automatic === 'true' ? '<span class="badge b-blue">自动推荐</span>' : (f.automatic === 'false' ? '<span class="badge b-muted">手动播放</span>' : '<span class="badge b-amber">旧版未标</span>')}</td>
+                  <td class="num mono">#${esc(f.buildNumber)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      }
+    }
+
+    function renderHealth(h) {
+      const cf = h.crossfade;
+      const reasonRows = Object.entries(cf.byReason || {}).sort((a, b) => b[1] - a[1]);
+      document.getElementById('crossfade-summary').innerHTML = `
+        <div style="display:flex;gap:14px;margin-bottom:10px;">
+          <div><div class="kpi-label">触发淡出</div><div class="kpi-val" style="font-size:20px;">${cf.starts}</div></div>
+          <div><div class="kpi-label">确认退场</div><div class="kpi-val" style="font-size:20px;">${cf.finishes}</div></div>
+        </div>
+        ${reasonRows.length ? reasonRows.map(([k, v]) => `
+          <div class="bar-row" style="padding:3px 0;">
+            <span class="mono">${esc(k)}</span>
+            <span class="badge ${k === 'complete' || k === 'ended' ? 'b-green' : 'b-amber'}">${v} 次</span>
+          </div>
+        `).join('') : '<div class="card-sub">当前范围暂无淡出结束记录</div>'}
+      `;
+
+      const alac = h.alacCache;
+      const lyr = h.lyrics;
+      document.getElementById('cache-lyrics-summary').innerHTML = `
+        <div class="bar-row" style="padding:5px 0;"><span>FLAC → 本地 ALAC 转换</span><strong>${alac.converted} 次</strong></div>
+        <div class="bar-row" style="padding:5px 0;"><span>拖动等待本地 ALAC 切换</span><strong>${alac.seekWait} / ${alac.seekSwap}</strong></div>
+        <div class="bar-row" style="padding:5px 0;"><span>歌词加载成功 / 缺失</span><strong>${lyr.loaded} / ${lyr.empty}</strong></div>
+        <div class="bar-row" style="padding:5px 0;"><span>歌词命中率</span><span class="badge b-green">${pct(lyr.hitRate)}</span></div>
+      `;
+
+      document.getElementById('network-ui-summary').innerHTML = `
+        <div style="margin-bottom:8px;">
+          ${(h.networks || []).map(n => `<span class="badge b-blue" style="margin:0 6px 6px 0;">${esc(n.network.toUpperCase())} · ${n.sessions}</span>`).join('') || '<span class="card-sub">无网络样本</span>'}
+        </div>
+        <div class="card-sub" style="margin-bottom:6px;">高频 UI 事件</div>
+        ${(h.topUIEvents || []).slice(0, 6).map(u => `
+          <div class="bar-row" style="padding:2px 0;font-size:12px;">
+            <span class="mono">${esc(u.name)}</span><span class="bar-meta">${u.count}</span>
+          </div>
+        `).join('')}
+      `;
+
+      const errTotal = (h.errorGroups || []).reduce((s, g) => s + g.count, 0);
+      const errBadge = document.getElementById('error-total-badge');
+      errBadge.textContent = `${errTotal} 条`;
+      errBadge.className = 'badge ' + (errTotal === 0 ? 'b-green' : 'b-red');
+
+      const el = document.getElementById('error-list');
+      if (!h.recentErrors || !h.recentErrors.length) {
+        el.innerHTML = '<div class="empty">当前筛选范围内没有任何播放错误、超时或解码失败 ✓</div>';
+      } else {
+        el.innerHTML = `
+          <table>
+            <thead><tr><th>时间</th><th>分类 / 事件</th><th>原因与曲目</th><th class="num">构建</th></tr></thead>
+            <tbody>
+              ${h.recentErrors.map(e => `
+                <tr>
+                  <td class="mono">${esc(fmtTime(e.timestamp))}</td>
+                  <td><span class="badge b-red">${esc(e.category)}.${esc(e.event)}</span></td>
+                  <td>
+                    <div><strong>${esc(e.message)}</strong></div>
+                    ${e.title ? `<div class="card-sub">${esc(e.title)} — ${esc(e.artist)}</div>` : (e.songID ? `<div class="card-sub mono">${esc(e.songID)}</div>` : '')}
+                  </td>
+                  <td class="num mono">#${esc(e.buildNumber)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      }
+
+      const cfr = document.getElementById('crossfade-recent');
+      if (!cf.recent || !cf.recent.length) {
+        cfr.innerHTML = '<div class="empty">暂无 Crossfade 退场记录</div>';
+      } else {
+        cfr.innerHTML = `
+          <table>
+            <thead><tr><th>时间</th><th>退场原因</th><th class="num">退场位置</th><th class="num">构建</th></tr></thead>
+            <tbody>
+              ${cf.recent.map(x => `
+                <tr>
+                  <td class="mono">${esc(fmtTime(x.timestamp))}</td>
+                  <td><span class="badge ${x.reason === 'complete' || x.reason === 'ended' ? 'b-green' : 'b-amber'}">${esc(x.reason)}</span></td>
+                  <td class="num mono">${esc(x.outgoingTime || '—')}</td>
+                  <td class="num mono">#${esc(x.buildNumber)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        `;
+      }
+    }
+
+    function renderIssues(issues) {
+      const filtered = (issues || []).filter(it =>
+        state.issueFilter === 'all' ? true : it.status === state.issueFilter
+      );
+      const wrap = document.getElementById('issues-list');
+      if (!filtered.length) {
+        wrap.innerHTML = '<div class="empty">当前状态下没有曲库异常单 ✓</div>';
+        return;
+      }
+
+      wrap.innerHTML = filtered.map(it => {
+        const statusBadge = it.status === 'open'
+          ? '<span class="badge b-red">待处理</span>'
+          : (it.status === 'resolved' ? '<span class="badge b-green">已解决</span>' : '<span class="badge b-muted">已忽略</span>');
+        return `
+          <div class="issue-card" data-issue-id="${esc(it.id)}">
+            <div class="issue-top">
+              <div>
+                <strong>${esc(it.title || '未知曲目')}</strong>
+                <span class="card-sub"> — ${esc(it.artist || '未知歌手')}${it.album ? ' · ' + esc(it.album) : ''}</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <span class="badge b-amber">${esc(it.issueLabel || it.issueType)}</span>
+                ${statusBadge}
+              </div>
+            </div>
+            <div style="font-size:13px;">
+              <strong>手机上报备注：</strong>${esc(it.note || '无备注')}
+            </div>
+            <div class="card-sub">
+              上报时间：${esc(fmtTime(it.createdAt))}
+              ${it.suffix ? ' · ' + esc(it.suffix.toUpperCase()) : ''}
+              ${it.progressSeconds != null ? ' · 标记位置 ' + fmtDur(it.progressSeconds) : ''}
+              ${it.resolutionNote ? ' · 处理记录：' + esc(it.resolutionNote) : ''}
+            </div>
+            <div class="issue-actions">
+              <input type="text" class="issue-note-input" value="${esc(it.resolutionNote || '')}" placeholder="填写处理说明（例如：Phase 2B 已清洗标签 / 待换录音室版）" />
+              ${it.status !== 'resolved' ? `<button type="button" class="btn btn-sm btn-success" data-resolve="resolved">标记已解决</button>` : ''}
+              ${it.status !== 'ignored' ? `<button type="button" class="btn btn-sm btn-warn" data-resolve="ignored">忽略</button>` : ''}
+              ${it.status !== 'open' ? `<button type="button" class="btn btn-sm" data-resolve="open">重新打开</button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      wrap.querySelectorAll('[data-resolve]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const card = btn.closest('.issue-card');
+          const id = card.dataset.issueId;
+          const note = card.querySelector('.issue-note-input').value.trim();
+          const newStatus = btn.dataset.resolve;
+          btn.disabled = true;
+          try {
+            const res = await fetch('/api/v1/issues/resolve', {
+              method: 'POST',
+              headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ids: [id], status: newStatus, note })
+            });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            toast(newStatus === 'resolved' ? '已标记为已解决 ✓' : (newStatus === 'ignored' ? '已忽略该异常' : '已重新打开'));
+            await loadDashboard();
+          } catch (err) {
+            toast('更新失败：' + (err.message || err));
+            btn.disabled = false;
+          }
+        });
+      });
+    }
+
+    // Event bindings
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.tab = btn.dataset.tab;
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b === btn));
+        document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('hidden', p.id !== 'tab-' + state.tab));
+      });
+    });
+
+    document.querySelectorAll('[data-days]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.days = btn.dataset.days;
+        document.querySelectorAll('[data-days]').forEach(b => b.classList.toggle('active', b === btn));
+        loadDashboard();
+      });
+    });
+
+    document.getElementById('build-select').addEventListener('change', e => {
+      state.build = e.target.value;
+      loadDashboard();
+    });
+
+    document.querySelectorAll('#issue-filter button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.issueFilter = btn.dataset.status;
+        document.querySelectorAll('#issue-filter button').forEach(b => b.classList.toggle('active', b === btn));
+        if (state.data) renderIssues(state.data.issues);
+      });
+    });
+
+    document.getElementById('session-search').addEventListener('input', renderSessionTable);
+    document.getElementById('btn-refresh').addEventListener('click', loadDashboard);
+
+    document.getElementById('btn-auth').addEventListener('click', () => {
+      document.getElementById('token-input').value = state.token;
+      document.getElementById('auth-modal').classList.add('open');
+    });
+    document.getElementById('token-cancel').addEventListener('click', () => {
+      document.getElementById('auth-modal').classList.remove('open');
+    });
+    document.getElementById('token-save').addEventListener('click', () => {
+      state.token = document.getElementById('token-input').value.trim();
+      if (state.token) sessionStorage.setItem('nl_analytics_token', state.token);
+      else sessionStorage.removeItem('nl_analytics_token');
+      document.getElementById('auth-modal').classList.remove('open');
+      loadDashboard();
+    });
+
+    loadDashboard();
+  </script>
+</body>
+</html>
