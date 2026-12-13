@@ -79,7 +79,7 @@ nonisolated struct PersonalizedRecommendationEngine {
         let albumSignals = makeAlbumSignals(from: behavior)
         let favoriteIDs = Set(favorites.map(\.id))
         let favoriteArtists = Set(
-            favorites.map(\.artist).filter { !$0.isEmpty }
+            favorites.map { artistKey($0.artist) }.filter { !$0.isEmpty }
         )
         let favoriteAlbums = Set(
             favorites.filter { !$0.album.isEmpty }.map { albumKey($0.artist, $0.album) }
@@ -197,15 +197,16 @@ nonisolated struct PersonalizedRecommendationEngine {
         var score = 8.0
 
         // The artist, album and song can describe a single favorite action.
+        let songArtistKey = artistKey(song.artist)
         if favoriteIDs.contains(song.id) {
             score += 35
         } else if favoriteAlbums.contains(albumKey(song.artist, song.album)) {
             score += 24
-        } else if favoriteArtists.contains(song.artist) {
+        } else if !songArtistKey.isEmpty, favoriteArtists.contains(songArtistKey) {
             score += 20
         }
         if let profile = timeOfDayProfile {
-            if let artistAffinity = profile.artistAffinities[song.artist], artistAffinity > 0 {
+            if let artistAffinity = artistAffinity(for: song.artist, in: profile), artistAffinity > 0 {
                 score += artistAffinity * 20
             }
             if let songAffinity = profile.songAffinities[song.id], songAffinity > 0 {
@@ -213,7 +214,7 @@ nonisolated struct PersonalizedRecommendationEngine {
             }
         }
 
-        if let signal = artistSignals[song.artist] {
+        if let signal = artistSignals[songArtistKey] {
             score += min(Double(signal.playCount) * 3, 12)
             score += min(Double(signal.completionCount) * 3, 12)
             score += revisitBonus(for: signal.lastPlayedAt, now: now)
@@ -263,18 +264,19 @@ nonisolated struct PersonalizedRecommendationEngine {
         timeOfDayProfile: TimeOfDayAffinityProfile?,
         now: Date
     ) -> RecommendationReason {
+        let songArtistKey = artistKey(song.artist)
         if let profile = timeOfDayProfile,
            !song.artist.isEmpty,
-           (profile.artistAffinities[song.artist] ?? 0) >= 0.45 {
+           (artistAffinity(for: song.artist, in: profile) ?? 0) >= 0.45 {
             return .timeOfDayArtist(profile.slot, song.artist)
         }
-        if favoriteArtists.contains(song.artist) {
+        if !songArtistKey.isEmpty, favoriteArtists.contains(songArtistKey) {
             return .favoriteArtist(song.artist)
         }
         if favoriteAlbums.contains(albumKey(song.artist, song.album)) {
             return .favoriteAlbum(song.album)
         }
-        if let signal = artistSignals[song.artist],
+        if let signal = artistSignals[songArtistKey],
            signal.playCount > 0 {
             let daysSincePlay = signal.lastPlayedAt.map {
                 now.timeIntervalSince($0) / 86_400
@@ -296,12 +298,30 @@ nonisolated struct PersonalizedRecommendationEngine {
         return .discover
     }
 
+    private static func artistKey(_ artist: String) -> String {
+        artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    private static func artistAffinity(
+        for artist: String,
+        in profile: TimeOfDayAffinityProfile
+    ) -> Double? {
+        if let direct = profile.artistAffinities[artist] {
+            return direct
+        }
+        let target = artistKey(artist)
+        guard !target.isEmpty else { return nil }
+        return profile.artistAffinities.first { artistKey($0.key) == target }?.value
+    }
+
     private static func makeArtistSignals(
         from behavior: [PlaybackBehaviorSummary]
     ) -> [String: ArtistSignal] {
         var signals: [String: ArtistSignal] = [:]
-        for summary in behavior where !summary.artist.isEmpty {
-            signals[summary.artist, default: ArtistSignal()].merge(summary)
+        for summary in behavior {
+            let key = artistKey(summary.artist)
+            guard !key.isEmpty else { continue }
+            signals[key, default: ArtistSignal()].merge(summary)
         }
         return signals
     }

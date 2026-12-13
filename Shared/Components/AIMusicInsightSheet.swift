@@ -5,6 +5,7 @@ struct AIMusicInsightSheet: View {
     let artworkURL: URL?
     let accountKey: String
     var legacyAccountKey: String? = nil
+    var onInsightReady: ((AIMusicInsight) -> Void)? = nil
 
     @Environment(AppSettings.self) private var settings
     @Environment(\.dismiss) private var dismiss
@@ -183,6 +184,7 @@ struct AIMusicInsightSheet: View {
             insight = cached
             loadedFromCache = true
             errorMessage = nil
+            onInsightReady?(cached)
             return
         }
 
@@ -208,10 +210,105 @@ struct AIMusicInsightSheet: View {
                 targetKey: target.cacheKey
             )
             insight = generated
+            onInsightReady?(generated)
         } catch is CancellationError {
             return
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+}
+
+/// Compact inline preview card for ArtistView / AlbumView that surfaces cached
+/// AI notes immediately and offers an explicit on-demand trigger when uncached.
+struct AIMusicInsightPreviewCard: View {
+    let title: String
+    let emptyPrompt: String
+    let unconfiguredPrompt: String
+    let insight: AIMusicInsight?
+    let isAIConfigured: Bool
+    let onTap: () -> Void
+
+    var body: some View {
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 8) {
+                if let insight {
+                    HStack(spacing: 6) {
+                        Label(title, systemImage: "sparkles")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tint)
+                        Spacer(minLength: 8)
+                        Text("查看完整")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    let preview = insight.objectiveNotes.isEmpty
+                        ? insight.subjectiveNotes
+                        : insight.objectiveNotes
+                    if !preview.isEmpty {
+                        Text(preview)
+                            .font(.subheadline)
+                            .foregroundStyle(.primary)
+                            .lineLimit(3)
+                            .lineSpacing(3)
+                            .multilineTextAlignment(.leading)
+                    }
+
+                    if !insight.tags.isEmpty {
+                        HStack(spacing: 6) {
+                            ForEach(Array(insight.tags.prefix(3)), id: \.self) { tag in
+                                Text(tag)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.tint.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(.tint)
+                                    .lineLimit(1)
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.tint)
+                            .frame(width: 28, height: 28)
+                            .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text(isAIConfigured ? emptyPrompt : unconfiguredPrompt)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
     }
 }

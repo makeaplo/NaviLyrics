@@ -58,12 +58,20 @@ nonisolated enum AIMusicInsightTarget: Sendable, Equatable {
         songCount: Int,
         sampleTracks: [String]
     )
+    case artist(
+        id: String,
+        name: String,
+        albumCount: Int,
+        songCount: Int,
+        albumSummaries: [String]
+    )
 
     var cacheKey: String {
         switch self {
         case let .song(id, _, _, _, _): "song-\(id)"
         case let .album(id, _, _, _, _): "album-\(id)"
         case let .playlist(id, _, _, _): "playlist-\(id)"
+        case let .artist(id, _, _, _, _): "artist-\(id)"
         }
     }
 
@@ -72,6 +80,7 @@ nonisolated enum AIMusicInsightTarget: Sendable, Equatable {
         case .song: "AI 歌曲赏析"
         case .album: "AI 专辑导赏"
         case .playlist: "AI 歌单解读"
+        case .artist: "AI 艺人档案"
         }
     }
 
@@ -80,6 +89,7 @@ nonisolated enum AIMusicInsightTarget: Sendable, Equatable {
         case let .song(_, title, _, _, _): title
         case let .album(_, title, _, _, _): title
         case let .playlist(_, name, _, _): name
+        case let .artist(_, name, _, _, _): name
         }
     }
 
@@ -94,6 +104,13 @@ nonisolated enum AIMusicInsightTarget: Sendable, Equatable {
                 .joined(separator: " · ")
         case let .playlist(_, _, songCount, _):
             "\(songCount) 首歌曲"
+        case let .artist(_, _, albumCount, songCount, _):
+            [
+                albumCount > 0 ? "\(albumCount) 张专辑" : nil,
+                songCount > 0 ? "\(songCount) 首曲目" : nil,
+            ]
+            .compactMap { $0 }
+            .joined(separator: " · ")
         }
     }
 }
@@ -293,6 +310,20 @@ nonisolated struct DeepSeekService: AIMusicService {
             代表曲目：
             \(sample)
             """
+
+        case let .artist(_, name, albumCount, songCount, albumSummaries):
+            let sample = albumSummaries.prefix(20).enumerated()
+                .map { "\($0.offset + 1). \($0.element)" }
+                .joined(separator: "\n")
+            var prompt = """
+            请为这位音乐人/歌手撰写客观档案与主观赏析：
+            音乐人：\(name)
+            当前曲库收录：\(albumCount) 张专辑\(songCount > 0 ? "，共 \(songCount) 首曲目" : "")
+            """
+            if !sample.isEmpty {
+                prompt += "\n曲库收录专辑参考：\n\(sample)"
+            }
+            userPrompt = prompt
         }
 
         let content = try await sendChatCompletion(

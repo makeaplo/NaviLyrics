@@ -4,15 +4,79 @@ struct ArtistView: View {
     let client: SubsonicClient
     let artist: SubsonicArtist
 
+    @Environment(AppSettings.self) private var settings
+    @Environment(NavidromeSession.self) private var session
+    @Environment(LibrarySongCatalogStore.self) private var catalog
     @Environment(\.bottomBarClearance) private var bottomBarClearance
     @State private var albums: [SubsonicAlbum] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
     @State private var loadRevision = 0
     @State private var requestRevision = UUID()
+    @State private var showAIInsight = false
+    @State private var cachedInsight: AIMusicInsight?
+
+    private var representativeArtworkURL: URL? {
+        guard let coverArt = albums.compactMap(\.coverArt).first else { return nil }
+        return client.coverURL(coverArt: coverArt, size: 400)
+    }
+
+    private var artistSongCount: Int {
+        let account = session.activeLibraryIdentifier
+        guard !account.isEmpty else { return 0 }
+        let targetName = artist.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !targetName.isEmpty else { return 0 }
+        let albumIDs = Set(albums.map(\.id))
+        let songs = catalog.availableSongs(for: account)
+        return songs.filter { song in
+            let songArtist = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if songArtist == targetName { return true }
+            if !albumIDs.isEmpty,
+               albums.contains(where: { $0.title.caseInsensitiveCompare(song.album) == .orderedSame }) {
+                return RadioContext.artistTokens(song.artist).contains(targetName)
+            }
+            return false
+        }.count
+    }
+
+    private var statsSubtitle: String {
+        var parts: [String] = []
+        let albumCount = albums.isEmpty ? artist.albumCount : albums.count
+        if albumCount > 0 { parts.append("\(albumCount) 张专辑") }
+        let songCount = artistSongCount
+        if songCount > 0 { parts.append("\(songCount) 首曲目") }
+        let years = albums.compactMap(\.year).filter { $0 > 0 }
+        if let earliest = years.min(), let latest = years.max() {
+            parts.append(earliest == latest ? "\(earliest)" : "\(earliest)–\(latest)")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private var albumSummaries: [String] {
+        albums.map { album in
+            if let year = album.year, year > 0 {
+                return "\(album.title) (\(year))"
+            }
+            return album.title
+        }
+    }
+
+    private var insightTarget: AIMusicInsightTarget {
+        .artist(
+            id: artist.id,
+            name: artist.name,
+            albumCount: albums.isEmpty ? artist.albumCount : albums.count,
+            songCount: artistSongCount,
+            albumSummaries: albumSummaries
+        )
+    }
 
     var body: some View {
         List {
+            header
+                .listRowSeparator(.hidden)
+                .listRowBackground(Color.clear)
+
             if isLoading && albums.isEmpty {
                 HStack {
                     Spacer()
@@ -59,8 +123,68 @@ struct ArtistView: View {
         .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .navigationTitle(artist.name)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showAIInsight = true
+                } label: {
+                    Label("AI 艺人档案", systemImage: "sparkles")
+                }
+            }
+        }
+        .sheet(isPresented: $showAIInsight) {
+            AIMusicInsightSheet(
+                target: insightTarget,
+                artworkURL: representativeArtworkURL,
+                accountKey: NaviLyricsStore.accountCacheKey(for: client),
+                legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client),
+                onInsightReady: { cachedInsight = $0 }
+            )
+        }
+        .onAppear { reloadCachedInsight() }
         .task(id: loadRevision) { await load() }
         .refreshable { await load() }
+    }
+
+    private var header: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 14) {
+                LibraryArtwork(url: representativeArtworkURL, size: 84)
+                    .shadow(color: .black.opacity(0.12), radius: 10, y: 5)
+
+                VStack(alignment: .leading, spacing: 5) {
+                    Text(artist.name)
+                        .font(.title3.bold())
+                        .lineLimit(2)
+                    if !statsSubtitle.isEmpty {
+                        Text(statsSubtitle)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+
+            AIMusicInsightPreviewCard(
+                title: "AI 艺人档案",
+                emptyPrompt: "点击生成歌手简介、风格脉络与代表作导赏",
+                unconfiguredPrompt: "前往设置配置 DeepSeek API Key 以解锁艺人简介",
+                insight: cachedInsight,
+                isAIConfigured: settings.aiConfiguration != nil
+            ) {
+                showAIInsight = true
+            }
+        }
+        .padding(.vertical, 6)
+    }
+
+    private func reloadCachedInsight() {
+        cachedInsight = AIMusicInsightCache.shared.load(
+            accountKey: NaviLyricsStore.accountCacheKey(for: client),
+            legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client),
+            targetKey: insightTarget.cacheKey
+        )
     }
 
     private func load() async {

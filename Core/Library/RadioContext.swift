@@ -18,6 +18,40 @@ nonisolated struct RadioContext: Sendable {
         self.salt = salt
     }
 
+    static func artistTokens(_ artist: String) -> Set<String> {
+        Set(orderedArtistTokens(artist))
+    }
+
+    static func primaryArtistKey(_ artist: String) -> String {
+        orderedArtistTokens(artist).first ?? artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func artistsOverlap(_ lhs: String, _ rhs: String) -> Bool {
+        let left = artistTokens(lhs)
+        let right = artistTokens(rhs)
+        guard !left.isEmpty, !right.isEmpty else { return false }
+        return !left.isDisjoint(with: right)
+    }
+
+    private static func orderedArtistTokens(_ artist: String) -> [String] {
+        var normalized = artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return [] }
+        for separator in [" feat. ", " ft. ", " featuring ", " with ", " x ", " × ",
+                          "(feat.", "（feat.", "(ft.", "（ft.", "∕", "/", "、", "，", ",", "&", ";", "；"] {
+            normalized = normalized.replacingOccurrences(of: separator, with: "\u{1f}")
+        }
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "()（）[]"))
+        var result: [String] = []
+        var seen = Set<String>()
+        for piece in normalized.components(separatedBy: "\u{1f}") {
+            let token = piece.trimmingCharacters(in: trimSet)
+            if !token.isEmpty, seen.insert(token).inserted {
+                result.append(token)
+            }
+        }
+        return result
+    }
+
     static func recordingKey(_ song: SubsonicSong) -> String {
         recordingKey(artist: song.artist, title: song.title, id: song.id)
     }
@@ -25,10 +59,21 @@ nonisolated struct RadioContext: Sendable {
     private static func recordingKey(artist: String, title: String, id: String) -> String {
         guard !artist.isEmpty, !title.isEmpty else { return id }
         var name = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        for suffix in ["(live)", "（live）", "(remastered)", " - live", "（现场版）", "(现场版)"] where name.hasSuffix(suffix) {
-            name.removeLast(suffix.count)
+        let suffixes = [
+            "(live)", "（live）", "(remastered)", " - live", "（现场版）", "(现场版)",
+            "(taylor's version)", "(deluxe)", "(deluxe edition)", "(acoustic)",
+            "(explicit)", "(from the vault)"
+        ]
+        var stripped = true
+        while stripped {
+            stripped = false
+            for suffix in suffixes where name.hasSuffix(suffix) {
+                name.removeLast(suffix.count)
+                name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                stripped = true
+            }
         }
-        return artist.lowercased() + "\u{1f}" + name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return primaryArtistKey(artist) + "\u{1f}" + name
     }
 
     func intentBonus(for song: SubsonicSong) -> Double {
@@ -36,7 +81,7 @@ nonisolated struct RadioContext: Sendable {
         for byte in song.id.utf8 { hash = (hash ^ UInt64(byte)) &* 1099511628211 }
         // Small, stable per-request variation, never a final shuffle.
         var bonus = Double((hash ^ (hash >> 32)) % 1000) / 100
-        if !song.artist.isEmpty && recent.contains(where: { $0.artist == song.artist }) { bonus += 8 }
+        if !song.artist.isEmpty && recent.contains(where: { Self.artistsOverlap($0.artist, song.artist) }) { bonus += 8 }
         if let style = song.genre?.lowercased(), !style.isEmpty,
            recent.contains(where: { $0.genre?.lowercased() == style }) { bonus += 7 }
         if let seed {
@@ -56,7 +101,7 @@ nonisolated struct RadioContext: Sendable {
             if first.mood != "unknown", first.mood == second.mood { bonus += 9 }
             if first.energy != "unknown", first.energy == second.energy { bonus += 4 }
         }
-        if !artist.isEmpty, artist.lowercased() == song.artist.lowercased() { bonus -= 65 }
+        if Self.artistsOverlap(artist, song.artist) { bonus -= 65 }
         return bonus
     }
 
@@ -100,7 +145,8 @@ nonisolated struct RadioContext: Sendable {
                 } else if let seed {
                     score += transition(from: seed.id, artist: seed.artist, genre: seed.genre, bpm: seed.bpm, to: song)
                 }
-                if !song.artist.isEmpty, counts[song.artist.lowercased(), default: 0] >= 2 { score -= 200 }
+                let artistKey = Self.primaryArtistKey(song.artist)
+                if !artistKey.isEmpty, counts[artistKey, default: 0] >= 2 { score -= 200 }
                 let isKnown = favoriteIDs.contains(song.id) || behavior[song.id]?.hasPositiveSignal == true
                 switch result.count % 5 {
                 case 0: if isKnown { score += 24 }
@@ -113,7 +159,8 @@ nonisolated struct RadioContext: Sendable {
                 if score > bestScore { best = i; bestScore = score }
             }
             let selected = pool.remove(at: best)
-            counts[selected.song.artist.lowercased(), default: 0] += 1
+            let selectedKey = Self.primaryArtistKey(selected.song.artist)
+            if !selectedKey.isEmpty { counts[selectedKey, default: 0] += 1 }
             result.append(PersonalizedRecommendation(song: selected.song, reason: selected.reason, score: bestScore))
         }
         return result

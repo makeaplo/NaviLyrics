@@ -3,6 +3,7 @@ import SwiftUI
 struct AlbumView: View {
     let client: SubsonicClient
     let album: SubsonicAlbum
+    @Environment(AppSettings.self) private var settings
     @Environment(PlayerStore.self) private var player
     @Environment(FavoritesStore.self) private var favorites
     @Environment(\.playerPresentation) private var playerPresentation
@@ -14,6 +15,7 @@ struct AlbumView: View {
     @State private var loadRevision = 0
     @State private var requestRevision = UUID()
     @State private var showAIInsight = false
+    @State private var cachedInsight: AIMusicInsight?
 
     var body: some View {
         List {
@@ -81,9 +83,11 @@ struct AlbumView: View {
                     size: 400
                 ),
                 accountKey: NaviLyricsStore.accountCacheKey(for: client),
-                legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client)
+                legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client),
+                onInsightReady: { cachedInsight = $0 }
             )
         }
+        .onAppear { reloadCachedInsight() }
         .task(id: loadRevision) { await load() }
         .refreshable { await load() }
     }
@@ -141,8 +145,26 @@ struct AlbumView: View {
                 .buttonStyle(.bordered)
                 .disabled(songs.isEmpty)
             }
+
+            AIMusicInsightPreviewCard(
+                title: "AI 专辑导赏",
+                emptyPrompt: "点击生成创作背景、编曲特点与听感导赏",
+                unconfiguredPrompt: "前往设置配置 DeepSeek API Key 以解锁专辑导赏",
+                insight: cachedInsight,
+                isAIConfigured: settings.aiConfiguration != nil
+            ) {
+                showAIInsight = true
+            }
         }
         .padding(.vertical, 8)
+    }
+
+    private func reloadCachedInsight() {
+        cachedInsight = AIMusicInsightCache.shared.load(
+            accountKey: NaviLyricsStore.accountCacheKey(for: client),
+            legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client),
+            targetKey: "album-\(album.id)"
+        )
     }
 
     private func songRow(

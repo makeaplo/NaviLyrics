@@ -8,7 +8,7 @@ enum LibraryRoute: Hashable {
     case history(ListeningHistoryListKind)
 }
 
-enum MainTab: Hashable {
+nonisolated enum MainTab: Hashable, Sendable {
     case home
     case library
     case playlists
@@ -50,6 +50,7 @@ struct RootView: View {
     @State private var miniPlayerFrame: CGRect = .zero
     @State private var isPlayerMounted = false
     @State private var isPlayerExpanded = false
+    @State private var playerReturnTracker = PlayerReturnTracker<MainTab>()
 
     var body: some View {
         Group {
@@ -68,6 +69,7 @@ struct RootView: View {
         }
         .animation(statusAnimation, value: session.status)
         .onChange(of: selectedTab) { _, newTab in
+            playerReturnTracker.handleTabSwitch(to: newTab)
             navigationPath = NavigationPath()
             AnalyticsEventStore.shared.trackUI("tab_switch", screen: "\(newTab)")
         }
@@ -151,6 +153,7 @@ struct RootView: View {
                 isPlayerPresented = false
                 isPlayerMounted = false
                 isPlayerExpanded = false
+                playerReturnTracker.cancel()
                 navigationPath = NavigationPath()
                 homePath = NavigationPath()
                 libraryPath = NavigationPath()
@@ -235,18 +238,37 @@ struct RootView: View {
                         isPlayerPresented = false
                     },
                     onOpenAlbum: { album in
+                        playerReturnTracker.recordJumpFromPlayer(
+                            tab: selectedTab,
+                            depthBeforePush: activeNavigationPathCount
+                        )
                         isPlayerPresented = false
                         pushToActiveNavigationPath(album)
                     },
                     onOpenArtist: { artist in
+                        playerReturnTracker.recordJumpFromPlayer(
+                            tab: selectedTab,
+                            depthBeforePush: activeNavigationPathCount
+                        )
                         isPlayerPresented = false
                         pushToActiveNavigationPath(artist)
                     }
                 )
             }
         }
+        .onChange(of: activeNavigationPathCount) { _, newDepth in
+            if playerReturnTracker.handleNavigationDepthChange(
+                tab: selectedTab,
+                newDepth: newDepth,
+                hasCurrentSong: player.currentSong != nil,
+                isPlayerPresented: isPlayerPresented
+            ) {
+                isPlayerPresented = true
+            }
+        }
         .onChange(of: isPlayerPresented) { _, presented in
             if presented {
+                playerReturnTracker.handlePlayerPresented()
                 AnalyticsEventStore.shared.trackUI("open_player", screen: "\(selectedTab)")
                 if !isPlayerMounted {
                     isPlayerExpanded = false
@@ -411,6 +433,19 @@ struct RootView: View {
                     .toolbar(.visible, for: .navigationBar)
                 }
             }
+    }
+
+    private var activeNavigationPathCount: Int {
+        if #available(iOS 26.1, *) {
+            switch selectedTab {
+            case .home: return homePath.count
+            case .library: return libraryPath.count
+            case .playlists: return playlistsPath.count
+            case .search: return searchPath.count
+            }
+        } else {
+            return navigationPath.count
+        }
     }
 
     private func pushToActiveNavigationPath<Value: Hashable>(_ value: Value) {

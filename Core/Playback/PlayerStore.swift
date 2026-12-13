@@ -1316,6 +1316,7 @@ final class PlayerStore {
             playbackIntentRevision &+= 1
             pendingHeartbeatAdvance = nil
             currentTrackSeekCount += 1
+            crossfadeDeck.cancelAll(restoreVolumeOn: player)
         }
         let upperBound = duration > 0 ? duration : max(time, 0)
         let target = min(max(time, 0), upperBound)
@@ -2206,6 +2207,25 @@ final class PlayerStore {
         return ["entryID": entry.uuidString, "source": currentSourceContext.rawValue,
                 "automatic": "\(recommendedEntryIDs.contains(entry))",
                 "position": "\(index)", "playedSeconds": "\(Int(accumulatedPlaybackTime))"]
+    }
+
+    func recommendationFeedbackProperties(songID: String, action: String) -> [String: String] {
+        var fields: [String: String]
+        if currentSong?.id == songID {
+            fields = recommendationAttribution ?? [
+                "source": currentSourceContext.rawValue,
+                "automatic": "false",
+            ]
+        } else {
+            fields = [
+                "source": "other",
+                "automatic": "false",
+            ]
+        }
+        fields["songID"] = songID
+        fields["action"] = action
+        fields["engine"] = RadioContext.version
+        return fields
     }
 
     private func emitPlaybackEvent(_ kind: PlaybackEventKind) {

@@ -547,10 +547,17 @@ struct PlayerView: View {
         guard let client = session.client else { return }
         let subsonicSong = song.asSubsonicSong(isStarred: isCurrentSongFavorite)
         Task {
-            if let liked = await favorites.toggle(song: subsonicSong, using: client) {
-                AnalyticsEventStore.shared.trackUI("recommendation_feedback", screen: "player",
-                    properties: ["songID": song.id, "action": liked ? "favorite" : "unfavorite",
-                                 "engine": RadioContext.version])
+            if let liked = await favorites.toggle(song: subsonicSong, using: client),
+               !session.isDemoMode {
+                let properties = player.recommendationFeedbackProperties(
+                    songID: song.id,
+                    action: liked ? "favorite" : "unfavorite"
+                )
+                AnalyticsEventStore.shared.trackUI(
+                    "recommendation_feedback",
+                    screen: "player",
+                    properties: properties
+                )
             }
         }
     }
@@ -1707,6 +1714,7 @@ private struct IdentifiableURL: Identifiable {
 /// Clean bottom sheet for player & lyrics actions — avoids iOS Liquid Glass floating Menu
 /// vibrancy text flickering over animated lyrics and gives every action a full unclipped line.
 private struct PlayerMoreActionsSheet: View {
+    @Environment(NavidromeSession.self) private var session
     @Environment(PlaybackBehaviorStore.self) private var behavior
     @Environment(PlayerStore.self) private var player
     let song: NowPlayingSong
@@ -1799,11 +1807,17 @@ private struct PlayerMoreActionsSheet: View {
                     Button {
                         behavior.setSnoozed(!snoozed, songID: song.id)
                         if !snoozed { player.removeAutomaticUpcoming(songID: song.id) }
-                        AnalyticsEventStore.shared.trackUI(
-                            "recommendation_feedback", screen: "player",
-                            properties: ["songID": song.id, "action": snoozed ? "undo" : "snooze_30d",
-                                         "engine": RadioContext.version]
-                        )
+                        if !session.isDemoMode {
+                            let properties = player.recommendationFeedbackProperties(
+                                songID: song.id,
+                                action: snoozed ? "undo" : "snooze_30d"
+                            )
+                            AnalyticsEventStore.shared.trackUI(
+                                "recommendation_feedback",
+                                screen: "player",
+                                properties: properties
+                            )
+                        }
                     } label: {
                         Label(snoozed ? "恢复推荐这首歌" : "30 天内不推荐这首歌",
                               systemImage: snoozed ? "arrow.uturn.backward" : "moon.zzz")
