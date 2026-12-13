@@ -304,6 +304,12 @@ final class AppSettings {
             defaults.set(aiRadioAnalysis, forKey: "ai.radioAnalysis")
         }
     }
+    var museAcousticRadioEnabled = false {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(museAcousticRadioEnabled, forKey: "muse.acousticRadioEnabled")
+        }
+    }
 
     var aiAutoTranslateLyrics: Bool = true {
         didSet {
@@ -597,6 +603,7 @@ final class AppSettings {
             }
         }
         loadBoolean("ai.radioAnalysis", into: &aiRadioAnalysis)
+        loadBoolean("muse.acousticRadioEnabled", into: &museAcousticRadioEnabled)
         loadBoolean("ai.autoTranslateLyrics", into: &aiAutoTranslateLyrics)
         aiAPIKey = aiKeyStore.load() ?? ""
     }

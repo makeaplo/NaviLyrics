@@ -455,6 +455,9 @@
         <button type="button" class="tab-btn" data-tab="issues">
           曲库异常销项台 <span id="issues-badge" class="badge b-red hidden">0</span>
         </button>
+        <button type="button" class="tab-btn" data-tab="muse">
+          AudioMuse 声学库 <span id="muse-badge" class="badge b-muted">未导入</span>
+        </button>
       </nav>
     </div>
   </header>
@@ -619,6 +622,57 @@
           </div>
         </div>
         <div id="issues-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+      </div>
+    </section>
+
+    <!-- TAB 5: AUDIOMUSE ACOUSTIC PACK & SIMILARITY INSPECTOR -->
+    <section id="tab-muse" class="tab-panel hidden">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">AudioMuse 特征包状态（iPhone local-v3 数据源）</h2>
+              <div class="card-sub">从官方 Backup &amp; Restore .sql 提取 200 维单位向量 + BPM + 能量百分位（已禁用异常 scale）</div>
+            </div>
+          </div>
+          <div id="muse-status-body"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">导入官方 .sql 备份生成特征包</h2>
+              <div class="card-sub">在 AudioMuse 左侧 Administration → Backup and Restore 导出 .sql 后直接上传</div>
+            </div>
+          </div>
+          <div style="display:flex;flex-direction:column;gap:10px;">
+            <input id="muse-file-input" type="file" accept=".sql,text/plain" style="padding:8px;" />
+            <div style="display:flex;flex-wrap:wrap;gap:8px;">
+              <button id="btn-muse-upload" type="button" class="btn btn-primary">上传 .sql 并生成特征包</button>
+              <button id="btn-muse-scan" type="button" class="btn">扫描 data/muse_import/ 导入</button>
+            </div>
+            <div id="muse-import-msg" class="card-sub">上传后原子切换，解析失败不影响旧版特征包。</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">声学相似试算器（在手机开启 local-v3 前，先直接看任意一首歌的 Top-10 近邻）</h2>
+            <div class="card-sub">纯 200 维余弦相似度 + BPM / 能量差实时检索</div>
+          </div>
+          <div class="controls">
+            <input id="muse-search-input" type="text" placeholder="搜歌名或歌手，如 Cruel Summer / 晴天…" style="min-width:220px;" />
+            <label style="font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
+              <input id="muse-exclude-same" type="checkbox" checked /> 排除同主唱
+            </label>
+          </div>
+        </div>
+        <div id="muse-search-results" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
+        <div id="muse-similar-result" class="table-wrap">
+          <div class="empty">导入特征包后，在上方搜索并点选任意一首歌，即可查看 Top-10 声学相似曲目。</div>
+        </div>
       </div>
     </section>
   </main>
@@ -796,6 +850,7 @@
       renderRecommendations(d.recommendations);
       renderHealth(d.health);
       renderIssues(d.issues);
+      renderMuseStatus(d.muse);
     }
 
     function renderKPIs(o) {
@@ -1276,6 +1331,176 @@
       else sessionStorage.removeItem('nl_analytics_token');
       document.getElementById('auth-modal').classList.remove('open');
       loadDashboard();
+    });
+
+    // --- Tab 5: AudioMuse Feature Pack & Similarity Inspector ---
+    let selectedMuseSeedID = null;
+
+    function renderMuseStatus(m) {
+      const badge = document.getElementById('muse-badge');
+      const body = document.getElementById('muse-status-body');
+      if (!m || m.status !== 'ok') {
+        badge.textContent = '未导入';
+        badge.className = 'badge b-muted';
+        body.innerHTML = '<div class="empty" style="padding:18px 8px;">尚未导入 AudioMuse 备份。从 AudioMuse 导出 .sql 后在右侧一键上传即可生成特征包。</div>';
+        return;
+      }
+      badge.textContent = `${m.trackCount} 首`;
+      badge.className = 'badge b-green';
+      const st = m.stats || {};
+      const vecKB = m.files && m.files.vectors ? Math.round(m.files.vectors.bytes / 1024) : 0;
+      const trkKB = m.files && m.files.tracks ? Math.round(m.files.tracks.bytes / 1024) : 0;
+      const shaShort = m.files && m.files.vectors ? String(m.files.vectors.sha256 || '').slice(0, 12) : '—';
+      body.innerHTML = `
+        <div class="bar-row" style="padding:4px 0;"><span>已导出有效曲目（200 维向量）</span><strong>${m.trackCount} 首</strong></div>
+        <div class="bar-row" style="padding:4px 0;"><span>特征包体积（tracks + vectors）</span><strong>${trkKB + vecKB} KB（${trkKB} + ${vecKB} KB）</strong></div>
+        <div class="bar-row" style="padding:4px 0;"><span>BPM 分布（最小 / 中位 / 最大）</span><strong class="mono">${st.bpmMin ?? '—'} / ${st.bpmMedian ?? '—'} / ${st.bpmMax ?? '—'}</strong></div>
+        <div class="bar-row" style="padding:4px 0;"><span>生成时间 / 来源</span><span class="card-sub">${esc(fmtTime(m.generatedAt))} · ${esc(m.sourceFile || '')}</span></div>
+        <div class="bar-row" style="padding:4px 0;"><span>快照号 / 向量 SHA-256</span><span class="card-sub mono">${esc(m.snapshotID)} · ${esc(shaShort)}</span></div>
+      `;
+    }
+
+    async function runMuseSearch() {
+      const q = (document.getElementById('muse-search-input').value || '').trim();
+      const wrap = document.getElementById('muse-search-results');
+      if (!state.data || !state.data.muse || state.data.muse.status !== 'ok') {
+        wrap.innerHTML = '';
+        return;
+      }
+      try {
+        const res = await fetch('/api/v1/muse/search?limit=12&q=' + encodeURIComponent(q), { headers: authHeaders() });
+        if (!res.ok) return;
+        const j = await res.json();
+        const items = j.items || [];
+        if (!items.length) {
+          wrap.innerHTML = '<span class="card-sub">特征包内没有匹配的歌曲</span>';
+          return;
+        }
+        wrap.innerHTML = items.map(t => `
+          <button type="button" class="btn btn-sm muse-seed-btn" data-song-id="${esc(t.id)}"
+            style="${selectedMuseSeedID === t.id ? 'border-color:var(--accent);background:var(--accent-soft);color:var(--accent);' : ''}">
+            ${esc(t.title)} <span style="opacity:0.7;">— ${esc(t.author)}</span>
+          </button>
+        `).join('');
+        wrap.querySelectorAll('.muse-seed-btn').forEach(btn => {
+          btn.addEventListener('click', () => loadMuseSimilar(btn.dataset.songId));
+        });
+      } catch {}
+    }
+
+    async function loadMuseSimilar(songID) {
+      if (!songID) return;
+      selectedMuseSeedID = songID;
+      runMuseSearch();
+      const same = document.getElementById('muse-exclude-same').checked ? '0' : '1';
+      const el = document.getElementById('muse-similar-result');
+      el.innerHTML = '<div class="empty">正在计算 200 维余弦相似度…</div>';
+      try {
+        const res = await fetch(`/api/v1/muse/similar?songID=${encodeURIComponent(songID)}&limit=10&sameArtist=${same}`, { headers: authHeaders() });
+        const j = await res.json();
+        if (!res.ok || j.status !== 'ok') {
+          el.innerHTML = `<div class="empty">${esc(j.message || '计算失败')}</div>`;
+          return;
+        }
+        const s = j.seed;
+        const rows = j.neighbors || [];
+        el.innerHTML = `
+          <div style="padding:10px 12px;border-radius:10px;background:var(--card-2);border:1px solid var(--border);margin-bottom:12px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:center;">
+            <div>
+              <span class="badge b-accent">种子曲</span>
+              <strong style="margin-left:6px;">${esc(s.title)}</strong>
+              <span class="card-sub"> — ${esc(s.author)}${s.album ? ' · ' + esc(s.album) : ''}</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <span class="badge b-blue mono">BPM ${s.bpm ?? '—'}</span>
+              <span class="badge b-green mono">能量分位 ${s.energyPct != null ? Math.round(s.energyPct * 100) + '%' : '—'}</span>
+              ${(s.mood || []).map(m => `<span class="badge b-muted">${esc(m)}</span>`).join('')}
+            </div>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>#</th><th>候选曲目 / 歌手</th><th class="num">声学相似度</th>
+                <th class="num">BPM（差值）</th><th class="num">能量分位</th><th>氛围标签</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows.map((n, i) => {
+                const bpmBadge = n.bpmDiff == null ? 'b-muted' : (n.bpmDiff <= 12 ? 'b-green' : (n.bpmDiff <= 25 ? 'b-blue' : 'b-amber'));
+                return `
+                  <tr>
+                    <td class="mono">${i + 1}</td>
+                    <td>
+                      <div style="font-weight:600;">${esc(n.title)}</div>
+                      <div class="card-sub">${esc(n.author)}${n.album ? ' · ' + esc(n.album) : ''}</div>
+                    </td>
+                    <td class="num"><span class="badge b-accent mono">${(n.similarity * 100).toFixed(1)}%</span></td>
+                    <td class="num"><span class="badge ${bpmBadge} mono">${n.bpm ?? '—'}${n.bpmDiff != null ? ' (Δ' + n.bpmDiff + ')' : ''}</span></td>
+                    <td class="num mono">${n.energyPct != null ? Math.round(n.energyPct * 100) + '%' : '—'}</td>
+                    <td>${(n.mood || []).map(m => `<span class="badge b-muted" style="margin-right:4px;">${esc(m)}</span>`).join('')}</td>
+                  </tr>
+                `;
+              }).join('')}
+            </tbody>
+          </table>
+        `;
+      } catch (err) {
+        el.innerHTML = `<div class="empty">请求失败：${esc(err.message || err)}</div>`;
+      }
+    }
+
+    document.getElementById('btn-muse-upload').addEventListener('click', async () => {
+      const input = document.getElementById('muse-file-input');
+      const msg = document.getElementById('muse-import-msg');
+      const file = input.files && input.files[0];
+      if (!file) { toast('请先选择从 AudioMuse 导出的 .sql 备份文件'); return; }
+      msg.textContent = `正在上传并解析 ${file.name}（${(file.size / 1048576).toFixed(1)} MB）…`;
+      try {
+        const res = await fetch('/api/v1/muse/import?filename=' + encodeURIComponent(file.name), {
+          method: 'POST',
+          headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' },
+          body: file
+        });
+        const j = await res.json();
+        if (!res.ok) throw new Error(j.message || ('HTTP ' + res.status));
+        msg.textContent = `导入成功！已生成 ${j.trackCount} 首特征包（快照 ${j.snapshotID}）。`;
+        toast(`已导入 ${j.trackCount} 首 AudioMuse 声学特征 ✓`);
+        await loadDashboard();
+        runMuseSearch();
+      } catch (err) {
+        msg.textContent = '导入失败：' + (err.message || err);
+        toast('导入失败');
+      }
+    });
+
+    document.getElementById('btn-muse-scan').addEventListener('click', async () => {
+      const msg = document.getElementById('muse-import-msg');
+      msg.textContent = '正在扫描 data/muse_import/ 下最新 .sql 备份…';
+      try {
+        const res = await fetch('/api/v1/muse/import', {
+          method: 'POST',
+          headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mode: 'scan' })
+        });
+        const j = await res.json();
+        if (!res.ok) throw new Error(j.message || ('HTTP ' + res.status));
+        msg.textContent = `扫描导入成功！来源 ${j.sourceFile}，共 ${j.trackCount} 首。`;
+        toast(`已导入 ${j.trackCount} 首 AudioMuse 声学特征 ✓`);
+        await loadDashboard();
+        runMuseSearch();
+      } catch (err) {
+        msg.textContent = '扫描失败：' + (err.message || err);
+        toast('扫描导入失败');
+      }
+    });
+
+    let museSearchTimer = null;
+    document.getElementById('muse-search-input').addEventListener('input', () => {
+      clearTimeout(museSearchTimer);
+      museSearchTimer = setTimeout(runMuseSearch, 180);
+    });
+    document.getElementById('muse-exclude-same').addEventListener('change', () => {
+      if (selectedMuseSeedID) loadMuseSimilar(selectedMuseSeedID);
     });
 
     loadDashboard();

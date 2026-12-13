@@ -136,7 +136,14 @@ nonisolated struct PersonalizedRecommendationEngine {
         }
 
         if let radio {
-            return radio.sequence(scored, behavior: behaviorByID, favoriteIDs: favoriteIDs, now: now, limit: limit)
+            return radio.sequence(
+                scored,
+                behavior: behaviorByID,
+                favoriteIDs: favoriteIDs,
+                timeOfDayProfile: timeOfDayProfile,
+                now: now,
+                limit: limit
+            )
         }
 
         let preferred = scored.filter { item in

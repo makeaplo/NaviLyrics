@@ -14,21 +14,43 @@ import json
 import os
 import re
 import sqlite3
+import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+_SERVER_DIR = str(Path(__file__).resolve().parent)
+if _SERVER_DIR not in sys.path:
+    sys.path.insert(0, _SERVER_DIR)
+
+from muse_pack import MusePackStore  # noqa: E402
+
 HOST = os.environ.get("NAVILYRICS_HOST", "0.0.0.0")
 PORT = int(os.environ.get("NAVILYRICS_PORT", "8787"))
 DATA_DIR = Path(os.environ.get("NAVILYRICS_DATA_DIR", "/data"))
 INGEST_TOKEN = os.environ.get("NAVILYRICS_INGEST_TOKEN", "").strip()
 MAX_BODY_BYTES = int(os.environ.get("NAVILYRICS_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
-SERVER_VERSION = "0.7.4"
+MAX_MUSE_IMPORT_BYTES = int(os.environ.get("NAVILYRICS_MAX_MUSE_IMPORT_BYTES", str(128 * 1024 * 1024)))
+SERVER_VERSION = "0.7.5"
 SCHEMA_MIGRATION = 3
-CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07", "dashboard_v1"]
+CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07", "dashboard_v1", "muse_pack_v1"]
 DASHBOARD_HTML_PATH = Path(__file__).resolve().with_name("dashboard.html")
+
+_MUSE_STORE_LOCK = threading.Lock()
+_MUSE_STORE_INSTANCE: MusePackStore | None = None
+_MUSE_STORE_DIR: Path | None = None
+
+
+def get_muse_store() -> MusePackStore:
+    global _MUSE_STORE_INSTANCE, _MUSE_STORE_DIR
+    with _MUSE_STORE_LOCK:
+        if _MUSE_STORE_INSTANCE is None or _MUSE_STORE_DIR != DATA_DIR:
+            _MUSE_STORE_INSTANCE = MusePackStore(DATA_DIR)
+            _MUSE_STORE_DIR = DATA_DIR
+        return _MUSE_STORE_INSTANCE
 
 DB_LOCK = threading.Lock()
 
@@ -1243,6 +1265,7 @@ def build_dashboard(days_param: str = "all", build_param: str = "all") -> dict[s
             ],
         },
         "issues": all_issues,
+        "muse": get_muse_store().get_manifest(),
     }
 
 
@@ -1261,6 +1284,14 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
         raw = html.encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_bytes(self, status_code: int, raw: bytes, content_type: str) -> None:
+        self.send_response(status_code)
+        self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
@@ -1330,16 +1361,156 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             self._send_json(200, list_track_issues(status_filter))
             return
 
+        if path == "/api/v1/muse/manifest":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            self._send_json(200, get_muse_store().get_manifest())
+            return
+
+        if path == "/api/v1/muse/tracks":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            raw = get_muse_store().read_tracks_bytes()
+            if raw is None:
+                self._send_json(404, {"status": "empty", "message": "No AudioMuse pack imported yet"})
+                return
+            self._send_bytes(200, raw, "application/json; charset=utf-8")
+            return
+
+        if path == "/api/v1/muse/vectors":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            raw = get_muse_store().read_vectors_bytes()
+            if raw is None:
+                self._send_json(404, {"status": "empty", "message": "No AudioMuse pack imported yet"})
+                return
+            self._send_bytes(200, raw, "application/octet-stream")
+            return
+
+        if path == "/api/v1/muse/search":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            q = (qs.get("q") or [""])[0]
+            try:
+                limit = int((qs.get("limit") or ["20"])[0])
+            except ValueError:
+                limit = 20
+            items = get_muse_store().search_tracks(q, limit=limit)
+            self._send_json(200, {"status": "ok", "count": len(items), "items": items})
+            return
+
+        if path == "/api/v1/muse/similar":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            song_id = (qs.get("songID") or [""])[0].strip()
+            if not song_id:
+                self._send_json(400, {"status": "error", "message": "Missing songID parameter"})
+                return
+            try:
+                limit = int((qs.get("limit") or ["10"])[0])
+            except ValueError:
+                limit = 10
+            same_artist = (qs.get("sameArtist") or ["0"])[0] in ("1", "true", "yes")
+            result = get_muse_store().find_similar(
+                song_id=song_id,
+                limit=limit,
+                exclude_same_artist=not same_artist,
+            )
+            code = 200 if result.get("status") == "ok" else 404
+            self._send_json(code, result)
+            return
+
         self._send_json(404, {"status": "error", "message": "Not Found"})
 
+    def _handle_muse_import(self, qs: dict[str, list[str]]) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(400, {"status": "error", "message": "Invalid Content-Length"})
+            return
+
+        if length < 0 or length > MAX_MUSE_IMPORT_BYTES:
+            self._send_json(413, {"status": "error", "message": "Backup SQL too large (max 128 MB)"})
+            return
+
+        store = get_muse_store()
+        if length == 0:
+            try:
+                manifest = store.import_latest_from_import_dir()
+                self._send_json(200, manifest)
+            except FileNotFoundError as exc:
+                self._send_json(404, {"status": "error", "message": str(exc)})
+            except ValueError as exc:
+                self._send_json(400, {"status": "error", "message": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"status": "error", "message": str(exc)})
+            return
+
+        source_name = (qs.get("filename") or ["upload.sql"])[0].strip() or "upload.sql"
+        source_name = Path(source_name).name
+        tmp_path: Path | None = None
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                prefix="muse_upload_",
+                suffix=".sql",
+                dir=str(DATA_DIR),
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    tmp.write(chunk)
+                    remaining -= len(chunk)
+
+            # Allow small JSON body {"mode": "scan"} to trigger directory import
+            if length < 512:
+                head = tmp_path.read_bytes().strip()
+                if head.startswith(b"{"):
+                    try:
+                        obj = json.loads(head.decode("utf-8"))
+                        if isinstance(obj, dict) and obj.get("mode") == "scan":
+                            manifest = store.import_latest_from_import_dir()
+                            self._send_json(200, manifest)
+                            return
+                    except Exception:
+                        pass
+
+            manifest = store.import_sql_file(tmp_path, source_name=source_name)
+            self._send_json(200, manifest)
+        except FileNotFoundError as exc:
+            self._send_json(404, {"status": "error", "message": str(exc)})
+        except ValueError as exc:
+            self._send_json(400, {"status": "error", "message": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"status": "error", "message": str(exc)})
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
     def do_POST(self) -> None:
-        path = self.path.split("?", 1)[0]
-        if path not in ("/api/v1/ingest", "/api/v1/issues/resolve"):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+        if path not in ("/api/v1/ingest", "/api/v1/issues/resolve", "/api/v1/muse/import"):
             self._send_json(404, {"status": "error", "message": "Not Found"})
             return
 
         if not self._is_authorized():
             self._send_json(401, {"status": "error", "message": "Unauthorized"})
+            return
+
+        if path == "/api/v1/muse/import":
+            self._handle_muse_import(qs)
             return
 
         try:

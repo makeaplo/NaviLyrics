@@ -481,8 +481,11 @@ private struct ConnectionSettingsView: View {
 private struct PlaybackSettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
+    @Environment(LibrarySongCatalogStore.self) private var catalog
     @Environment(ScrobbleSyncStore.self) private var scrobbleSync
     @State private var isFlushingScrobbles = false
+    @State private var museMatchSummary: String?
+    private var museStore: MuseFeatureStore { MuseFeatureStore.shared }
 
     var body: some View {
         @Bindable var settings = settings
@@ -522,6 +525,74 @@ private struct PlaybackSettingsView: View {
             }
 
             Section {
+                Toggle("开启 AudioMuse 声学心动推荐（local-v3）", isOn: $settings.museAcousticRadioEnabled)
+                    .disabled(session.isDemoMode)
+
+                if !session.isDemoMode {
+                    let account = session.activeLibraryIdentifier
+                    let activeSnapshot = museStore.activeAccount == account ? museStore.snapshot : nil
+                    if let activeSnapshot {
+                        if let museMatchSummary {
+                            LabeledContent("可信匹配", value: museMatchSummary)
+                        } else {
+                            LabeledContent("本地特征缓存", value: "\(activeSnapshot.trackCount) 首（200 维）")
+                        }
+                        if let syncedAt = museStore.lastSyncedAt {
+                            LabeledContent(
+                                "上次同步",
+                                value: syncedAt.formatted(date: .abbreviated, time: .shortened)
+                            )
+                        }
+                    } else {
+                        LabeledContent("本地特征缓存", value: "未同步（当前使用 local-v2）")
+                    }
+
+                    Button {
+                        Task {
+                            _ = await museStore.syncIfEligible(
+                                settings: settings,
+                                activeServerURL: session.client?.baseURL.absoluteString,
+                                account: account,
+                                isDemoMode: session.isDemoMode,
+                                force: true
+                            )
+                        }
+                    } label: {
+                        HStack {
+                            Text("立即同步 NAS 特征包")
+                            Spacer()
+                            if museStore.isSyncing {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(museStore.isSyncing || account.isEmpty)
+
+                    if activeSnapshot != nil {
+                        Button("清除本地特征缓存", role: .destructive) {
+                            museStore.clearCache(for: account)
+                        }
+                        .disabled(museStore.isSyncing)
+                    }
+
+                    if let statusMsg = museStore.lastStatusMessage {
+                        Text(statusMsg)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let errorMsg = museStore.lastErrorMessage {
+                        Label(errorMsg, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            } header: {
+                Text("AudioMuse 声学心动推荐")
+            } footer: {
+                Text("通过现有 NAS 看板服务在 Wi-Fi 下离线同步 ~1 MB 声学特征包（200 维声音向量 + BPM + 能量）。听歌与切歌时绝不访问 AudioMuse；关闭或无缓存时自动退回 local-v2，不影响已排好的队列。")
+            }
+
+            Section {
                 Toggle("同步听歌记录到 Navidrome (Scrobble)", isOn: $settings.scrobbleEnabled)
 
                 if settings.scrobbleEnabled, !session.isDemoMode {
@@ -557,6 +628,40 @@ private struct PlaybackSettingsView: View {
         }
         .navigationTitle("播放与音质")
         .navigationBarTitleDisplayMode(.inline)
+        .task(id: "\(session.activeLibraryIdentifier)|\(museStore.snapshot?.snapshotID ?? "")|\(catalog.availableSongs(for: session.activeLibraryIdentifier).count)") {
+            guard !session.isDemoMode else {
+                museMatchSummary = nil
+                return
+            }
+            let account = session.activeLibraryIdentifier
+            museStore.activate(account: account)
+            guard let snap = museStore.snapshot else {
+                museMatchSummary = nil
+                return
+            }
+            let librarySongs = catalog.availableSongs(for: account)
+            guard !librarySongs.isEmpty else {
+                museMatchSummary = nil
+                return
+            }
+            let report = await Task.detached(priority: .utility) {
+                snap.matchReport(for: librarySongs)
+            }.value
+            museMatchSummary = "\(report.matched) / \(librarySongs.count) 首"
+                + (report.conflicts > 0 ? "（隔离 \(report.conflicts)）" : "")
+        }
+        .onChange(of: settings.museAcousticRadioEnabled) { _, enabled in
+            guard enabled, !session.isDemoMode else { return }
+            let account = session.activeLibraryIdentifier
+            Task {
+                _ = await museStore.syncIfEligible(
+                    settings: settings,
+                    activeServerURL: session.client?.baseURL.absoluteString,
+                    account: account,
+                    isDemoMode: session.isDemoMode
+                )
+            }
+        }
     }
 }
 

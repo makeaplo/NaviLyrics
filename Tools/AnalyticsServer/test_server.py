@@ -202,12 +202,13 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(body)["status"], "ok")
 
-        # Health includes dashboard_v1
+        # Health includes dashboard_v1 & muse_pack_v1
         code, body = _dispatch(self.srv.AnalyticsHandler, "GET", "/health")
         self.assertEqual(code, 200)
         health = json.loads(body)
-        self.assertEqual(health["serverVersion"], "0.7.4")
+        self.assertEqual(health["serverVersion"], "0.7.5")
         self.assertIn("dashboard_v1", health["capabilities"])
+        self.assertIn("muse_pack_v1", health["capabilities"])
 
         # Dashboard HTML served on / and /dashboard
         for route in ("/", "/dashboard"):
@@ -259,6 +260,90 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
 
         code, _ = _dispatch(self.srv.AnalyticsHandler, "GET", "/dashboard")
         self.assertEqual(code, 200)
+
+        code, _ = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/manifest")
+        self.assertEqual(code, 401)
+        code, _ = _dispatch(
+            self.srv.AnalyticsHandler,
+            "GET",
+            "/api/v1/muse/manifest",
+            headers={"Authorization": "Bearer my-secret-token"},
+        )
+        self.assertEqual(code, 200)
+
+    def test_muse_sql_import_pack_similarity_and_corrupt_rejection(self) -> None:
+        import hashlib
+        import struct
+
+        def _vec_hex(v0: float, v1: float) -> str:
+            vals = [0.0] * 200
+            vals[0] = v0
+            vals[1] = v1
+            return r"\\x" + struct.pack("<200f", *vals).hex()
+
+        sample_sql = "\n".join([
+            "-- Fake AudioMuse pg_dump",
+            "COPY public.score (item_id, title, author, album, album_artist, tempo, key, scale, mood_vector, energy, other_features, year, rating, file_path, search_u) FROM stdin;",
+            "id_a\tCruel Summer\tTaylor Swift\tLover\tTaylor Swift\t85.2\tA\tminor\tpop:0.9,bright:0.6\t0.25\t\\N\t2019\t\\N\t/music/a.flac\tcruel",
+            "id_b\tCool\tDua Lipa\tFuture Nostalgia\tDua Lipa\t89.3\tB\tminor\tpop:0.8,dance:0.7\t0.27\t\\N\t2020\t\\N\t/music/b.flac\tcool",
+            "id_c\tStyle\tTaylor Swift\t1989\tTaylor Swift\t95.0\tD\tminor\tpop:0.85\t0.24\t\\N\t2014\t\\N\t/music/c.flac\tstyle",
+            "id_d\tAcoustic Ballad\tAdele\t21\tAdele\t68.0\tC\tminor\tcalm:0.9\t0.05\t\\N\t2011\t\\N\t/music/d.flac\tacoustic",
+            r"\.",
+            "COPY public.embedding (item_id, embedding) FROM stdin;",
+            f"id_a\t{_vec_hex(1.0, 0.1)}",
+            f"id_b\t{_vec_hex(0.98, 0.12)}",
+            f"id_c\t{_vec_hex(0.99, 0.11)}",
+            f"id_d\t{_vec_hex(0.0, 1.0)}",
+            r"\.",
+            "",
+        ]).encode("utf-8")
+
+        # Upload import
+        code, body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/muse/import?filename=test_backup.sql",
+            sample_sql,
+        )
+        self.assertEqual(code, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["status"], "ok")
+        self.assertEqual(manifest["trackCount"], 4)
+        self.assertEqual(manifest["dimensions"], 200)
+        self.assertEqual(manifest["files"]["vectors"]["bytes"], 4 * 200 * 4)
+
+        # Verify tracks & vectors SHA-256 match manifest
+        code, tracks_raw = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/tracks")
+        self.assertEqual(code, 200)
+        self.assertEqual(hashlib.sha256(tracks_raw).hexdigest(), manifest["files"]["tracks"]["sha256"])
+
+        code, vecs_raw = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/vectors")
+        self.assertEqual(code, 200)
+        self.assertEqual(hashlib.sha256(vecs_raw).hexdigest(), manifest["files"]["vectors"]["sha256"])
+
+        # Search & similarity (excluding same artist Taylor Swift -> Cool must beat Acoustic Ballad)
+        code, search_body = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/search?q=cruel")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(search_body)["items"][0]["id"], "id_a")
+
+        code, sim_body = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/similar?songID=id_a&limit=5&sameArtist=0")
+        self.assertEqual(code, 200)
+        sim = json.loads(sim_body)
+        neighbor_ids = [n["id"] for n in sim["neighbors"]]
+        self.assertEqual(neighbor_ids, ["id_b", "id_d"])
+        self.assertGreater(sim["neighbors"][0]["similarity"], 0.99)
+
+        # Corrupt SQL must be rejected with 400 and leave existing valid pack intact
+        code, _ = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/muse/import?filename=broken.sql",
+            b"SELECT 1; -- not an AudioMuse dump",
+        )
+        self.assertEqual(code, 400)
+        code, after_body = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/manifest")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(after_body)["snapshotID"], manifest["snapshotID"])
 
 
 if __name__ == "__main__":

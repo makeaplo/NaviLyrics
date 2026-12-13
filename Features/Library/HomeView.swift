@@ -644,22 +644,23 @@ struct HomeView: View {
         let seed = player.currentSong
         var avoid = Set(player.queue.suffix(12).map(\.id))
         if let seed { avoid.insert(seed.id) }
-        let selected = await RadioPlanner.choose(
+        let selection = await RadioPlanner.chooseWithMetadata(
             from: candidates, seed: nil, recent: player.recentQualifiedSongs,
             avoiding: avoid, behavior: behavior, favorites: starred,
             settings: settings, session: session, limit: 12
         )
         guard stillRequested(expectedIntent: startIntent) else { return }
-        guard !selected.isEmpty else {
+        guard !selection.songs.isEmpty else {
             quickShuffleError = "暂时没有可推荐的歌曲，请检查曲库或稍后再试。"
             return
         }
-        let queue = selected.map { client.makeNowPlayingSong(from: $0) }
+        let queue = selection.songs.map { client.makeNowPlayingSong(from: $0) }
+        player.activeRecommendationEngine = selection.engine
         player.load(queue: queue, startingAt: 0, shuffle: false, source: .heartbeatMode)
         player.setHeartbeatMode(true)
         AnalyticsEventStore.shared.trackUI(
             "start_heartbeat_mode", screen: "home",
-            properties: ["initialCount": "\(queue.count)", "fastStart": "\(fastStart)", "engine": RadioContext.version]
+            properties: ["initialCount": "\(queue.count)", "fastStart": "\(fastStart)", "engine": selection.engine]
         )
         playerPresentation.wrappedValue = true
     }

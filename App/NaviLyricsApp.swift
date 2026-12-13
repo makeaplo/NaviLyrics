@@ -99,7 +99,7 @@ struct NaviLyricsApp: App {
             if !session.isDemoMode, var fields = player?.recommendationAttribution {
                 fields["songID"] = event.song.id
                 fields["outcome"] = event.kind.rawValue
-                fields["engine"] = RadioContext.version
+                fields["engine"] = player?.activeRecommendationEngine ?? RadioContext.version
                 AnalyticsEventStore.shared.trackUI("recommendation_outcome", screen: "player", properties: fields)
             }
             if event.kind == .qualified,
@@ -117,7 +117,7 @@ struct NaviLyricsApp: App {
                 }
             }
         }
-        player.onHeartbeatReplenishNeeded = { [weak session, weak catalog, weak settings, weak favorites, weak behavior] seed, recent, excludedIDs in
+        player.onHeartbeatReplenishNeeded = { [weak player, weak session, weak catalog, weak settings, weak favorites, weak behavior] seed, recent, excludedIDs in
             guard let session, session.status == .connected, let client = session.client,
                   let catalog, let behavior, let settings else { return [] }
             let account = session.activeLibraryIdentifier
@@ -127,20 +127,21 @@ struct NaviLyricsApp: App {
                 songs = (try? await catalog.songs(for: session.albums, using: client)) ?? []
             }
             guard !Task.isCancelled, session.activeLibraryIdentifier == account else { return [] }
-            let selected = await RadioPlanner.choose(
+            let selection = await RadioPlanner.chooseWithMetadata(
                 from: songs.isEmpty ? starred : songs, seed: seed, recent: recent, avoiding: excludedIDs,
                 behavior: behavior, favorites: starred, settings: settings, session: session, limit: 10
             )
             guard !Task.isCancelled, session.activeLibraryIdentifier == account,
                   let currentClient = session.client else { return [] }
+            player?.activeRecommendationEngine = selection.engine
             if !session.isDemoMode {
                 AnalyticsEventStore.shared.trackUI(
                     "heartbeat_mode_replenish", screen: "player",
-                    properties: ["engine": RadioContext.version, "count": "\(selected.count)",
+                    properties: ["engine": selection.engine, "count": "\(selection.songs.count)",
                                  "seedSongID": seed.id, "candidateCount": "\(songs.isEmpty ? starred.count : songs.count)"]
                 )
             }
-            return selected.map { currentClient.makeNowPlayingSong(from: $0) }
+            return selection.songs.map { currentClient.makeNowPlayingSong(from: $0) }
         }
         NetworkPathMonitor.shared.onNetworkRouteChanged = { [weak session, weak player, weak settings, weak scrobbleSync, weak analyticsReporter] in
             guard let session,

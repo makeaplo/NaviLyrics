@@ -6,16 +6,74 @@ nonisolated struct RadioContext: Sendable {
     let recent: [NowPlayingSong]
     let avoidIDs: Set<String>
     let tags: [String: RadioTag]
+    let museSnapshot: MuseFeatureSnapshot?
     let salt: UInt64
     static let version = "local-v2"
+    static let acousticVersion = "local-v3"
 
     init(seed: NowPlayingSong?, recent: [NowPlayingSong], avoidIDs: Set<String>,
-         tags: [String: RadioTag] = [:], salt: UInt64 = .random(in: .min ... .max)) {
+         tags: [String: RadioTag] = [:], museSnapshot: MuseFeatureSnapshot? = nil,
+         salt: UInt64 = .random(in: .min ... .max)) {
         self.seed = seed
         self.recent = Array(recent.suffix(5))
         self.avoidIDs = avoidIDs
         self.tags = tags
+        self.museSnapshot = museSnapshot
         self.salt = salt
+    }
+
+    var effectiveVersion: String {
+        museSnapshot != nil ? Self.acousticVersion : Self.version
+    }
+
+    static func compositeV3Score(
+        preference: Double,
+        similarity: Double,
+        recent: Double,
+        tempoEnergy: Double,
+        freshness: Double,
+        timeOfDay: Double
+    ) -> Double {
+        (0.30 * preference
+         + 0.25 * similarity
+         + 0.15 * recent
+         + 0.15 * tempoEnergy
+         + 0.10 * freshness
+         + 0.05 * timeOfDay) * 100.0
+    }
+
+    static func percentileRanks(_ values: [Double?]) -> [Double] {
+        let valid = values.compactMap { $0 }.sorted()
+        guard valid.count > 1 else {
+            return Array(repeating: 0.5, count: values.count)
+        }
+        var firstIndex: [Double: Int] = [:]
+        var lastIndex: [Double: Int] = [:]
+        for (i, v) in valid.enumerated() {
+            if firstIndex[v] == nil { firstIndex[v] = i }
+            lastIndex[v] = i
+        }
+        let denom = Double(valid.count - 1)
+        return values.map { val in
+            guard let val, let lo = firstIndex[val], let hi = lastIndex[val] else { return 0.5 }
+            return (Double(lo + hi) * 0.5) / denom
+        }
+    }
+
+    /// Combines relative rank separation (for dense clusters) with min-max magnitude
+    /// (so sparse acoustic twins keep a meaningful lead over unrelated tracks).
+    static func normalizedSimilarity(_ values: [Double?]) -> [Double] {
+        let valid = values.compactMap { $0 }
+        guard valid.count > 1, let minV = valid.min(), let maxV = valid.max(), maxV - minV > 1e-6 else {
+            return Array(repeating: 0.5, count: values.count)
+        }
+        let ranks = percentileRanks(values)
+        let span = maxV - minV
+        return zip(values, ranks).map { val, rank in
+            guard let val else { return 0.5 }
+            let scaled = (val - minV) / span
+            return 0.5 * rank + 0.5 * scaled
+        }
     }
 
     static func artistTokens(_ artist: String) -> Set<String> {
@@ -106,7 +164,8 @@ nonisolated struct RadioContext: Sendable {
     }
 
     func sequence(_ ranked: [ScoredSong], behavior: [String: PlaybackBehaviorSummary],
-                  favoriteIDs: Set<String>, now: Date, limit: Int) -> [PersonalizedRecommendation] {
+                  favoriteIDs: Set<String>, timeOfDayProfile: TimeOfDayAffinityProfile? = nil,
+                  now: Date, limit: Int) -> [PersonalizedRecommendation] {
         let recentIDs = avoidIDs.union(recent.map(\.id))
         let seedKey = seed.map { Self.recordingKey(artist: $0.artist, title: $0.title, id: $0.id) }
         var seen = Set<String>()
@@ -128,6 +187,20 @@ nonisolated struct RadioContext: Sendable {
             fresh = reserve.filter { seen.insert(Self.recordingKey($0.song)).inserted }
         }
         guard !fresh.isEmpty else { return [] }
+
+        if let muse = museSnapshot,
+           fresh.contains(where: { muse.trustedFeature(for: $0.song) != nil }) {
+            return sequenceV3(
+                fresh: fresh,
+                muse: muse,
+                behavior: behavior,
+                favoriteIDs: favoriteIDs,
+                timeOfDayProfile: timeOfDayProfile,
+                now: now,
+                limit: limit
+            )
+        }
+
         // Bound sequential scoring for large libraries while keeping discovery candidates.
         var pool = Array(fresh.prefix(180))
         pool += fresh.dropFirst(180).lazy.filter { behavior[$0.song.id]?.hasPositiveSignal != true && !favoriteIDs.contains($0.song.id) }.prefix(40)
@@ -158,6 +231,233 @@ nonisolated struct RadioContext: Sendable {
                 }
                 if score > bestScore { best = i; bestScore = score }
             }
+            let selected = pool.remove(at: best)
+            let selectedKey = Self.primaryArtistKey(selected.song.artist)
+            if !selectedKey.isEmpty { counts[selectedKey, default: 0] += 1 }
+            result.append(PersonalizedRecommendation(song: selected.song, reason: selected.reason, score: bestScore))
+        }
+        return result
+    }
+
+    private func tieBreaker(for songID: String) -> Double {
+        var hash = salt
+        for byte in songID.utf8 { hash = (hash ^ UInt64(byte)) &* 1099511628211 }
+        return Double((hash ^ (hash >> 32)) % 1000) / 1000.0
+    }
+
+    private func sequenceV3(
+        fresh: [ScoredSong],
+        muse: MuseFeatureSnapshot,
+        behavior: [String: PlaybackBehaviorSummary],
+        favoriteIDs: Set<String>,
+        timeOfDayProfile: TimeOfDayAffinityProfile?,
+        now: Date,
+        limit: Int
+    ) -> [PersonalizedRecommendation] {
+        // Dual recall: preference top 180 + up to 40 discovery + up to 40 whole-library acoustic neighbors.
+        var pool = Array(fresh.prefix(180))
+        pool += fresh.dropFirst(180).lazy.filter {
+            behavior[$0.song.id]?.hasPositiveSignal != true && !favoriteIDs.contains($0.song.id)
+        }.prefix(40)
+
+        var poolIDs = Set(pool.map(\.song.id))
+        let recallAnchor: MuseTrackFeature? = seed.flatMap { muse.trustedFeature(for: $0) }
+            ?? fresh.lazy.compactMap { muse.trustedFeature(for: $0.song) }.first
+        if let recallAnchor {
+            let freshByID = Dictionary(uniqueKeysWithValues: fresh.map { ($0.song.id, $0) })
+            let acousticIDs = muse.topSimilarSongIDs(
+                to: recallAnchor,
+                among: fresh.map(\.song),
+                excludedIDs: poolIDs,
+                limit: 40
+            )
+            for id in acousticIDs {
+                if let item = freshByID[id], poolIDs.insert(id).inserted {
+                    pool.append(item)
+                }
+            }
+        }
+
+        // Static per-candidate normalized signals
+        let prefRanks = Self.percentileRanks(pool.map { Optional($0.score) })
+        var prefByID = [String: Double](minimumCapacity: pool.count)
+        var recentByID = [String: Double](minimumCapacity: pool.count)
+        var freshnessByID = [String: Double](minimumCapacity: pool.count)
+        var todByID = [String: Double](minimumCapacity: pool.count)
+        var featureByID = [String: MuseTrackFeature](minimumCapacity: pool.count)
+
+        for (idx, item) in pool.enumerated() {
+            let song = item.song
+            prefByID[song.id] = prefRanks[idx]
+            if let f = muse.trustedFeature(for: song) {
+                featureByID[song.id] = f
+            }
+
+            if recent.isEmpty {
+                recentByID[song.id] = 0.5
+            } else {
+                let songGenre = song.genre?.lowercased()
+                let matches = recent.filter { r in
+                    let sameArtist = Self.artistsOverlap(r.artist, song.artist)
+                    let sameGenre = songGenre != nil && !(songGenre!.isEmpty) && r.genre?.lowercased() == songGenre
+                    return sameArtist || sameGenre
+                }.count
+                recentByID[song.id] = Double(matches) / Double(recent.count)
+            }
+
+            if let lastPlayed = behavior[song.id]?.lastPlayedAt {
+                let days = max(0, now.timeIntervalSince(lastPlayed) / 86_400)
+                freshnessByID[song.id] = min(1.0, days / 21.0)
+            } else {
+                freshnessByID[song.id] = 1.0
+            }
+
+            if let profile = timeOfDayProfile, !profile.isEmpty {
+                let songAff = profile.songAffinities[song.id] ?? 0
+                let artistLower = song.artist.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let artistAff = profile.artistAffinities[song.artist]
+                    ?? profile.artistAffinities.first {
+                        $0.key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == artistLower
+                    }?.value ?? 0
+                let combined = min(1.0, max(songAff, artistAff))
+                todByID[song.id] = combined > 0 ? combined : 0.5
+            } else {
+                todByID[song.id] = 0.5
+            }
+        }
+
+        let seedFeature = seed.flatMap { muse.trustedFeature(for: $0) }
+        let seedBPM = seedFeature?.bpm ?? seed?.bpm.map(Double.init)
+        let seedEnergyPct = seedFeature?.energyPct
+
+        func pairTempoEnergy(
+            refBPM: Double?,
+            refEnergy: Double?,
+            candBPM: Double?,
+            candEnergy: Double?
+        ) -> Double? {
+            let bpmScore: Double? = {
+                guard let b1 = refBPM, let b2 = candBPM,
+                      (30...260).contains(b1), (30...260).contains(b2) else { return nil }
+                let diff = abs(b1 - b2)
+                return diff <= 12 ? 1.0 : (diff <= 25 ? 0.6 : 0.2)
+            }()
+            let energyScore: Double? = {
+                guard let e1 = refEnergy, let e2 = candEnergy else { return nil }
+                return max(0, min(1, 1.0 - abs(e1 - e2)))
+            }()
+            switch (bpmScore, energyScore) {
+            case let (b?, e?): return (b + e) * 0.5
+            case let (b?, nil): return b
+            case let (nil, e?): return e
+            case (nil, nil): return nil
+            }
+        }
+
+        var result = [PersonalizedRecommendation]()
+        var counts = [String: Int]()
+
+        while result.count < limit && !pool.isEmpty {
+            let bridgeArtist: String
+            let lastFeature: MuseTrackFeature?
+            let lastBPM: Double?
+            let lastEnergyPct: Double?
+            if let last = result.last?.song {
+                bridgeArtist = last.artist
+                lastFeature = featureByID[last.id]
+                lastBPM = lastFeature?.bpm ?? last.bpm.map(Double.init)
+                lastEnergyPct = lastFeature?.energyPct
+            } else if let seed {
+                bridgeArtist = seed.artist
+                lastFeature = nil
+                lastBPM = nil
+                lastEnergyPct = nil
+            } else {
+                bridgeArtist = ""
+                lastFeature = nil
+                lastBPM = nil
+                lastEnergyPct = nil
+            }
+
+            // Smooth consecutive transition (65% previous track) while anchoring to seed (35%) to prevent chain drift.
+            let rawSims: [Double?] = pool.map { item in
+                guard let cf = featureByID[item.song.id] else { return nil }
+                switch (lastFeature, seedFeature) {
+                case let (lf?, sf?):
+                    guard let sLast = muse.cosineSimilarity(from: lf, to: cf),
+                          let sSeed = muse.cosineSimilarity(from: sf, to: cf) else { return nil }
+                    return 0.65 * sLast + 0.35 * sSeed
+                case let (lf?, nil):
+                    return muse.cosineSimilarity(from: lf, to: cf)
+                case let (nil, sf?):
+                    return muse.cosineSimilarity(from: sf, to: cf)
+                case (nil, nil):
+                    return nil
+                }
+            }
+            let simScores = Self.normalizedSimilarity(rawSims)
+
+            var best = 0
+            var bestScore = -Double.infinity
+            for (i, item) in pool.enumerated() {
+                let song = item.song
+                let cf = featureByID[song.id]
+                let candBPM = cf?.bpm ?? song.bpm.map(Double.init)
+                let candEnergy = cf?.energyPct
+
+                let teLast = result.isEmpty ? nil : pairTempoEnergy(
+                    refBPM: lastBPM,
+                    refEnergy: lastEnergyPct,
+                    candBPM: candBPM,
+                    candEnergy: candEnergy
+                )
+                let teSeed = pairTempoEnergy(
+                    refBPM: seedBPM,
+                    refEnergy: seedEnergyPct,
+                    candBPM: candBPM,
+                    candEnergy: candEnergy
+                )
+                let tempoEnergy: Double = {
+                    switch (teLast, teSeed) {
+                    case let (l?, s?): return 0.65 * l + 0.35 * s
+                    case let (l?, nil): return l
+                    case let (nil, s?): return s
+                    case (nil, nil): return 0.5
+                    }
+                }()
+
+                var score = Self.compositeV3Score(
+                    preference: prefByID[song.id] ?? 0.5,
+                    similarity: simScores[i],
+                    recent: recentByID[song.id] ?? 0.5,
+                    tempoEnergy: tempoEnergy,
+                    freshness: freshnessByID[song.id] ?? 1.0,
+                    timeOfDay: todByID[song.id] ?? 0.5
+                ) + tieBreaker(for: song.id)
+
+                if !bridgeArtist.isEmpty, Self.artistsOverlap(bridgeArtist, song.artist) {
+                    score -= 45
+                }
+                let artistKey = Self.primaryArtistKey(song.artist)
+                if !artistKey.isEmpty, counts[artistKey, default: 0] >= 2 {
+                    score -= 120
+                }
+
+                let isKnown = favoriteIDs.contains(song.id) || behavior[song.id]?.hasPositiveSignal == true
+                switch result.count % 5 {
+                case 0:
+                    // When starting fresh without a bridge seed, lead with a familiar track.
+                    if isKnown && (result.count > 0 || seed == nil) { score += 12 }
+                case 2: if !isKnown { score += 28 }
+                case 4:
+                    if let lastPlay = behavior[song.id]?.lastPlayedAt,
+                       now.timeIntervalSince(lastPlay) > 21 * 86_400 { score += 18 }
+                default: break
+                }
+
+                if score > bestScore { best = i; bestScore = score }
+            }
+
             let selected = pool.remove(at: best)
             let selectedKey = Self.primaryArtistKey(selected.song.artist)
             if !selectedKey.isEmpty { counts[selectedKey, default: 0] += 1 }

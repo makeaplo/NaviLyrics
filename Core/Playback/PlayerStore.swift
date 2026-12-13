@@ -177,6 +177,7 @@ final class PlayerStore {
         return recommendedEntryIDs.contains(queueEntryIDs[i])
     }
     private(set) var recentQualifiedSongs: [NowPlayingSong] = []
+    var activeRecommendationEngine: String = RadioContext.version
     @ObservationIgnored private(set) var playbackIntentRevision = 0
     private var failedItemGeneration: Int?
 
@@ -1286,6 +1287,7 @@ final class PlayerStore {
         queueEntryIDs = []
         recommendedEntryIDs.removeAll()
         recentQualifiedSongs.removeAll()
+        activeRecommendationEngine = RadioContext.version
         heartbeatPausedAfterClear = false
         currentSourceContext = .unknown
         originalQueueEntries = []
@@ -2224,7 +2226,7 @@ final class PlayerStore {
         }
         fields["songID"] = songID
         fields["action"] = action
-        fields["engine"] = RadioContext.version
+        fields["engine"] = activeRecommendationEngine
         return fields
     }
 
