@@ -132,7 +132,7 @@ struct ContentView: View {
                         )
                     )
                 }
-                .background(Color(uiColor: .systemGroupedBackground))
+                .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
                 .task(id: favorites.activeServerURL) {
                     guard !favorites.activeServerURL.isEmpty else { return }
                     await favorites.refresh(using: client)

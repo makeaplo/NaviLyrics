@@ -172,6 +172,10 @@ final class PlayerStore {
     private var heartbeatPausedAfterClear = false
     // Track occurrences, not song IDs: a manual insertion may duplicate a recommendation.
     private var recommendedEntryIDs: Set<UUID> = []
+    // Entries explicitly inserted ("下一首 / 稍后播放") or reordered by the user.
+    // Passive context tails from All Songs / Album / Playlist are kept separate so
+    // Heartbeat Mode can replace passive tails without losing manual inserts.
+    private var explicitManualEntryIDs: Set<UUID> = []
     private var currentEntryWasRecommended: Bool {
         guard let i = queueIndex, queueEntryIDs.indices.contains(i) else { return false }
         return recommendedEntryIDs.contains(queueEntryIDs[i])
@@ -284,6 +288,7 @@ final class PlayerStore {
         queue = [song]
         queueEntryIDs = [UUID()]
         recommendedEntryIDs = source == .heartbeatMode ? Set(queueEntryIDs) : []
+        explicitManualEntryIDs = []
         queueIndex = 0
         markQueueSnapshotDirty()
         loadCurrentSong(song, autoplay: autoplay)
@@ -335,8 +340,22 @@ final class PlayerStore {
             queueIndex = index
         }
         recommendedEntryIDs = source == .heartbeatMode ? Set(queueEntryIDs) : []
+        explicitManualEntryIDs = []
         markQueueSnapshotDirty()
-        loadCurrentSong(self.queue[queueIndex ?? 0], autoplay: autoplay)
+        let shouldSeedAllSongsHeartbeat = source == .allSongs
+            && !useShuffle
+            && isHeartbeatModeEnabled
+            && repeatMode != .one
+            && onHeartbeatReplenishNeeded != nil
+            && hasPassiveUpcomingTail
+        loadCurrentSong(
+            self.queue[queueIndex ?? 0],
+            autoplay: autoplay,
+            skipInitialHeartbeatCheck: shouldSeedAllSongsHeartbeat
+        )
+        if shouldSeedAllSongsHeartbeat {
+            requestHeartbeatReplenishNow(replacingRecommendations: true)
+        }
     }
 
     /// Rebuilds stream & artwork URLs for all queued songs after a dual-server route switch
@@ -427,9 +446,12 @@ final class PlayerStore {
         let newEntries = songs.map { (entryID: UUID(), song: $0) }
         if recommended {
             recommendedEntryIDs.formUnion(newEntries.map(\.entryID))
-        } else if heartbeatPausedAfterClear {
-            heartbeatPausedAfterClear = false
-            heartbeatStatusMessage = nil
+        } else {
+            explicitManualEntryIDs.formUnion(newEntries.map(\.entryID))
+            if heartbeatPausedAfterClear {
+                heartbeatPausedAfterClear = false
+                heartbeatStatusMessage = nil
+            }
         }
         queue.insert(contentsOf: songs, at: insertionIndex)
         queueEntryIDs.insert(contentsOf: newEntries.map(\.entryID), at: insertionIndex)
@@ -459,7 +481,8 @@ final class PlayerStore {
         outgoingPlayer: AVQueuePlayer? = nil,
         fadeDuration: TimeInterval = 0,
         preparedPlayer: AVQueuePlayer? = nil,
-        transitionID: String? = nil
+        transitionID: String? = nil,
+        skipInitialHeartbeatCheck: Bool = false
     ) {
         playbackIntentRevision &+= 1
         pendingHeartbeatAdvance = nil
@@ -595,7 +618,7 @@ final class PlayerStore {
             outgoingPlayer?.removeAllItems()
             persistPlaybackState(force: true)
         }
-        if !restoring {
+        if !restoring && !skipInitialHeartbeatCheck {
             checkHeartbeatReplenishIfNeeded()
         }
     }
@@ -622,6 +645,7 @@ final class PlayerStore {
         queueEntryIDs = restored.queueEntryIDs
         currentSourceContext = restored.source
         recommendedEntryIDs = restored.recommendedEntryIDs
+        explicitManualEntryIDs = restored.explicitManualEntryIDs
         heartbeatPausedAfterClear = isHeartbeatModeEnabled && restored.heartbeatPausedAfterClear
         queueIndex = restored.queueIndex
         queueRevision = restored.queueRevision
@@ -740,6 +764,7 @@ final class PlayerStore {
                 queueRevision: queueRevision,
                 source: currentSourceContext,
                 recommendedEntryIDs: recommendedEntryIDs,
+                explicitManualEntryIDs: explicitManualEntryIDs,
                 heartbeatPausedAfterClear: heartbeatPausedAfterClear
             )
             isQueueSnapshotDirty = false
@@ -790,6 +815,15 @@ final class PlayerStore {
         return max(0, queue.count - 1 - queueIndex)
     }
 
+    private var hasPassiveUpcomingTail: Bool {
+        guard let idx = queueIndex, queue.indices.contains(idx) else { return false }
+        ensureQueueEntryIDsAligned()
+        return queue.indices.dropFirst(idx + 1).contains { i in
+            let entryID = queueEntryIDs[i]
+            return !recommendedEntryIDs.contains(entryID) && !explicitManualEntryIDs.contains(entryID)
+        }
+    }
+
     func setHeartbeatMode(_ enabled: Bool) {
         guard isHeartbeatModeEnabled != enabled else {
             if enabled {
@@ -808,7 +842,11 @@ final class PlayerStore {
                 persistence.saveRepeatMode(.off)
             }
             heartbeatStatusMessage = "心动模式已开启 · 队列不足时自动续播"
-            checkHeartbeatReplenishIfNeeded()
+            if hasPassiveUpcomingTail, onHeartbeatReplenishNeeded != nil {
+                requestHeartbeatReplenishNow(replacingRecommendations: true)
+            } else {
+                checkHeartbeatReplenishIfNeeded()
+            }
         } else {
             cancelHeartbeatBatch()
         }
@@ -842,14 +880,25 @@ final class PlayerStore {
         }
         isHeartbeatReplenishing = true
         heartbeatStatusMessage = "心动模式正在挑选下一批曲目…"
-        // Appending should flow from the last queued song. A refresh replaces
-        // the automatic tail, so continue after the last manual selection.
-        let upcoming = queue.indices.dropFirst((queueIndex ?? 0) + 1)
-        let boundary = upcoming.last { !replacingRecommendations || !recommendedEntryIDs.contains(queueEntryIDs[$0]) }
+        ensureQueueEntryIDsAligned()
+        let currentIndex = queueIndex ?? 0
+        // Appending flows from the last queued song. Refreshing replaces both previous
+        // automatic recommendations and any passive source tail (e.g. All Songs A-Z),
+        // while strictly preserving explicit manual inserts ("下一首 / 稍后播放" / dragged rows).
+        let upcoming = queue.indices.dropFirst(currentIndex + 1)
+        let replaceable: Set<UUID> = replacingRecommendations
+            ? Set(upcoming.map { queueEntryIDs[$0] }.filter { !explicitManualEntryIDs.contains($0) })
+            : []
+        let boundary = upcoming.last { !replaceable.contains(queueEntryIDs[$0]) }
         let seed = boundary.map { queue[$0] } ?? current
         let recentWindow = recentQualifiedSongs.filter { $0.id != seed.id }
-        let replaceable = replacingRecommendations ? recommendedEntryIDs : []
-        let excludedIDs = Set(queue.suffix(80).map(\.id)).union(heartbeatRecentIDs)
+        let preservedHistoryIDs = queue.prefix(currentIndex + 1).suffix(40).map(\.id)
+        let preservedUpcomingIDs = upcoming
+            .filter { !replaceable.contains(queueEntryIDs[$0]) }
+            .map { queue[$0].id }
+        let excludedIDs = Set(preservedHistoryIDs)
+            .union(preservedUpcomingIDs)
+            .union(heartbeatRecentIDs)
         heartbeatReplenishTask = Task { @MainActor [weak self] in
             guard !Task.isCancelled else { return }
             let additions = await provider(seed, recentWindow, excludedIDs)
@@ -870,9 +919,17 @@ final class PlayerStore {
                 return
             }
 
+            self.ensureQueueEntryIDsAligned()
             let existingUpcomingIDs: Set<String> = {
-                guard let idx = self.queueIndex else { return [] }
-                return Set(self.queue.dropFirst(idx).map(\.id))
+                guard let idx = self.queueIndex, self.queue.indices.contains(idx) else { return [] }
+                var ids: Set<String> = [self.queue[idx].id]
+                for i in self.queue.indices.dropFirst(idx + 1) {
+                    let entryID = self.queueEntryIDs[i]
+                    if !replaceable.contains(entryID) || self.explicitManualEntryIDs.contains(entryID) {
+                        ids.insert(self.queue[i].id)
+                    }
+                }
+                return ids
             }()
             var seen = existingUpcomingIDs
             let filtered = additions.filter { seen.insert($0.id).inserted }
@@ -889,16 +946,18 @@ final class PlayerStore {
                 return
             }
             let toEnqueue = filtered
-            // Commit only after a usable result. Keep manual entries, moved rows and
+            // Commit only after a usable result. Keep explicit manual entries, moved rows and
             // songs already reached while waiting for the provider.
             if replacingRecommendations, let index = self.queueIndex {
-                let removed = replaceable.intersection(self.recommendedEntryIDs)
+                let removed = replaceable
+                    .subtracting(self.explicitManualEntryIDs)
                     .intersection(self.queueEntryIDs.dropFirst(index + 1))
                 for i in self.queueEntryIDs.indices.reversed() where removed.contains(self.queueEntryIDs[i]) {
                     self.queueEntryIDs.remove(at: i)
                     self.queue.remove(at: i)
                 }
                 self.recommendedEntryIDs.subtract(removed)
+                self.explicitManualEntryIDs.subtract(removed)
                 self.originalQueueEntries.removeAll { removed.contains($0.entryID) }
             }
             self.heartbeatRecentIDs.append(contentsOf: toEnqueue.map(\.id))
@@ -906,7 +965,9 @@ final class PlayerStore {
                 self.heartbeatRecentIDs = Array(self.heartbeatRecentIDs.suffix(80))
             }
             self.enqueue(toEnqueue, afterCurrent: false, recommended: true)
-            self.heartbeatStatusMessage = "心动模式已续播 \(toEnqueue.count) 首歌曲"
+            self.heartbeatStatusMessage = replacingRecommendations
+                ? "已为你挑选 \(toEnqueue.count) 首心动曲目"
+                : "心动模式已续播 \(toEnqueue.count) 首歌曲"
             self.updateRemoteCommandAvailability()
 
             if shouldAdvance,
@@ -1067,6 +1128,7 @@ final class PlayerStore {
             $0 < currentIndex
         }.count
         recommendedEntryIDs.subtract(removedEntryIDs)
+        explicitManualEntryIDs.subtract(removedEntryIDs)
         queueIndex = currentIndex - removedBeforeCurrent
         markQueueSnapshotDirty()
         persistPlaybackState(force: true)
@@ -1088,6 +1150,7 @@ final class PlayerStore {
         let item = queue.remove(at: source)
         let entryID = queueEntryIDs.remove(at: source)
         recommendedEntryIDs.remove(entryID)
+        explicitManualEntryIDs.insert(entryID)
         var insertionIndex = destination
         if source < destination {
             insertionIndex -= 1
@@ -1136,6 +1199,7 @@ final class PlayerStore {
         ensureQueueEntryIDsAligned()
         let removedEntryIDs = Set(queueEntryIDs.dropFirst(currentIndex + 1))
         recommendedEntryIDs.subtract(removedEntryIDs)
+        explicitManualEntryIDs.subtract(removedEntryIDs)
         queue = Array(queue.prefix(currentIndex + 1))
         queueEntryIDs = Array(queueEntryIDs.prefix(currentIndex + 1))
         if !originalQueueEntries.isEmpty {
@@ -1286,6 +1350,7 @@ final class PlayerStore {
         queue = []
         queueEntryIDs = []
         recommendedEntryIDs.removeAll()
+        explicitManualEntryIDs.removeAll()
         recentQualifiedSongs.removeAll()
         activeRecommendationEngine = RadioContext.version
         heartbeatPausedAfterClear = false

@@ -79,6 +79,8 @@ struct PlaylistsView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
         .contentMargins(.top, 4, for: .scrollContent)
         .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .trackTopHeaderFeather($headerFeatherProgress)

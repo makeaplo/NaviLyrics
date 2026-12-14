@@ -24,7 +24,8 @@ struct SettingsView: View {
     @State private var versionReportToast: String?
 
     var body: some View {
-        NavigationStack {
+        @Bindable var settings = settings
+        return NavigationStack {
             List {
                 // Top account & server summary card -> Level 2 ConnectionSettingsView
                 Section {
@@ -36,13 +37,13 @@ struct SettingsView: View {
                                 RoundedRectangle(cornerRadius: 11, style: .continuous)
                                     .fill(
                                         LinearGradient(
-                                            colors: [Color.pink, Color.purple, Color.indigo],
+                                            colors: [NaviTheme.vermilion, NaviTheme.warmCoral],
                                             startPoint: .topLeading,
                                             endPoint: .bottomTrailing
                                         )
                                     )
                                     .frame(width: 46, height: 46)
-                                Image(systemName: "waveform.path")
+                                Image(systemName: "opticaldisc.fill")
                                     .font(.title3.weight(.semibold))
                                     .foregroundStyle(.white)
                             }
@@ -62,6 +63,21 @@ struct SettingsView: View {
                         }
                         .padding(.vertical, 3)
                     }
+                }
+
+                // Appearance Theme Selector (Day Sleeve / Night Afterglow)
+                Section {
+                    Picker("外观主题", selection: $settings.appearancePreference) {
+                        ForEach(AppAppearancePreference.allCases) { mode in
+                            Text(mode.shortTitle).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+                } header: {
+                    Text("外观")
+                } footer: {
+                    Text(settings.appearancePreference.subtitle)
                 }
 
                 // 4 Focused Drill-Down Categories
@@ -525,7 +541,7 @@ private struct PlaybackSettingsView: View {
             }
 
             Section {
-                Toggle("开启 AudioMuse 声学心动推荐（local-v3）", isOn: $settings.museAcousticRadioEnabled)
+                Toggle("开启声学心动推荐", isOn: $settings.museAcousticRadioEnabled)
                     .disabled(session.isDemoMode)
 
                 if !session.isDemoMode {
@@ -533,9 +549,9 @@ private struct PlaybackSettingsView: View {
                     let activeSnapshot = museStore.activeAccount == account ? museStore.snapshot : nil
                     if let activeSnapshot {
                         if let museMatchSummary {
-                            LabeledContent("可信匹配", value: museMatchSummary)
+                            LabeledContent("曲库匹配", value: museMatchSummary)
                         } else {
-                            LabeledContent("本地特征缓存", value: "\(activeSnapshot.trackCount) 首（200 维）")
+                            LabeledContent("本地声音数据", value: "已缓存 \(activeSnapshot.trackCount) 首")
                         }
                         if let syncedAt = museStore.lastSyncedAt {
                             LabeledContent(
@@ -544,7 +560,7 @@ private struct PlaybackSettingsView: View {
                             )
                         }
                     } else {
-                        LabeledContent("本地特征缓存", value: "未同步（当前使用 local-v2）")
+                        LabeledContent("本地声音数据", value: "尚未同步")
                     }
 
                     Button {

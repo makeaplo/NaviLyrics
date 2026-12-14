@@ -11,6 +11,7 @@ struct PlayerView: View {
     var contentOpacity: Double = 1
     var contentScale: CGFloat = 1
     var onDismiss: (() -> Void)?
+    var onDisplayModeChanged: ((Bool) -> Void)?
     var onOpenAlbum: ((SubsonicAlbum) -> Void)?
     var onOpenArtist: ((SubsonicArtist) -> Void)?
     @Environment(AppSettings.self) private var settings
@@ -52,6 +53,7 @@ struct PlayerView: View {
         contentOpacity: Double = 1,
         contentScale: CGFloat = 1,
         onDismiss: (() -> Void)? = nil,
+        onDisplayModeChanged: ((Bool) -> Void)? = nil,
         onOpenAlbum: ((SubsonicAlbum) -> Void)? = nil,
         onOpenArtist: ((SubsonicArtist) -> Void)? = nil
     ) {
@@ -60,6 +62,7 @@ struct PlayerView: View {
         self.contentOpacity = contentOpacity
         self.contentScale = contentScale
         self.onDismiss = onDismiss
+        self.onDisplayModeChanged = onDisplayModeChanged
         self.onOpenAlbum = onOpenAlbum
         self.onOpenArtist = onOpenArtist
     }
@@ -73,6 +76,7 @@ struct PlayerView: View {
                     if displayMode == .coverFocus, let song = player.currentSong {
                         PlayerCoverFocusView(
                             song: song,
+                            isPlaying: player.isPlaying,
                             namespace: coverMorphNamespace,
                             artworkMatchID: "player-cover-morph",
                             isFavorite: isCurrentSongFavorite,
@@ -167,8 +171,12 @@ struct PlayerView: View {
                         resetCoverIdleTimer()
                     }
                 }
+                .onChange(of: displayMode, initial: true) { _, mode in
+                    onDisplayModeChanged?(mode == .coverFocus)
+                }
                 .onDisappear {
                     coverIdleTask?.cancel()
+                    onDisplayModeChanged?(false)
                 }
             }
             .padding(.top, safeAreaInsets.top)
@@ -179,12 +187,15 @@ struct PlayerView: View {
                 Button {
                     onDismiss?()
                 } label: {
-                    Capsule()
-                        .fill(.white.opacity(0.68))
-                        .frame(width: 38, height: 5)
-                        .padding(.top, safeAreaInsets.top + 8)
-                        .padding(.bottom, 10)
-                        .padding(.horizontal, 36)
+                    Image(systemName: "chevron.compact.down")
+                        .font(.system(size: 26, weight: .semibold))
+                        .foregroundStyle(
+                            NaviTheme.primaryInk(for: colorScheme)
+                                .opacity(colorScheme == .dark ? 0.44 : 0.30)
+                        )
+                        .padding(.top, safeAreaInsets.top + 2)
+                        .padding(.bottom, 8)
+                        .padding(.horizontal, 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -484,7 +495,7 @@ struct PlayerView: View {
                             } else {
                                 Image(systemName: isCurrentSongFavorite ? "heart.fill" : "heart")
                                     .font(.title3)
-                                    .foregroundStyle(isCurrentSongFavorite ? Color.pink : Color.primary)
+                                    .foregroundStyle(isCurrentSongFavorite ? NaviTheme.accent(for: colorScheme) : NaviTheme.primaryInk(for: colorScheme))
                                     .symbolEffect(.bounce, value: isCurrentSongFavorite)
                             }
                         }
@@ -518,7 +529,7 @@ struct PlayerView: View {
                 .accessibilityLabel("播放队列")
             }
         }
-        .padding(.top, 18)
+        .padding(.top, 22)
         .padding(.bottom, 10)
     }
 
@@ -1188,7 +1199,7 @@ private struct PlayerProgressSection: View {
                     .frame(height: trackHeight)
 
                 Capsule(style: .continuous)
-                    .fill(colorScheme == .dark ? Color.white : Color.accentColor)
+                    .fill(colorScheme == .dark ? NaviTheme.warmWhite : NaviTheme.vermilion)
                     .frame(width: filledWidth, height: trackHeight)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
@@ -1345,8 +1356,8 @@ private struct PlayerQueueView: View {
                                         Text(
                                             player.heartbeatStatusMessage
                                                 ?? (player.isHeartbeatModeEnabled
-                                                    ? "队列余量不足时自动续播，让音乐不停歇"
-                                                    : "开启后播完队列将自动 AI 续播相似曲目")
+                                                    ? "顺着当前听感自动衔接，保留你手动插播的歌"
+                                                    : "开启后按当前听感为你连续挑选相似曲目")
                                         )
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -1714,6 +1725,7 @@ private struct IdentifiableURL: Identifiable {
 /// Clean bottom sheet for player & lyrics actions — avoids iOS Liquid Glass floating Menu
 /// vibrancy text flickering over animated lyrics and gives every action a full unclipped line.
 private struct PlayerMoreActionsSheet: View {
+    @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
     @Environment(PlaybackBehaviorStore.self) private var behavior
     @Environment(PlayerStore.self) private var player
@@ -1748,7 +1760,8 @@ private struct PlayerMoreActionsSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        NavigationStack {
+        @Bindable var settings = settings
+        return NavigationStack {
             List {
                 Section {
                     HStack(spacing: 12) {
@@ -1851,6 +1864,12 @@ private struct PlayerMoreActionsSheet: View {
                 }
 
                 Section(lyricsHeader) {
+                    if hasLyrics {
+                        Toggle(isOn: $settings.lyricsTranslationEnabled) {
+                            Label("显示歌词翻译", systemImage: "character.book.closed")
+                        }
+                    }
+
                     if canPickOnlineLyrics {
                         Button(action: onPickOnlineLyrics) {
                             Label("挑选在线歌词版本 (LRCLIB)", systemImage: "globe")

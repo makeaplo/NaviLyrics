@@ -67,15 +67,15 @@ struct DynamicArtworkBackground: View {
     private var readabilityScrimColors: [Color] {
         if colorScheme == .dark {
             return [
-                Color.black.opacity(0.18),
-                Color.black.opacity(0.32),
-                Color.black.opacity(0.62),
+                NaviTheme.obsidianCanvas.opacity(0.16),
+                NaviTheme.obsidianCanvas.opacity(0.32),
+                NaviTheme.obsidianCanvas.opacity(0.68),
             ]
         }
         return [
-            Color(uiColor: .systemBackground).opacity(0.16),
-            Color(uiColor: .systemBackground).opacity(0.30),
-            Color(uiColor: .systemBackground).opacity(0.58),
+            NaviTheme.ivoryPaper.opacity(0.16),
+            NaviTheme.ivoryPaper.opacity(0.28),
+            NaviTheme.ivoryPaper.opacity(0.54),
         ]
     }
 

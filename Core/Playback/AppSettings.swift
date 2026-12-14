@@ -310,6 +310,12 @@ final class AppSettings {
             defaults.set(museAcousticRadioEnabled, forKey: "muse.acousticRadioEnabled")
         }
     }
+    var appearancePreference: AppAppearancePreference = .system {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(appearancePreference.rawValue, forKey: "appearance.preference")
+        }
+    }
 
     var aiAutoTranslateLyrics: Bool = true {
         didSet {
@@ -582,6 +588,10 @@ final class AppSettings {
         )
         analyticsEndpointURL = defaults.string(forKey: "analytics.endpointURL") ?? ""
         analyticsToken = defaults.string(forKey: "analytics.token") ?? ""
+        if let rawAppearance = defaults.string(forKey: "appearance.preference"),
+           let value = AppAppearancePreference(rawValue: rawAppearance) {
+            appearancePreference = value
+        }
     }
 
     private func loadAIPreferences() {

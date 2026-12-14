@@ -7,6 +7,7 @@ import SwiftUI
 /// Lyrics Mode after 8 seconds of inactivity (unless the track has no lyrics).
 struct PlayerCoverFocusView: View {
     let song: NowPlayingSong
+    let isPlaying: Bool
     let namespace: Namespace.ID
     let artworkMatchID: String
     let isFavorite: Bool
@@ -47,23 +48,23 @@ struct PlayerCoverFocusView: View {
 
             Spacer(minLength: 4)
 
-            // Enlarged floating album artwork — tap to immediately return to lyrics
+            // Tactile album sleeve with half-pulled spinning vinyl disc — tap to return to lyrics
             Button {
                 onUserInteraction()
                 if hasLyrics {
                     onReturnToLyrics()
                 }
             } label: {
-                LibraryArtwork(url: song.artworkURL, size: 224)
-                    .matchedGeometryEffect(id: artworkMatchID, in: namespace)
-                    .shadow(color: .black.opacity(0.42), radius: 26, y: 14)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 224 * 0.13, style: .continuous)
-                            .strokeBorder(.white.opacity(0.14), lineWidth: 0.5)
-                    }
+                VinylSleeveArtworkView(
+                    artworkURL: song.artworkURL,
+                    sleeveSize: 204,
+                    isPlaying: isPlaying,
+                    namespace: namespace,
+                    artworkMatchID: artworkMatchID
+                )
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(hasLyrics ? "专辑封面，点按返回全屏歌词" : "专辑封面")
+            .accessibilityLabel(hasLyrics ? "专辑封面与黑胶唱片，点按返回全屏歌词" : "专辑封面与黑胶唱片")
 
             Spacer(minLength: 4)
 
@@ -87,7 +88,7 @@ struct PlayerCoverFocusView: View {
                             } else {
                                 Image(systemName: isFavorite ? "heart.fill" : "heart")
                                     .font(.title3)
-                                    .foregroundStyle(isFavorite ? Color.pink : Color.primary)
+                                    .foregroundStyle(isFavorite ? NaviTheme.accent(for: colorScheme) : NaviTheme.primaryInk(for: colorScheme))
                                     .symbolEffect(.bounce, value: isFavorite)
                             }
                         }
@@ -183,12 +184,16 @@ struct PlayerCoverFocusView: View {
                 } label: {
                     Label("返回歌词", systemImage: "quote.bubble")
                         .font(.caption.weight(.medium))
-                        .foregroundStyle(.primary.opacity(0.9))
+                        .foregroundStyle(NaviTheme.primaryInk(for: colorScheme).opacity(0.9))
                         .padding(.horizontal, 10)
                         .padding(.vertical, 6)
                         .background(
                             Capsule(style: .continuous)
-                                .fill(Color.white.opacity(colorScheme == .dark ? 0.14 : 0.25))
+                                .fill(NaviTheme.coverGlassSurface(for: colorScheme))
+                        )
+                        .overlay(
+                            Capsule(style: .continuous)
+                                .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
                         )
                 }
                 .buttonStyle(.plain)
@@ -220,7 +225,7 @@ struct PlayerCoverFocusView: View {
             .buttonStyle(.plain)
             .accessibilityLabel("更多操作")
         }
-        .padding(.top, 10)
+        .padding(.top, 22)
     }
 
     @ViewBuilder
@@ -250,7 +255,7 @@ struct PlayerCoverFocusView: View {
                             }
                             Text("AI 赏析 ›")
                                 .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.purple)
+                                .foregroundStyle(NaviTheme.accent(for: colorScheme))
                                 .fixedSize()
                         }
 
@@ -277,7 +282,7 @@ struct PlayerCoverFocusView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "sparkles")
                                 .font(.caption)
-                                .foregroundStyle(.purple)
+                                .foregroundStyle(NaviTheme.accent(for: colorScheme))
                             Text(settings.aiConfiguration != nil ? "查看 DeepSeek AI 歌曲赏析" : "前往设置配置 DeepSeek 以解锁 AI 标签与赏析")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -294,11 +299,11 @@ struct PlayerCoverFocusView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color.white.opacity(colorScheme == .dark ? 0.10 : 0.22))
+                        .fill(NaviTheme.coverGlassSurface(for: colorScheme))
                 )
                 .overlay {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
+                        .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.6)
                 }
             }
             .buttonStyle(.plain)
@@ -407,17 +412,25 @@ struct PlayerCoverFocusView: View {
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
-            .foregroundStyle(isHighlighted ? Color.purple : Color.primary.opacity(0.9))
+            .foregroundStyle(
+                isHighlighted
+                    ? NaviTheme.accent(for: colorScheme)
+                    : NaviTheme.primaryInk(for: colorScheme).opacity(0.9)
+            )
             .frame(maxWidth: .infinity)
             .padding(.vertical, 8)
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(
                         isHighlighted
-                            ? Color.purple.opacity(0.2)
-                            : Color.white.opacity(colorScheme == .dark ? 0.10 : 0.22)
+                            ? NaviTheme.accent(for: colorScheme).opacity(0.18)
+                            : NaviTheme.coverGlassSurface(for: colorScheme)
                     )
             )
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
+            }
         }
         .buttonStyle(.plain)
     }

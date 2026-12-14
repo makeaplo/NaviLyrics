@@ -17,13 +17,18 @@ nonisolated struct ArtworkRGB: Equatable, Hashable, Sendable {
             .getHue(&hue, saturation: &saturation, brightness: &brightness, alpha: &alpha)
 
         if isDark {
-            let targetSat = min(max(saturation * 1.18, 0.24), 0.88)
-            let targetBright = min(max(brightness * 0.62 * boost, 0.16), 0.56)
+            // Night Afterglow: rich, deep cover-tinted twilight glow anchored toward obsidian
+            // so even bright white album covers keep warm-white lyrics effortlessly legible.
+            let targetSat = min(max(saturation * 1.15, 0.26), 0.82)
+            let targetBright = min(max(brightness * 0.50 * boost, 0.12), 0.44)
             return Color(hue: Double(hue), saturation: Double(targetSat), brightness: Double(targetBright))
         } else {
-            let targetSat = min(max(saturation * 0.42, 0.10), 0.36)
-            let targetBright = min(max(0.86 + brightness * 0.12 * boost, 0.84), 0.97)
-            return Color(hue: Double(hue), saturation: Double(targetSat), brightness: Double(targetBright))
+            // Day Sleeve: warm ivory paper (#F5F1E8) delicately tinted (~12%) by the album cover
+            // so light mode feels like fine printed liner notes rather than cold gray/cyan wash.
+            let tintStrength = min(max(0.11 * boost, 0.06), 0.16)
+            let paper = ArtworkRGB(red: 0.961, green: 0.945, blue: 0.910)
+            let tinted = ArtworkRGB.blend(paper, self, ratio: tintStrength)
+            return Color(red: tinted.red, green: tinted.green, blue: tinted.blue)
         }
     }
 

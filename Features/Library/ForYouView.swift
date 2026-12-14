@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct ForYouView: View {
+    @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
     @Environment(PlayerStore.self) private var player
     @Environment(ListeningHistoryStore.self) private var history
@@ -15,6 +16,7 @@ struct ForYouView: View {
     @State private var recommendationErrorMessage: String?
     @State private var recommendationReloadRevision = 0
     @State private var handledReloadRevision = 0
+    @State private var recommendationRefreshSalt: UInt64 = 0
     @State private var loadRevision = UUID()
     @State private var loadedRecommendationCount = 0
     @State private var totalRecommendationAlbums = 0
@@ -54,7 +56,8 @@ struct ForYouView: View {
                 .refreshable {
                     await session.refreshLibrary()
                     await favorites.refresh(using: client)
-                    await loadRecommendations(using: client, force: true)
+                    recommendationRefreshSalt &+= 1
+                    await loadRecommendations(using: client, force: true, forceCatalogReload: true)
                 }
             } else {
                 ProgressView("正在连接音乐库…")
@@ -124,6 +127,7 @@ struct ForYouView: View {
                 Text("为你推荐")
                 Spacer()
                 Button("刷新") {
+                    recommendationRefreshSalt &+= 1
                     recommendationReloadRevision &+= 1
                 }
                 .font(.caption.weight(.semibold))
@@ -149,6 +153,7 @@ struct ForYouView: View {
     }
 
     private var recommendationSignalSignature: String {
+        let account = session.activeLibraryIdentifier
         let behaviorSignature = behavior.items.map { item in
             [
                 item.id,
@@ -162,9 +167,24 @@ struct ForYouView: View {
             .map(\.id)
             .sorted()
             .joined(separator: ",")
+        let slot = ListeningTimeSlot.current().rawValue
+        let muted = behavior.mutedIDs().sorted().joined(separator: ",")
+        let museStore = MuseFeatureStore.shared
+        let museID: String = {
+            guard settings.museAcousticRadioEnabled, !session.isDemoMode else { return "off" }
+            if museStore.activeAccount == account {
+                return museStore.snapshot?.snapshotID ?? "empty"
+            }
+            return "pending"
+        }()
         return [
+            PersonalizedRecommendationEngine.forYouVersion,
+            museID,
+            "\(recommendationRefreshSalt)",
+            slot,
             behaviorSignature,
             favoriteSignature,
+            muted,
         ].joined(separator: "||")
     }
 
@@ -177,7 +197,8 @@ struct ForYouView: View {
 
     private func loadRecommendations(
         using client: SubsonicClient,
-        force: Bool = false
+        force: Bool = false,
+        forceCatalogReload: Bool = false
     ) async {
         let reloadRevision = recommendationReloadRevision
         let force = force || reloadRevision != handledReloadRevision
@@ -192,8 +213,13 @@ struct ForYouView: View {
         let librarySignature = account + "|" + session.albums.map(\.id).joined(separator: ",")
         let signalSignature = recommendationSignalSignature
 
+        let museSnapshot: MuseFeatureSnapshot? = (settings.museAcousticRadioEnabled && !session.isDemoMode)
+            ? MuseFeatureStore.shared.currentSnapshot(for: account)
+            : nil
+        let recentAnchors = player.recentQualifiedSongs
         let hasPersonalSignal = !favorites.songs.isEmpty
             || behavior.items.contains(where: \.hasPositiveSignal)
+            || (!recentAnchors.isEmpty && museSnapshot != nil)
         guard hasPersonalSignal else {
             handledReloadRevision = reloadRevision
             recommendations = []
@@ -226,7 +252,7 @@ struct ForYouView: View {
                 let loaded = try await catalog.songs(
                     for: session.albums,
                     using: client,
-                    force: force
+                    force: forceCatalogReload
                 ) { done, total in
                     guard loadRevision == revision,
                           session.activeLibraryIdentifier == account else {
@@ -258,10 +284,19 @@ struct ForYouView: View {
         }
 
         do {
+            let timeProfile = behavior.listeningProfile()
+            let usableMuse = museSnapshot.flatMap { snap in
+                candidateSongs.contains { snap.trustedFeature(for: $0) != nil } ? snap : nil
+            }
             let loaded = try await PersonalizedRecommendationEngine.recommendInBackground(
                 songs: candidateSongs,
                 behavior: behavior.items,
                 favorites: favorites.songs,
+                timeOfDayProfile: timeProfile,
+                excludedSongIDs: behavior.mutedIDs(),
+                museSnapshot: usableMuse,
+                recentAnchorSongs: recentAnchors,
+                refreshSalt: recommendationRefreshSalt,
                 limit: 8
             )
             guard loadRevision == revision, session.activeLibraryIdentifier == account,

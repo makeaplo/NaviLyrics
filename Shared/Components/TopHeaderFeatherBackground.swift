@@ -8,7 +8,7 @@ struct TopHeaderFeatherBackground: View {
     var visibility: Double
 
     private var baseColor: Color {
-        colorScheme == .dark ? .black : Color(uiColor: .systemGroupedBackground)
+        NaviTheme.canvasBackground(for: colorScheme)
     }
 
     var body: some View {

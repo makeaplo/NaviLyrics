@@ -129,7 +129,7 @@ struct NaviLyricsApp: App {
             guard !Task.isCancelled, session.activeLibraryIdentifier == account else { return [] }
             let selection = await RadioPlanner.chooseWithMetadata(
                 from: songs.isEmpty ? starred : songs, seed: seed, recent: recent, avoiding: excludedIDs,
-                behavior: behavior, favorites: starred, settings: settings, session: session, limit: 10
+                behavior: behavior, favorites: starred, settings: settings, session: session, limit: 12
             )
             guard !Task.isCancelled, session.activeLibraryIdentifier == account,
                   let currentClient = session.client else { return [] }
@@ -199,6 +199,8 @@ struct NaviLyricsApp: App {
                 .environment(sleepTimer)
                 .environment(scrobbleSync)
                 .environment(analyticsReporter)
+                .tint(NaviTheme.brandAccent)
+                .preferredColorScheme(settings.appearancePreference.preferredColorScheme)
                 .onChange(of: settings.crossfadeOption) { _, _ in player.refreshTransitionPreload() }
                 .onChange(of: settings.skipCrossfadeForSameAlbum) { _, _ in player.refreshTransitionPreload() }
                 .onChange(of: settings.aiRadioAnalysis) { _, _ in RadioTagStore.shared.cancel() }

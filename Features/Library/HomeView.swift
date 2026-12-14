@@ -29,6 +29,8 @@ struct HomeView: View {
     @State private var recommendationErrorMessage: String?
     @State private var recommendationReloadRevision = 0
     @State private var handledReloadRevision = 0
+    @State private var recommendationRefreshSalt: UInt64 = 0
+    @State private var recommendationEngine = PersonalizedRecommendationEngine.forYouVersion
     @State private var loadRevision = UUID()
     @State private var isStartingShuffle = false
     @State private var quickShuffleError: String?
@@ -48,10 +50,6 @@ struct HomeView: View {
 
                     quickListenSection(client: client)
 
-                    if hasRecapSignal {
-                        recapBannerSection
-                    }
-
                     if !visibleRecommendations.isEmpty || isLoadingRecommendations || recommendationErrorMessage != nil {
                         recommendationsSection(client: client)
                     }
@@ -63,6 +61,8 @@ struct HomeView: View {
                     recentPlaysSection(client: client)
                 }
                 .listStyle(.insetGrouped)
+                .scrollContentBackground(.hidden)
+                .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
                 .contentMargins(.top, 4, for: .scrollContent)
                 .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
                 .trackTopHeaderFeather($headerFeatherProgress)
@@ -80,7 +80,8 @@ struct HomeView: View {
                 .refreshable {
                     await session.refreshLibrary()
                     await favorites.refresh(using: client)
-                    await loadRecommendations(using: client, force: true)
+                    recommendationRefreshSalt &+= 1
+                    await loadRecommendations(using: client, force: true, forceCatalogReload: true)
                 }
             } else {
                 ProgressView("正在连接音乐库…")
@@ -127,24 +128,24 @@ struct HomeView: View {
 
     private var homeHeaderBar: some View {
         HStack(alignment: .center) {
-            Text("主页")
+            Text(NaviTheme.greeting())
                 .font(.system(size: 30, weight: .bold))
-                .foregroundStyle(.primary)
+                .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
             Spacer()
             Button {
                 showSettings = true
             } label: {
                 Image(systemName: "gearshape")
                     .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
                     .frame(width: 34, height: 34)
                     .background(
                         Circle()
-                            .fill(
-                                colorScheme == .dark
-                                    ? Color.white.opacity(0.11)
-                                    : Color.black.opacity(0.06)
-                            )
+                            .fill(NaviTheme.subtlePillSurface(for: colorScheme))
+                    )
+                    .overlay(
+                        Circle()
+                            .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
                     )
             }
             .buttonStyle(.plain)
@@ -156,59 +157,81 @@ struct HomeView: View {
     }
 
     private func quickListenSection(client: SubsonicClient) -> some View {
-        Section {
-            HStack(spacing: 10) {
-                Button {
+        let recap = weeklyRecapPreview
+        let accent = NaviTheme.accent(for: colorScheme)
+        return Section {
+            VStack(spacing: 10) {
+                HeartbeatHeroCard(
+                    isActive: player.isHeartbeatModeEnabled,
+                    isStarting: isStartingShuffle,
+                    isDisabled: isStartingShuffle || session.albums.isEmpty
+                ) {
                     Task { await startHeartbeatMode(using: client) }
-                } label: {
-                    HStack(spacing: 6) {
-                        if isStartingShuffle {
-                            ProgressView()
-                                .tint(.white)
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "waveform.path.ecg")
-                                .font(.subheadline.weight(.semibold))
-                        }
-                        Text(isStartingShuffle ? "调频中…" : (player.isHeartbeatModeEnabled ? "心动模式 · 开" : "心动模式"))
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(
-                        LinearGradient(
-                            colors: [Color.pink, Color.orange.opacity(0.9)],
-                            startPoint: .leading,
-                            endPoint: .trailing
-                        ),
-                        in: Capsule(style: .continuous)
-                    )
-                    .contentShape(Capsule(style: .continuous))
                 }
-                .buttonStyle(.plain)
-                .disabled(isStartingShuffle || session.albums.isEmpty)
 
-                Button {
-                    showAIMoodPlaylist = true
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles")
-                            .font(.subheadline.weight(.semibold))
-                        Text("AI 氛围歌单")
-                            .font(.subheadline.weight(.semibold))
+                HStack(spacing: 10) {
+                    Button {
+                        showAIMoodPlaylist = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "sparkles")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(accent)
+                            Text("AI 氛围歌单")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(
+                            NaviTheme.cardSurface(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.6)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                     }
-                    .foregroundStyle(.purple)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(
-                        Color.purple.opacity(colorScheme == .dark ? 0.22 : 0.12),
-                        in: Capsule(style: .continuous)
-                    )
-                    .contentShape(Capsule(style: .continuous))
+                    .buttonStyle(.plain)
+                    .disabled(session.albums.isEmpty)
+
+                    Button {
+                        AnalyticsEventStore.shared.trackUI("open_recap", screen: "home")
+                        showRecap = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chart.bar.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(accent)
+                            Text("本周回顾")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+                                .lineLimit(1)
+                            if recap.totalSessions > 0 {
+                                Text(recap.formattedListeningTime)
+                                    .font(.caption.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(
+                            NaviTheme.cardSurface(for: colorScheme),
+                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.6)
+                        )
+                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
-                .disabled(session.albums.isEmpty)
             }
             .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
             .listRowBackground(Color.clear)
@@ -221,69 +244,6 @@ struct HomeView: View {
             sessions: AnalyticsEventStore.shared.archivedListeningSessions,
             fallbackHistory: history.items
         )
-    }
-
-    private var hasRecapSignal: Bool {
-        weeklyRecapPreview.totalSessions > 0
-    }
-
-    private var recapBannerSection: some View {
-        let recap = weeklyRecapPreview
-        return Section {
-            Button {
-                AnalyticsEventStore.shared.trackUI("open_recap", screen: "home")
-                showRecap = true
-            } label: {
-                HStack(spacing: 13) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(
-                                LinearGradient(
-                                    colors: [Color.indigo, Color.purple, Color.pink],
-                                    startPoint: .topLeading,
-                                    endPoint: .bottomTrailing
-                                )
-                            )
-                            .frame(width: 46, height: 46)
-                        Image(systemName: recap.dominantSlot.systemImage)
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(.white)
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text("本周听歌回顾")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text(recap.personalityTitle)
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.purple)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.purple.opacity(0.14), in: Capsule())
-                        }
-                        Text(recapSubtitle(for: recap))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer(minLength: 6)
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    private func recapSubtitle(for recap: ListeningRecapReport) -> String {
-        if let topArtist = recap.topArtists.first {
-            return "近 7 天收听 \(recap.formattedListeningTime) · 最常听 \(topArtist.name)"
-        }
-        return "近 7 天收听 \(recap.formattedListeningTime) · 共 \(recap.totalSessions) 次播放"
     }
 
     @ViewBuilder
@@ -354,9 +314,12 @@ struct HomeView: View {
             HStack {
                 Text("为你推荐")
                 Spacer()
-                Button("刷新") { recommendationReloadRevision &+= 1 }
-                    .font(.caption.weight(.semibold))
-                    .disabled(isLoadingRecommendations)
+                Button("刷新") {
+                    recommendationRefreshSalt &+= 1
+                    recommendationReloadRevision &+= 1
+                }
+                .font(.caption.weight(.semibold))
+                .disabled(isLoadingRecommendations)
             }
         }
     }
@@ -487,6 +450,7 @@ struct HomeView: View {
                         }
                         .tint(.orange)
                     }
+                    .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
                 }
             } header: {
                 HStack {
@@ -509,6 +473,7 @@ struct HomeView: View {
                             client: client
                         )
                     }
+                    .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
                 }
             } header: {
                 HStack {
@@ -595,6 +560,7 @@ struct HomeView: View {
                         }
                         .tint(.orange)
                     }
+                    .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
                 }
             } header: {
                 HStack {
@@ -719,7 +685,7 @@ struct HomeView: View {
         guard !session.isDemoMode else { return }
         AnalyticsEventStore.shared.trackUI(event, screen: "home",
             properties: ["songID": songID, "rank": "\(index + 1)", "shelfID": shelfID.uuidString,
-                         "engine": RadioContext.version])
+                         "engine": recommendationEngine])
     }
 
     private var visibleRecommendations: [PersonalizedRecommendation] {
@@ -740,18 +706,28 @@ struct HomeView: View {
     }
 
     private var recommendationSignalSignature: String {
+        let account = session.activeLibraryIdentifier
         let behaviorSig = behavior.items.map { item in
             "\(item.id):\(item.playCount):\(item.completionCount):\(item.skipCount)"
         }.joined(separator: "|")
         let favSig = favorites.songs.map(\.id).sorted().joined(separator: ",")
         let slot = ListeningTimeSlot.current().rawValue
         let muted = behavior.mutedIDs().sorted().joined(separator: ",")
-        return "\(RadioContext.version)||\(slot)||\(behaviorSig)||\(favSig)||\(muted)"
+        let museStore = MuseFeatureStore.shared
+        let museID: String = {
+            guard settings.museAcousticRadioEnabled, !session.isDemoMode else { return "off" }
+            if museStore.activeAccount == account {
+                return museStore.snapshot?.snapshotID ?? "empty"
+            }
+            return "pending"
+        }()
+        return "\(PersonalizedRecommendationEngine.forYouVersion)||\(museID)||\(recommendationRefreshSalt)||\(slot)||\(behaviorSig)||\(favSig)||\(muted)"
     }
 
     private func loadRecommendations(
         using client: SubsonicClient,
-        force: Bool = false
+        force: Bool = false,
+        forceCatalogReload: Bool = false
     ) async {
         let reloadRevision = recommendationReloadRevision
         let force = force || reloadRevision != handledReloadRevision
@@ -760,8 +736,13 @@ struct HomeView: View {
               !account.isEmpty,
               recommendationCache.activeServerURL == account else { return }
 
+        let museSnapshot: MuseFeatureSnapshot? = (settings.museAcousticRadioEnabled && !session.isDemoMode)
+            ? MuseFeatureStore.shared.currentSnapshot(for: account)
+            : nil
+        let recentAnchors = player.recentQualifiedSongs
         let hasPersonalSignal = !favorites.songs.isEmpty
             || behavior.items.contains(where: \.hasPositiveSignal)
+            || (!recentAnchors.isEmpty && museSnapshot != nil)
         guard hasPersonalSignal else {
             handledReloadRevision = reloadRevision
             recommendations = []
@@ -779,6 +760,9 @@ struct HomeView: View {
                signalSignature: signalSignature
            ) {
             recommendationAccount = account
+            recommendationEngine = museSnapshot != nil
+                ? "\(PersonalizedRecommendationEngine.forYouVersion)-muse"
+                : "\(PersonalizedRecommendationEngine.forYouVersion)-behavior"
             if recommendations != cached {
                 shelfID = UUID()
                 visibleImpressions = []
@@ -803,7 +787,7 @@ struct HomeView: View {
                 candidateSongs = try await catalog.songs(
                     for: session.albums,
                     using: client,
-                    force: force
+                    force: forceCatalogReload
                 ) { _, _ in }
                 try Task.checkCancellation()
                 guard loadRevision == revision else { return }
@@ -818,12 +802,18 @@ struct HomeView: View {
 
         do {
             let timeProfile = behavior.listeningProfile()
+            let usableMuse = museSnapshot.flatMap { snap in
+                candidateSongs.contains { snap.trustedFeature(for: $0) != nil } ? snap : nil
+            }
             let loaded = try await PersonalizedRecommendationEngine.recommendInBackground(
                 songs: candidateSongs,
                 behavior: behavior.items,
                 favorites: favorites.songs,
                 timeOfDayProfile: timeProfile,
                 excludedSongIDs: behavior.mutedIDs(),
+                museSnapshot: usableMuse,
+                recentAnchorSongs: recentAnchors,
+                refreshSalt: recommendationRefreshSalt,
                 limit: 8
             )
             guard loadRevision == revision, session.isCurrentClient(client),
@@ -831,6 +821,9 @@ struct HomeView: View {
             shelfID = UUID()
             visibleImpressions = []
             recommendationAccount = account
+            recommendationEngine = usableMuse != nil
+                ? "\(PersonalizedRecommendationEngine.forYouVersion)-muse"
+                : "\(PersonalizedRecommendationEngine.forYouVersion)-behavior"
             recommendations = loaded
             recommendationCache.save(
                 loaded,

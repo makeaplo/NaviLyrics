@@ -248,4 +248,71 @@ final class PlaybackIntentTests: XCTestCase {
         let legacy = Data(#"{"id":"1","title":"T","artist":"A","album":"B","duration":12,"lastPlayedAt":0,"playCount":2}"#.utf8)
         XCTAssertNil(try JSONDecoder().decode(ListeningHistoryItem.self, from: legacy).suffix)
     }
+
+    @MainActor func testEnablingHeartbeatReplacesPassiveAllSongsTailAndSeedsFromCurrentTrack() async throws {
+        try await withPlayer { player, songs, _ in
+            guard songs.count >= 6 else { return }
+            var capturedSeedID: String?
+            var capturedExcluded: Set<String> = []
+            player.onHeartbeatReplenishNeeded = { seed, _, excluded in
+                capturedSeedID = seed.id
+                capturedExcluded = excluded
+                // Intentionally return tracks that were sitting inside the passive A-Z tail.
+                return [songs[4], songs[2]]
+            }
+
+            player.load(queue: Array(songs.prefix(6)), startingAt: 0, autoplay: false, source: .allSongs)
+            player.setHeartbeatMode(true)
+            let task = try XCTUnwrap(player.heartbeatReplenishTask)
+            await task.value
+
+            XCTAssertEqual(capturedSeedID, songs[0].id, "Should seed from currently playing track, not end of passive A-Z tail")
+            XCTAssertTrue(capturedExcluded.contains(songs[0].id))
+            XCTAssertFalse(capturedExcluded.contains(songs[4].id), "Passive tail being replaced must not exclude fresh Heartbeat picks")
+            XCTAssertEqual(player.queue.map(\.id), [songs[0].id, songs[4].id, songs[2].id])
+        }
+    }
+
+    @MainActor func testRefreshHeartbeatFromAllSongsPreservesExplicitManualNextAndReplacesPassiveTail() async throws {
+        try await withPlayer { player, songs, _ in
+            guard songs.count >= 6 else { return }
+            var capturedSeedID: String?
+            player.onHeartbeatReplenishNeeded = { seed, _, _ in
+                capturedSeedID = seed.id
+                return [songs[5], songs[1]]
+            }
+
+            player.load(queue: Array(songs.prefix(6)), startingAt: 0, autoplay: false, source: .allSongs)
+            player.enqueue([songs[3]], afterCurrent: true)
+            player.setHeartbeatMode(true)
+            let task = try XCTUnwrap(player.heartbeatReplenishTask)
+            await task.value
+
+            XCTAssertEqual(capturedSeedID, songs[3].id, "Should continue from the last explicit manual insert")
+            XCTAssertEqual(player.queue.map(\.id), [songs[0].id, songs[3].id, songs[5].id, songs[1].id])
+        }
+    }
+
+    @MainActor func testLoadingAllSongsWhileHeartbeatAlreadyOnReplacesAlphabeticalTailImmediately() async throws {
+        try await withPlayer { player, songs, _ in
+            guard songs.count >= 6 else { return }
+            var capturedSeedID: String?
+            player.onHeartbeatReplenishNeeded = { seed, _, _ in
+                capturedSeedID = seed.id
+                return [songs[5], songs[3]]
+            }
+
+            player.setHeartbeatMode(true)
+            player.load(queue: Array(songs.prefix(6)), startingAt: 1, autoplay: false, source: .allSongs)
+            let task = try XCTUnwrap(player.heartbeatReplenishTask)
+            await task.value
+
+            XCTAssertEqual(capturedSeedID, songs[1].id)
+            XCTAssertEqual(player.currentSong?.id, songs[1].id)
+            XCTAssertEqual(
+                Array(player.queue.dropFirst(1)).map(\.id),
+                [songs[1].id, songs[5].id, songs[3].id]
+            )
+        }
+    }
 }

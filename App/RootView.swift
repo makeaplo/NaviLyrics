@@ -908,6 +908,7 @@ private struct PlayerMorphOverlay: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOffset: CGSize = .zero
     @State private var isDraggingToDismiss = false
+    @State private var isCoverFocusMode = false
 
     var body: some View {
         GeometryReader { fullScreen in
@@ -953,6 +954,9 @@ private struct PlayerMorphOverlay: View {
                     contentOpacity: contentOpacity,
                     contentScale: contentScale,
                     onDismiss: onRequestDismiss,
+                    onDisplayModeChanged: { isCoverFocus in
+                        isCoverFocusMode = isCoverFocus
+                    },
                     onOpenAlbum: onOpenAlbum,
                     onOpenArtist: onOpenArtist
                 )
@@ -1000,9 +1004,16 @@ private struct PlayerMorphOverlay: View {
             .onChanged { value in
                 guard isExpanded else { return }
                 if !isDraggingToDismiss {
-                    // Top grabber + song header bar initiates sheet pull-down cleanly
-                    // without interfering with vertical lyric scrolling below.
-                    guard value.startLocation.y <= safeAreaInsets.top + 124,
+                    // Pull down from top header, bottom transport area, or anywhere on Cover Focus
+                    // (excluding the scrub bar band) without interfering with lyric scrolling.
+                    let scrubBandTop = screenH - safeAreaInsets.bottom - 170
+                    let scrubBandBottom = screenH - safeAreaInsets.bottom - 96
+                    let inScrubBand = value.startLocation.y >= scrubBandTop && value.startLocation.y <= scrubBandBottom
+                    let inTopPullZone = value.startLocation.y <= safeAreaInsets.top + 148
+                    let inBottomPullZone = value.startLocation.y > scrubBandBottom
+                    let inCoverFocusBody = isCoverFocusMode && !inScrubBand
+
+                    guard (inTopPullZone || inBottomPullZone || inCoverFocusBody),
                           value.translation.height > 0,
                           value.translation.height > abs(value.translation.width) * 1.25 else {
                         return

@@ -13,6 +13,7 @@ final class PlaybackPersistenceStore {
         let queueRevision: String
         let source: PlaybackSourceContext
         let recommendedEntryIDs: Set<UUID>
+        let explicitManualEntryIDs: Set<UUID>
         let heartbeatPausedAfterClear: Bool
     }
 
@@ -90,6 +91,7 @@ final class PlaybackPersistenceStore {
         // Optional for snapshots saved before queue provenance was tracked.
         let source: String?
         let recommendedEntryIDs: Set<UUID>?
+        let explicitManualEntryIDs: Set<UUID>?
         let heartbeatPausedAfterClear: Bool?
     }
 
@@ -194,6 +196,19 @@ final class PlaybackPersistenceStore {
             }
             return zip(ids, songs).map { (entryID: $0, song: $1) }
         }()
+        let resolvedSource = state.source.flatMap(PlaybackSourceContext.init(rawValue:)) ?? .restore
+        let restoredRecommended = (state.recommendedEntryIDs ?? []).intersection(restoredEntryIDs)
+        let restoredExplicitManual: Set<UUID> = {
+            if let saved = state.explicitManualEntryIDs {
+                return saved.intersection(restoredEntryIDs)
+            }
+            // Legacy snapshots saved before explicitManualEntryIDs existed:
+            // in a Heartbeat queue, any non-recommended entry was manually inserted/moved.
+            if resolvedSource == .heartbeatMode, !restoredRecommended.isEmpty {
+                return Set(restoredEntryIDs).subtracting(restoredRecommended)
+            }
+            return []
+        }()
         return RestoredSnapshot(
             queue: restoredQueue,
             queueEntryIDs: restoredEntryIDs,
@@ -201,8 +216,9 @@ final class PlaybackPersistenceStore {
             queueIndex: resolvedIndex,
             progress: resolvedProgress.isFinite ? resolvedProgress : 0,
             queueRevision: state.queueRevision ?? UUID().uuidString,
-            source: state.source.flatMap(PlaybackSourceContext.init(rawValue:)) ?? .restore,
-            recommendedEntryIDs: (state.recommendedEntryIDs ?? []).intersection(restoredEntryIDs),
+            source: resolvedSource,
+            recommendedEntryIDs: restoredRecommended,
+            explicitManualEntryIDs: restoredExplicitManual,
             heartbeatPausedAfterClear: state.heartbeatPausedAfterClear ?? false
         )
     }
@@ -218,6 +234,7 @@ final class PlaybackPersistenceStore {
         queueRevision: String,
         source: PlaybackSourceContext = .restore,
         recommendedEntryIDs: Set<UUID> = [],
+        explicitManualEntryIDs: Set<UUID> = [],
         heartbeatPausedAfterClear: Bool = false
     ) {
         let persistedOriginal: [PersistedSong]? = originalQueue.isEmpty
@@ -242,6 +259,7 @@ final class PlaybackPersistenceStore {
             originalQueueEntryIDs: persistedOriginalIDs,
             source: source.rawValue,
             recommendedEntryIDs: recommendedEntryIDs,
+            explicitManualEntryIDs: explicitManualEntryIDs,
             heartbeatPausedAfterClear: heartbeatPausedAfterClear
         )
         guard let data = try? JSONEncoder().encode(state) else { return }
