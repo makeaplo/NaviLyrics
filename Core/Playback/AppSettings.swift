@@ -249,7 +249,7 @@ final class AppSettings {
             defaults.set(localServerURL, forKey: "connection.localServerURL")
         }
     }
-    var analyticsAutoReportEnabled: Bool = true {
+    var analyticsAutoReportEnabled: Bool = false {
         didSet {
             guard !isLoadingPlaybackPreferences else { return }
             defaults.set(analyticsAutoReportEnabled, forKey: "analytics.autoReportEnabled")

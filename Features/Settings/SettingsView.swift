@@ -1398,7 +1398,7 @@ private struct AnalyticsReporterConfigSheet: View {
                     Toggle("自动上报行为埋点与异常日志", isOn: $settings.analyticsAutoReportEnabled)
 
                     TextField(
-                        "NAS 上报地址（如 http://100.124.22.25:8787）",
+                        "NAS 上报地址（如 http://your-nas-ip:8787）",
                         text: $settings.analyticsEndpointURL
                     )
                     .textInputAutocapitalization(.never)

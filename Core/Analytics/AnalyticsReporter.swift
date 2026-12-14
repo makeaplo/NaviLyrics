@@ -59,7 +59,7 @@ final class AnalyticsReporter {
         }
     }
 
-    /// Derives a sensible default NAS endpoint (e.g. `http://100.124.22.25:8787`)
+    /// Derives a sensible default NAS endpoint (e.g. `http://your-nas-ip:8787`)
     /// from the active Navidrome server host so setup takes one tap.
     static func suggestedEndpoint(from navidromeServerURL: String) -> String {
         guard let url = ServerAddress.normalizedURL(from: navidromeServerURL),
@@ -81,7 +81,7 @@ final class AnalyticsReporter {
 
     func testConnection(endpointURL: String, token: String) async -> (ok: Bool, message: String) {
         guard let baseURL = Self.normalizedBaseURL(from: endpointURL) else {
-            return (false, "上报地址格式不正确（示例：http://100.124.22.25:8787）")
+            return (false, "上报地址格式不正确（示例：http://your-nas-ip:8787）")
         }
         isTestingConnection = true
         defer { isTestingConnection = false }

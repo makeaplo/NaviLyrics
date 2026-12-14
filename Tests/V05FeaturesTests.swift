@@ -148,7 +148,7 @@ final class V05FeaturesTests: XCTestCase {
             aiKeyStore: InMemoryCredentialStore()
         )
         settings.analyticsAutoReportEnabled = true
-        settings.analyticsEndpointURL = "http://100.124.22.25:8787"
+        settings.analyticsEndpointURL = "http://100.64.0.10:8787"
         settings.analyticsToken = "secret-nas-token"
 
         // Failure case must preserve pending queue for retry
@@ -198,11 +198,11 @@ final class V05FeaturesTests: XCTestCase {
 
         // Verify suggested endpoint derivation from Tailscale Navidrome URL
         XCTAssertEqual(
-            AnalyticsReporter.suggestedEndpoint(from: "http://100.124.22.25:4533"),
-            "http://100.124.22.25:8787"
+            AnalyticsReporter.suggestedEndpoint(from: "http://100.64.0.10:4533"),
+            "http://100.64.0.10:8787"
         )
 
-        // Default auto-report should be enabled and derive endpoint from active Navidrome host
+        // Default auto-report should be disabled for public installs, while endpoint derivation still works.
         let freshSuite = "NaviLyrics.V05DefaultAuto.\(UUID().uuidString)"
         let freshDefaults = UserDefaults(suiteName: freshSuite)!
         defer { freshDefaults.removePersistentDomain(forName: freshSuite) }
@@ -211,13 +211,13 @@ final class V05FeaturesTests: XCTestCase {
             credentialStore: InMemoryCredentialStore(),
             aiKeyStore: InMemoryCredentialStore()
         )
-        XCTAssertTrue(freshSettings.analyticsAutoReportEnabled)
+        XCTAssertFalse(freshSettings.analyticsAutoReportEnabled)
         XCTAssertEqual(
             AnalyticsReporter.resolvedBaseURL(
                 settings: freshSettings,
-                activeServerURL: "http://100.124.22.25:4533"
+                activeServerURL: "http://100.64.0.10:4533"
             )?.absoluteString,
-            "http://100.124.22.25:8787"
+            "http://100.64.0.10:8787"
         )
     }
 
@@ -228,25 +228,25 @@ final class V05FeaturesTests: XCTestCase {
         let lanReachableTransport = DualServerProbeTransport(reachableHost: "192.168.1.10")
         let session = NavidromeSession(transport: lanReachableTransport)
         let pickedLAN = await session.selectReachableServerURL(
-            primaryURLString: "http://100.124.22.25:4533",
+            primaryURLString: "http://100.64.0.10:4533",
             localURLString: "http://192.168.1.10:4533",
-            username: "makeapp",
+            username: "demo-user",
             password: "pw",
             localProbeTimeout: 0.5
         )
         XCTAssertEqual(pickedLAN.connectURL, "http://192.168.1.10:4533")
         XCTAssertEqual(pickedLAN.routeLabel, "局域网加速")
 
-        let lanUnreachableTransport = DualServerProbeTransport(reachableHost: "100.124.22.25")
+        let lanUnreachableTransport = DualServerProbeTransport(reachableHost: "100.64.0.10")
         let fallbackSession = NavidromeSession(transport: lanUnreachableTransport)
         let pickedPrimary = await fallbackSession.selectReachableServerURL(
-            primaryURLString: "http://100.124.22.25:4533",
+            primaryURLString: "http://100.64.0.10:4533",
             localURLString: "http://192.168.1.10:4533",
-            username: "makeapp",
+            username: "demo-user",
             password: "pw",
             localProbeTimeout: 0.5
         )
-        XCTAssertEqual(pickedPrimary.connectURL, "http://100.124.22.25:4533")
+        XCTAssertEqual(pickedPrimary.connectURL, "http://100.64.0.10:4533")
         XCTAssertEqual(pickedPrimary.routeLabel, "主地址")
     }
 
@@ -284,7 +284,7 @@ final class V05FeaturesTests: XCTestCase {
             artist: artist,
             album: album,
             duration: duration,
-            streamURL: URL(string: "http://100.124.22.25:4533/rest/stream.view?id=\(id)")!,
+            streamURL: URL(string: "http://100.64.0.10:4533/rest/stream.view?id=\(id)")!,
             artworkURL: nil,
             suffix: "flac",
             bitRate: 900

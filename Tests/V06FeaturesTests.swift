@@ -240,8 +240,8 @@ final class V06FeaturesTests: XCTestCase {
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
 
-        let lanKey = LibraryIdentity.account(serverURL: "http://192.168.31.125:4533", username: "makeapp")
-        let tsKey = LibraryIdentity.account(serverURL: "http://100.124.22.25:4533", username: "makeapp")
+        let lanKey = LibraryIdentity.account(serverURL: "http://192.168.1.10:4533", username: "demo-user")
+        let tsKey = LibraryIdentity.account(serverURL: "http://100.64.0.10:4533", username: "demo-user")
 
         let history = ListeningHistoryStore(defaults: defaults)
         let behavior = PlaybackBehaviorStore(defaults: defaults)
@@ -254,7 +254,7 @@ final class V06FeaturesTests: XCTestCase {
             artist: "李宗盛",
             album: "李宗盛经典金曲",
             duration: 380,
-            streamURL: URL(string: "http://192.168.31.125:4533/rest/stream.view?id=song-shared")!,
+            streamURL: URL(string: "http://192.168.1.10:4533/rest/stream.view?id=song-shared")!,
             artworkURL: nil
         )
         let songOldOnly = NowPlayingSong(
@@ -263,7 +263,7 @@ final class V06FeaturesTests: XCTestCase {
             artist: "李宗盛",
             album: "李宗盛经典金曲",
             duration: 230,
-            streamURL: URL(string: "http://192.168.31.125:4533/rest/stream.view?id=song-lan-only")!,
+            streamURL: URL(string: "http://192.168.1.10:4533/rest/stream.view?id=song-lan-only")!,
             artworkURL: nil
         )
 

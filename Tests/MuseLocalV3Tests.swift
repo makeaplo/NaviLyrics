@@ -210,7 +210,7 @@ final class MuseLocalV3Tests: XCTestCase {
 
         let defaults = UserDefaults(suiteName: UUID().uuidString)!
         let store = MuseFeatureStore(rootDirectory: dir, transport: transport, defaults: defaults)
-        let baseURL = URL(string: "http://192.168.31.125:8787")!
+        let baseURL = URL(string: "http://192.168.1.10:8787")!
 
         let ok1 = await store.sync(baseURL: baseURL, token: "", account: "acct-A")
         XCTAssertTrue(ok1)

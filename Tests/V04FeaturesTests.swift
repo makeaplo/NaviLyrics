@@ -224,7 +224,7 @@ final class V04FeaturesTests: XCTestCase {
         XCTAssertEqual(params.format, "aac")
         XCTAssertEqual(params.maxBitRate, 320)
 
-        let rawURL = URL(string: "http://100.124.22.25:4533/rest/stream.view?u=makeapp&id=42&format=raw")!
+        let rawURL = URL(string: "http://100.64.0.10:4533/rest/stream.view?u=demo-user&id=42&format=raw")!
         let transcoded = SubsonicClient.applyStreamingQuality(to: rawURL, format: "aac", maxBitRate: 320)
         let items = URLComponents(url: transcoded, resolvingAgainstBaseURL: false)?.queryItems ?? []
         XCTAssertEqual(items.first(where: { $0.name == "format" })?.value, "aac")

@@ -253,11 +253,11 @@ final class V07FeaturesTests: XCTestCase {
 
     @MainActor
     func testFavoritesStoreRefreshAndToggleWorkWithDualServerLANMirrorClient() async {
-        let primaryURL = URL(string: "http://100.124.22.25:4533")!
-        let lanURL = URL(string: "http://192.168.31.125:4533")!
+        let primaryURL = URL(string: "http://100.64.0.10:4533")!
+        let lanURL = URL(string: "http://192.168.1.10:4533")!
         let primaryAccount = LibraryIdentity.account(
             serverURL: primaryURL.absoluteString,
-            username: "makeapp"
+            username: "demo-user"
         )
 
         let transport = StubSubsonicTransport { request in
@@ -276,7 +276,7 @@ final class V07FeaturesTests: XCTestCase {
 
         let lanClient = SubsonicClient(
             baseURL: lanURL,
-            username: "makeapp",
+            username: "demo-user",
             password: "secret",
             canonicalServerURL: primaryURL,
             transport: transport
@@ -350,15 +350,15 @@ final class V07FeaturesTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let lanClient = SubsonicClient(
-            baseURL: URL(string: "http://192.168.31.125:4533")!,
-            username: "makeapp",
+            baseURL: URL(string: "http://192.168.1.10:4533")!,
+            username: "demo-user",
             password: "pw"
         )
         let tailscaleClient = SubsonicClient(
-            baseURL: URL(string: "http://100.124.22.25:4533")!,
-            username: "makeapp",
+            baseURL: URL(string: "http://100.64.0.10:4533")!,
+            username: "demo-user",
             password: "pw",
-            canonicalServerURL: URL(string: "http://100.124.22.25:4533")!
+            canonicalServerURL: URL(string: "http://100.64.0.10:4533")!
         )
 
         let songs = ["t1", "t2", "t3"].map { id in
@@ -380,12 +380,12 @@ final class V07FeaturesTests: XCTestCase {
 
         let store = PlayerStore(defaults: defaults)
         store.load(queue: songs, startingAt: 0, autoplay: false, source: .album)
-        XCTAssertEqual(store.queue.first?.streamURL.host, "192.168.31.125")
+        XCTAssertEqual(store.queue.first?.streamURL.host, "192.168.1.10")
 
         store.refreshQueueURLs(using: tailscaleClient)
-        XCTAssertEqual(store.queue.map { $0.streamURL.host }, ["100.124.22.25", "100.124.22.25", "100.124.22.25"])
+        XCTAssertEqual(store.queue.map { $0.streamURL.host }, ["100.64.0.10", "100.64.0.10", "100.64.0.10"])
         XCTAssertEqual(store.queue.first?.bpm, 112)
-        XCTAssertEqual(store.currentSong?.streamURL.host, "100.124.22.25")
+        XCTAssertEqual(store.currentSong?.streamURL.host, "100.64.0.10")
     }
 
     @MainActor
@@ -449,7 +449,7 @@ final class V07FeaturesTests: XCTestCase {
         }
 
         let settings = AppSettings()
-        settings.analyticsEndpointURL = "http://192.168.31.125:8787"
+        settings.analyticsEndpointURL = "http://192.168.1.10:8787"
 
         // 1. Malformed 200 JSON must NOT wipe pending events.
         let badReporter = AnalyticsReporter(

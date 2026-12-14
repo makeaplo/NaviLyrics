@@ -2,7 +2,7 @@
 
 NaviLyrics 是一个自用的 iOS Navidrome / OpenSubsonic 客户端，重点提供接近 Apple Music 的同步歌词体验。
 
-> 本文件只补充 Mac、Xcode、真机和 LiveContainer 操作。当前功能、已知问题和测试状态以根目录 [`README.md`](README.md) 与 [`docs/PROJECT-AUDIT-AND-IMPROVEMENT-SPEC.md`](docs/PROJECT-AUDIT-AND-IMPROVEMENT-SPEC.md) 为准。
+> 本文件只补充 Mac、Xcode、真机和 LiveContainer 操作。当前版本功能与限制以根目录 [`README.md`](README.md) 为准。
 
 ## 当前可用功能
 
@@ -42,7 +42,7 @@ NaviLyrics 是一个自用的 iOS Navidrome / OpenSubsonic 客户端，重点提
 服务器地址示例：
 
 ```text
-http://192.168.31.125:4533
+http://192.168.1.10:4533
 https://music.example.com
 ```
 
