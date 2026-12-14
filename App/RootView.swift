@@ -50,6 +50,8 @@ struct RootView: View {
     @State private var miniPlayerFrame: CGRect = .zero
     @State private var isPlayerMounted = false
     @State private var isPlayerExpanded = false
+    @State private var showPersonalCenter = false
+    @State private var isSearchActive = false
     @State private var playerReturnTracker = PlayerReturnTracker<MainTab>()
 
     var body: some View {
@@ -161,6 +163,8 @@ struct RootView: View {
                 isPlayerPresented = false
                 isPlayerMounted = false
                 isPlayerExpanded = false
+                showPersonalCenter = false
+                isSearchActive = false
                 playerReturnTracker.cancel()
                 navigationPath = NavigationPath()
                 homePath = NavigationPath()
@@ -229,6 +233,22 @@ struct RootView: View {
             }
             .accessibilityHidden(isPlayerExpanded)
             .allowsHitTesting(!isPlayerExpanded)
+        }
+        .overlay(alignment: .topTrailing) {
+            if shouldShowPinnedPersonalCenterButton {
+                PersonalCenterButton()
+                    .padding(.top, 5)
+                    .padding(.trailing, 16)
+                    .opacity(isPlayerExpanded ? 0 : 1)
+                    .allowsHitTesting(!isPlayerExpanded)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isPlayerExpanded)
+            }
+        }
+        .environment(\.openPersonalCenter) {
+            showPersonalCenter = true
+        }
+        .sheet(isPresented: $showPersonalCenter) {
+            SettingsView()
         }
         .background {
             Color(uiColor: .systemGroupedBackground)
@@ -341,7 +361,7 @@ struct RootView: View {
 
             Tab("搜索", systemImage: "magnifyingglass", value: MainTab.search, role: .search) {
                 NavigationStack(path: $searchPath) {
-                    applyNavigationDestinations(to: SearchTabView())
+                    applyNavigationDestinations(to: SearchTabView(isSearchActive: $isSearchActive))
                 }
             }
         }
@@ -374,7 +394,7 @@ struct RootView: View {
                         case .playlists:
                             PlaylistsView(client: client)
                         case .search:
-                            SearchTabView()
+                            SearchTabView(isSearchActive: $isSearchActive)
                         }
                     } else {
                         ProgressView("正在连接音乐库…")
@@ -447,6 +467,19 @@ struct RootView: View {
                     .toolbar(.visible, for: .navigationBar)
                 }
             }
+    }
+
+    private var shouldShowPinnedPersonalCenterButton: Bool {
+        guard activeNavigationPathCount == 0 else { return false }
+        if selectedTab == .search {
+            if #available(iOS 26.1, *) {
+                // iOS 26+ Tab(role: .search) places the active search bar & cancel (×)
+                // button in the top-right corner.
+                return false
+            }
+            return !isSearchActive
+        }
+        return true
     }
 
     private var activeNavigationPathCount: Int {

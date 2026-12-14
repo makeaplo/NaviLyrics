@@ -39,6 +39,7 @@ struct PlayerView: View {
     @State private var capturedDiagnosticSnapshot: PlaybackDiagnosticsLog.LivePlaybackSnapshot?
     @State private var showPlaylistPicker = false
     @State private var showFlagTrackIssue = false
+    @State private var showPersonalCenter = false
     @State private var exportedLRCURL: IdentifiableURL?
     @State private var favoriteHapticTrigger = 0
     @State private var transportHapticTrigger = 0
@@ -93,7 +94,7 @@ struct PlayerView: View {
                             accountKey: session.client.map { NaviLyricsStore.accountCacheKey(for: $0) } ?? "",
                             legacyAccountKey: session.client.map { NaviLyricsStore.legacyAccountCacheKey(for: $0) },
                             onReturnToLyrics: {
-                                switchDisplayMode(to: .lyrics)
+                                switchDisplayMode(to: .lyrics, userInitiated: true)
                             },
                             onToggleFavorite: {
                                 favoriteHapticTrigger &+= 1
@@ -162,7 +163,7 @@ struct PlayerView: View {
                     initial: true
                 ) { _, _ in
                     highlightedLyricID = nil
-                    switchDisplayMode(to: .lyrics, animated: false)
+                    switchDisplayMode(to: preferredInitialDisplayMode, animated: false)
                 }
                 .onChange(of: hasAnySheetPresented) { _, presented in
                     if presented {
@@ -299,7 +300,10 @@ struct PlayerView: View {
                     canExportLRC: !(lyricsStore?.exportableLRC?.isEmpty ?? true),
                     onToggleDisplayMode: {
                         showMoreActions = false
-                        switchDisplayMode(to: displayMode == .coverFocus ? .lyrics : .coverFocus)
+                        switchDisplayMode(
+                            to: displayMode == .coverFocus ? .lyrics : .coverFocus,
+                            userInitiated: true
+                        )
                     },
                     onToggleHeartbeatMode: {
                         let next = !player.isHeartbeatModeEnabled
@@ -389,9 +393,19 @@ struct PlayerView: View {
                             try? await Task.sleep(for: .milliseconds(260))
                             showFlagTrackIssue = true
                         }
+                    },
+                    onOpenPersonalCenter: {
+                        showMoreActions = false
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .milliseconds(260))
+                            showPersonalCenter = true
+                        }
                     }
                 )
             }
+        }
+        .sheet(isPresented: $showPersonalCenter) {
+            SettingsView()
         }
         .sheet(isPresented: $showFlagTrackIssue) {
             if let song = player.currentSong {
@@ -450,7 +464,7 @@ struct PlayerView: View {
     private var songInfo: some View {
         HStack(spacing: 10) {
             Button {
-                switchDisplayMode(to: .coverFocus)
+                switchDisplayMode(to: .coverFocus, userInitiated: true)
             } label: {
                 HStack(spacing: 10) {
                     LibraryArtwork(
@@ -859,6 +873,15 @@ struct PlayerView: View {
     private var hasAnySheetPresented: Bool {
         showQueue || showMoreActions || showSongInsight || showLyricsPicker
             || showSleepTimer || showDiagnosticReport || showPlaylistPicker
+            || showFlagTrackIssue || showPersonalCenter
+    }
+
+    private var preferredInitialDisplayMode: PlayerDisplayMode {
+        switch settings.playerDefaultView {
+        case .lyrics: .lyrics
+        case .coverFocus: .coverFocus
+        case .rememberLast: settings.playerLastUsedCoverFocus ? .coverFocus : .lyrics
+        }
     }
 
     private var currentLyricsExcerpt: String? {
@@ -889,12 +912,19 @@ struct PlayerView: View {
         return lines[index + 1]
     }
 
-    private func switchDisplayMode(to mode: PlayerDisplayMode, animated: Bool = true) {
+    private func switchDisplayMode(
+        to mode: PlayerDisplayMode,
+        animated: Bool = true,
+        userInitiated: Bool = false
+    ) {
         let animation: Animation? = (animated && !reduceMotion)
             ? .spring(response: 0.42, dampingFraction: 0.86)
             : nil
         withAnimation(animation) {
             displayMode = mode
+        }
+        if userInitiated {
+            settings.playerLastUsedCoverFocus = (mode == .coverFocus)
         }
         if mode == .coverFocus {
             resetCoverIdleTimer()
@@ -908,6 +938,7 @@ struct PlayerView: View {
         coverIdleTask?.cancel()
         coverIdleTask = nil
         guard displayMode == .coverFocus,
+              settings.playerDefaultView != .coverFocus,
               !(lyricsStore?.lyrics.isEmpty ?? true),
               !hasAnySheetPresented else {
             coverIdleSecondsRemaining = 0
@@ -1056,7 +1087,7 @@ struct PlayerView: View {
             return
         }
         guard let aiConfig = settings.aiConfiguration else {
-            store.presentNotice("尚未配置 DeepSeek API Key。请前往「设置 → AI 助手（DeepSeek）」填入 API Key 后即可逐行意境翻译。")
+            store.presentNotice("尚未配置 DeepSeek API Key。请前往「个人中心 → AI 音乐助手」填入 API Key 后即可逐行意境翻译。")
             return
         }
         let songID = song.id
@@ -1756,6 +1787,7 @@ private struct PlayerMoreActionsSheet: View {
     let onRestoreOrReloadServerLyrics: () -> Void
     let onReportIssue: () -> Void
     let onFlagTrackIssue: () -> Void
+    let onOpenPersonalCenter: () -> Void
 
     @Environment(\.dismiss) private var dismiss
 
@@ -1902,6 +1934,12 @@ private struct PlayerMoreActionsSheet: View {
                             isUserSelectedOverride ? "恢复服务器原歌词" : "重新加载服务器歌词",
                             systemImage: "arrow.clockwise"
                         )
+                    }
+                }
+
+                Section("个人中心") {
+                    Button(action: onOpenPersonalCenter) {
+                        Label("个人中心与设置", systemImage: "person.crop.circle")
                     }
                 }
 

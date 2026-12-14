@@ -7,6 +7,7 @@ struct VinylSleeveArtworkView: View {
     let artworkURL: URL?
     let sleeveSize: CGFloat
     let isPlaying: Bool
+    var isSpinEnabled: Bool = true
     let namespace: Namespace.ID
     let artworkMatchID: String
 
@@ -17,8 +18,9 @@ struct VinylSleeveArtworkView: View {
     @State private var accumulatedAngle: Double = 0
     @State private var spinStartDate: Date?
 
+    private var shouldSpin: Bool { isPlaying && isSpinEnabled && !reduceMotion }
     private var discDiameter: CGFloat { sleeveSize * 0.92 }
-    private var discOffset: CGFloat { isPlaying ? sleeveSize * 0.42 : sleeveSize * 0.13 }
+    private var discOffset: CGFloat { (isPlaying && isSpinEnabled) ? sleeveSize * 0.42 : sleeveSize * 0.13 }
     private var opticalShift: CGFloat { -discOffset * 0.36 }
 
     var body: some View {
@@ -27,7 +29,7 @@ struct VinylSleeveArtworkView: View {
             TimelineView(
                 .animation(
                     minimumInterval: 1.0 / 30.0,
-                    paused: !isPlaying || reduceMotion || scenePhase != .active
+                    paused: !shouldSpin || scenePhase != .active
                 )
             ) { timeline in
                 let angle = currentRotationDegrees(at: timeline.date)
@@ -77,16 +79,14 @@ struct VinylSleeveArtworkView: View {
         )
         .frame(width: sleeveSize + sleeveSize * 0.52, height: sleeveSize + 8)
         .onAppear {
-            if isPlaying, !reduceMotion {
+            if shouldSpin {
                 spinStartDate = Date()
             }
         }
-        .onChange(of: isPlaying) { _, playing in
+        .onChange(of: shouldSpin) { _, active in
             let now = Date()
-            if playing {
-                if !reduceMotion {
-                    spinStartDate = now
-                }
+            if active {
+                spinStartDate = now
             } else {
                 if let start = spinStartDate {
                     accumulatedAngle = (accumulatedAngle + now.timeIntervalSince(start) * 20.0)
@@ -103,14 +103,14 @@ struct VinylSleeveArtworkView: View {
                         .truncatingRemainder(dividingBy: 360)
                     spinStartDate = nil
                 }
-            } else if isPlaying, !reduceMotion {
+            } else if shouldSpin {
                 spinStartDate = now
             }
         }
     }
 
     private func currentRotationDegrees(at date: Date) -> Double {
-        guard isPlaying, !reduceMotion, let start = spinStartDate else {
+        guard shouldSpin, let start = spinStartDate else {
             return accumulatedAngle
         }
         let elapsed = max(0, date.timeIntervalSince(start))

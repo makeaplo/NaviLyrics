@@ -316,11 +316,47 @@ final class AppSettings {
             defaults.set(appearancePreference.rawValue, forKey: "appearance.preference")
         }
     }
+    var playerDefaultView: PlayerDefaultViewPreference = .rememberLast {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(playerDefaultView.rawValue, forKey: "player.defaultView")
+        }
+    }
+    var playerLastUsedCoverFocus: Bool = false {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(playerLastUsedCoverFocus, forKey: "player.lastUsedCoverFocus")
+        }
+    }
+    var coverVinylSpinEnabled: Bool = true {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(coverVinylSpinEnabled, forKey: "player.coverVinylSpinEnabled")
+        }
+    }
 
     var aiAutoTranslateLyrics: Bool = true {
         didSet {
             guard !isLoadingAIPreferences else { return }
             defaults.set(aiAutoTranslateLyrics, forKey: "ai.autoTranslateLyrics")
+        }
+    }
+    var aiAutoSongInsight: Bool = true {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(aiAutoSongInsight, forKey: "ai.autoSongInsight")
+        }
+    }
+    var aiAutoAlbumInsight: Bool = true {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(aiAutoAlbumInsight, forKey: "ai.autoAlbumInsight")
+        }
+    }
+    var aiAutoArtistInsight: Bool = true {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(aiAutoArtistInsight, forKey: "ai.autoArtistInsight")
         }
     }
     var aiAPIKey: String = "" {
@@ -556,6 +592,9 @@ final class AppSettings {
         aiModel = AIConfiguration.defaultModel
         aiRadioAnalysis = false
         aiAutoTranslateLyrics = true
+        aiAutoSongInsight = true
+        aiAutoAlbumInsight = true
+        aiAutoArtistInsight = true
     }
 
     private func loadPlaybackPreferences() {
@@ -592,6 +631,12 @@ final class AppSettings {
            let value = AppAppearancePreference(rawValue: rawAppearance) {
             appearancePreference = value
         }
+        if let rawDefaultView = defaults.string(forKey: "player.defaultView"),
+           let value = PlayerDefaultViewPreference(rawValue: rawDefaultView) {
+            playerDefaultView = value
+        }
+        loadBoolean("player.lastUsedCoverFocus", into: &playerLastUsedCoverFocus)
+        loadBoolean("player.coverVinylSpinEnabled", into: &coverVinylSpinEnabled)
     }
 
     private func loadAIPreferences() {
@@ -615,12 +660,31 @@ final class AppSettings {
         loadBoolean("ai.radioAnalysis", into: &aiRadioAnalysis)
         loadBoolean("muse.acousticRadioEnabled", into: &museAcousticRadioEnabled)
         loadBoolean("ai.autoTranslateLyrics", into: &aiAutoTranslateLyrics)
+        loadBoolean("ai.autoSongInsight", into: &aiAutoSongInsight)
+        loadBoolean("ai.autoAlbumInsight", into: &aiAutoAlbumInsight)
+        loadBoolean("ai.autoArtistInsight", into: &aiAutoArtistInsight)
         aiAPIKey = aiKeyStore.load() ?? ""
     }
 
     private func loadBoolean(_ key: String, into value: inout Bool) {
         guard defaults.object(forKey: key) != nil else { return }
         value = defaults.bool(forKey: key)
+    }
+}
+
+nonisolated enum PlayerDefaultViewPreference: String, CaseIterable, Identifiable, Sendable {
+    case rememberLast
+    case lyrics
+    case coverFocus
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .rememberLast: "记住上次视图"
+        case .lyrics: "始终全屏歌词"
+        case .coverFocus: "始终封面聚焦"
+        }
     }
 }
 

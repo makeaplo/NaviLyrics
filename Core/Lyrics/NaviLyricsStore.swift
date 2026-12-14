@@ -305,8 +305,18 @@ final class NaviLyricsStore {
             )
             LyricsPrefetchCache.shared.store(outcome, for: key)
 
+            let accountKey = Self.accountCacheKey(for: client)
+            AITranslationRecordStore.shared.recordTranslation(
+                accountKey: accountKey,
+                songID: song.id,
+                title: song.title,
+                artist: song.artist,
+                album: song.album,
+                lineCount: appliedCount,
+                model: configuration.model
+            )
+
             if let userOverrideStore, isUserSelectedOverride {
-                let accountKey = Self.accountCacheKey(for: client)
                 let existingOverride = await Self.loadUserOverrideRecord(
                     store: userOverrideStore,
                     accountKey: accountKey,
@@ -331,7 +341,6 @@ final class NaviLyricsStore {
                     accountKey: accountKey
                 )
             } else if let diskCache {
-                let accountKey = Self.accountCacheKey(for: client)
                 let legacyAccountKey = Self.legacyAccountCacheKey(for: client)
                 let existingRecord = await Self.loadDiskRecord(
                     diskCache: diskCache,
@@ -375,7 +384,7 @@ final class NaviLyricsStore {
         }
     }
 
-    private nonisolated static func makePersistedTracksWithTranslations(
+    nonisolated static func makePersistedTracksWithTranslations(
         from lines: [LyricLine],
         existingTracks: [SubsonicStructuredLyrics]?,
         song: NowPlayingSong

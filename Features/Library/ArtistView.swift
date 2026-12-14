@@ -15,6 +15,7 @@ struct ArtistView: View {
     @State private var requestRevision = UUID()
     @State private var showAIInsight = false
     @State private var cachedInsight: AIMusicInsight?
+    @State private var isAutoGeneratingInsight = false
 
     private var representativeArtworkURL: URL? {
         guard let coverArt = albums.compactMap(\.coverArt).first else { return nil }
@@ -143,6 +144,9 @@ struct ArtistView: View {
         }
         .onAppear { reloadCachedInsight() }
         .task(id: loadRevision) { await load() }
+        .task(id: "\(artist.id)-\(albums.count)-\(settings.aiAutoArtistInsight)") {
+            await autoGenerateInsightIfNeeded()
+        }
         .refreshable { await load() }
     }
 
@@ -169,9 +173,10 @@ struct ArtistView: View {
             AIMusicInsightPreviewCard(
                 title: "AI 艺人档案",
                 emptyPrompt: "点击生成歌手简介、风格脉络与代表作导赏",
-                unconfiguredPrompt: "前往设置配置 DeepSeek API Key 以解锁艺人简介",
+                unconfiguredPrompt: "前往个人中心配置 DeepSeek API Key 以解锁艺人简介",
                 insight: cachedInsight,
-                isAIConfigured: settings.aiConfiguration != nil
+                isAIConfigured: settings.aiConfiguration != nil,
+                isLoading: isAutoGeneratingInsight
             ) {
                 showAIInsight = true
             }
@@ -180,11 +185,58 @@ struct ArtistView: View {
     }
 
     private func reloadCachedInsight() {
+        let accountKey = NaviLyricsStore.accountCacheKey(for: client)
         cachedInsight = AIMusicInsightCache.shared.load(
-            accountKey: NaviLyricsStore.accountCacheKey(for: client),
+            accountKey: accountKey,
             legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client),
             targetKey: insightTarget.cacheKey
         )
+        if let cachedInsight {
+            AIMusicInsightCache.shared.ensureIndexed(
+                target: insightTarget,
+                insight: cachedInsight,
+                accountKey: accountKey,
+                model: settings.aiModel
+            )
+        }
+    }
+
+    private func autoGenerateInsightIfNeeded() async {
+        guard cachedInsight == nil,
+              !albums.isEmpty,
+              settings.aiAutoArtistInsight,
+              !isAutoGeneratingInsight,
+              let configuration = settings.aiConfiguration else {
+            return
+        }
+        let accountKey = NaviLyricsStore.accountCacheKey(for: client)
+        let target = insightTarget
+        if let cached = AIMusicInsightCache.shared.load(
+            accountKey: accountKey,
+            legacyAccountKey: NaviLyricsStore.legacyAccountCacheKey(for: client),
+            targetKey: target.cacheKey
+        ) {
+            cachedInsight = cached
+            return
+        }
+        isAutoGeneratingInsight = true
+        defer { isAutoGeneratingInsight = false }
+        do {
+            let generated = try await DeepSeekService().generateInsight(
+                for: target,
+                configuration: configuration
+            )
+            try Task.checkCancellation()
+            AIMusicInsightCache.shared.save(
+                generated,
+                for: target,
+                accountKey: accountKey,
+                model: configuration.model
+            )
+            cachedInsight = generated
+        } catch {
+            // Best-effort auto-enrichment; user can tap to open full sheet and retry.
+        }
     }
 
     private func load() async {

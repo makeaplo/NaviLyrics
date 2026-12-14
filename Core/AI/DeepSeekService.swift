@@ -29,6 +29,49 @@ nonisolated struct AIConfiguration: Sendable, Equatable {
     }
 }
 
+nonisolated enum AIMusicInsightKind: String, Codable, CaseIterable, Identifiable, Sendable {
+    case artist
+    case album
+    case song
+    case playlist
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .artist: "歌手"
+        case .album: "专辑"
+        case .song: "歌曲"
+        case .playlist: "歌单"
+        }
+    }
+
+    var fullTitle: String {
+        switch self {
+        case .artist: "艺人档案"
+        case .album: "专辑导赏"
+        case .song: "歌曲赏析"
+        case .playlist: "歌单解读"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .artist: "person.fill"
+        case .album: "square.stack"
+        case .song: "music.note"
+        case .playlist: "music.note.list"
+        }
+    }
+
+    static func infer(from targetKey: String) -> AIMusicInsightKind {
+        if targetKey.hasPrefix("artist-") { return .artist }
+        if targetKey.hasPrefix("album-") { return .album }
+        if targetKey.hasPrefix("playlist-") { return .playlist }
+        return .song
+    }
+}
+
 nonisolated struct AIMusicInsight: Codable, Sendable, Equatable {
     let objectiveNotes: String
     let subjectiveNotes: String
@@ -65,6 +108,15 @@ nonisolated enum AIMusicInsightTarget: Sendable, Equatable {
         songCount: Int,
         albumSummaries: [String]
     )
+
+    var kind: AIMusicInsightKind {
+        switch self {
+        case .song: .song
+        case .album: .album
+        case .playlist: .playlist
+        case .artist: .artist
+        }
+    }
 
     var cacheKey: String {
         switch self {

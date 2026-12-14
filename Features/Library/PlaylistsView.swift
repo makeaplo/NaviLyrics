@@ -188,10 +188,13 @@ struct PlaylistsView: View {
             }
             .buttonStyle(.plain)
             .accessibilityLabel("新建歌单")
+
+            // Reserve trailing space for the fixed RootView PersonalCenterButton
+            Color.clear.frame(width: 34, height: 34)
         }
+        .frame(height: 44)
         .padding(.horizontal, 16)
-        .padding(.top, 6)
-        .padding(.bottom, 6)
+        .padding(.bottom, 4)
     }
 
     private var favoritesHeroSection: some View {

@@ -13,6 +13,7 @@ struct NaviLyricsApp: App {
     @State private var sleepTimer: SleepTimerController
     @State private var scrobbleSync: ScrobbleSyncStore
     @State private var analyticsReporter: AnalyticsReporter
+    @State private var aiBatchCoordinator = AIBatchEnrichmentCoordinator()
 
     init() {
         let settings = AppSettings()
@@ -199,13 +200,17 @@ struct NaviLyricsApp: App {
                 .environment(sleepTimer)
                 .environment(scrobbleSync)
                 .environment(analyticsReporter)
+                .environment(aiBatchCoordinator)
                 .tint(NaviTheme.brandAccent)
                 .preferredColorScheme(settings.appearancePreference.preferredColorScheme)
                 .onChange(of: settings.crossfadeOption) { _, _ in player.refreshTransitionPreload() }
                 .onChange(of: settings.skipCrossfadeForSameAlbum) { _, _ in player.refreshTransitionPreload() }
                 .onChange(of: settings.aiRadioAnalysis) { _, _ in RadioTagStore.shared.cancel() }
                 .onChange(of: settings.aiConfiguration) { _, _ in RadioTagStore.shared.cancel() }
-                .onChange(of: session.activeLibraryIdentifier) { _, _ in RadioTagStore.shared.cancel() }
+                .onChange(of: session.activeLibraryIdentifier) { _, _ in
+                    RadioTagStore.shared.cancel()
+                    aiBatchCoordinator.resetForAccountSwitch()
+                }
         }
     }
 }

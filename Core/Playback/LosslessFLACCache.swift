@@ -80,6 +80,25 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
         task?.cancel()
     }
 
+    func cachedStats() -> (fileCount: Int, totalBytes: Int64) {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: rootDirectory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return (0, 0)
+        }
+        var count = 0
+        var bytes: Int64 = 0
+        for url in urls where url.pathExtension == "m4a" {
+            count += 1
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                bytes += Int64(size)
+            }
+        }
+        return (count, bytes)
+    }
+
     func clearAll() {
         let tasks = lock.withLock { () -> [Task<URL?, Never>] in
             let active = Array(inFlightTasks.values)

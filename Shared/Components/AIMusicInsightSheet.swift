@@ -184,12 +184,18 @@ struct AIMusicInsightSheet: View {
             insight = cached
             loadedFromCache = true
             errorMessage = nil
+            AIMusicInsightCache.shared.ensureIndexed(
+                target: target,
+                insight: cached,
+                accountKey: accountKey,
+                model: settings.aiModel
+            )
             onInsightReady?(cached)
             return
         }
 
         guard let configuration = settings.aiConfiguration else {
-            errorMessage = "尚未配置 DeepSeek API Key。请前往「设置 → AI 助手（DeepSeek）」填入 API Key 后即可生成赏析。"
+            errorMessage = "尚未配置 DeepSeek API Key。请前往「个人中心 → AI 音乐助手」填入 API Key 后即可生成赏析。"
             return
         }
 
@@ -206,8 +212,9 @@ struct AIMusicInsightSheet: View {
             try Task.checkCancellation()
             AIMusicInsightCache.shared.save(
                 generated,
+                for: target,
                 accountKey: accountKey,
-                targetKey: target.cacheKey
+                model: configuration.model
             )
             insight = generated
             onInsightReady?(generated)
@@ -227,6 +234,7 @@ struct AIMusicInsightPreviewCard: View {
     let unconfiguredPrompt: String
     let insight: AIMusicInsight?
     let isAIConfigured: Bool
+    var isLoading: Bool = false
     let onTap: () -> Void
 
     var body: some View {
@@ -283,7 +291,11 @@ struct AIMusicInsightPreviewCard: View {
                             Text(title)
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.primary)
-                            Text(isAIConfigured ? emptyPrompt : unconfiguredPrompt)
+                            Text(
+                                isLoading
+                                    ? "正在由 DeepSeek 自动生成…"
+                                    : (isAIConfigured ? emptyPrompt : unconfiguredPrompt)
+                            )
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(2)
@@ -292,9 +304,14 @@ struct AIMusicInsightPreviewCard: View {
 
                         Spacer(minLength: 4)
 
-                        Image(systemName: "chevron.right")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+                        if isLoading {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
                     }
                 }
             }

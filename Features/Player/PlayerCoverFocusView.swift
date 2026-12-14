@@ -59,6 +59,7 @@ struct PlayerCoverFocusView: View {
                     artworkURL: song.artworkURL,
                     sleeveSize: 204,
                     isPlaying: isPlaying,
+                    isSpinEnabled: settings.coverVinylSpinEnabled,
                     namespace: namespace,
                     artworkMatchID: artworkMatchID
                 )
@@ -283,7 +284,7 @@ struct PlayerCoverFocusView: View {
                             Image(systemName: "sparkles")
                                 .font(.caption)
                                 .foregroundStyle(NaviTheme.accent(for: colorScheme))
-                            Text(settings.aiConfiguration != nil ? "查看 DeepSeek AI 歌曲赏析" : "前往设置配置 DeepSeek 以解锁 AI 标签与赏析")
+                            Text(settings.aiConfiguration != nil ? "查看 DeepSeek AI 歌曲赏析" : "前往个人中心配置 DeepSeek 以解锁 AI 标签与赏析")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -448,13 +449,20 @@ struct PlayerCoverFocusView: View {
             legacyAccountKey: legacyAccountKey,
             targetKey: target.cacheKey
         ) {
+            AIMusicInsightCache.shared.ensureIndexed(
+                target: target,
+                insight: cached,
+                accountKey: accountKey,
+                model: settings.aiModel
+            )
             insight = cached
             isLoadingInsight = false
             return
         }
 
         insight = nil
-        guard let configuration = settings.aiConfiguration else {
+        guard settings.aiAutoSongInsight,
+              let configuration = settings.aiConfiguration else {
             isLoadingInsight = false
             return
         }
@@ -469,8 +477,9 @@ struct PlayerCoverFocusView: View {
             try Task.checkCancellation()
             AIMusicInsightCache.shared.save(
                 generated,
+                for: target,
                 accountKey: accountKey,
-                targetKey: target.cacheKey
+                model: configuration.model
             )
             insight = generated
         } catch {

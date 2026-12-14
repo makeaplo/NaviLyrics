@@ -3,14 +3,21 @@ import SwiftUI
 /// Dedicated Search tab for querying songs, albums, artists, and playlists
 /// across the connected Navidrome library.
 struct SearchTabView: View {
+    @Binding var isSearchActive: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(NavidromeSession.self) private var session
     @Environment(PlayerStore.self) private var player
     @Environment(FavoritesStore.self) private var favorites
     @Environment(\.playerPresentation) private var playerPresentation
     @Environment(\.bottomBarClearance) private var bottomBarClearance
+    @Environment(\.colorScheme) private var colorScheme
+
+    init(isSearchActive: Binding<Bool> = .constant(false)) {
+        _isSearchActive = isSearchActive
+    }
 
     @State private var searchText = ""
+    @State private var isSearchFieldPresented = false
     @State private var searchResults = SubsonicSearchResults()
     @State private var isSearching = false
     @State private var searchErrorMessage: String?
@@ -35,10 +42,12 @@ struct SearchTabView: View {
                 ProgressView("正在连接音乐库…")
             }
         }
+        .background(SearchActiveBridge(isSearchFieldPresented: isSearchFieldPresented, isSearchActive: $isSearchActive))
         .navigationTitle("搜索")
         .navigationBarTitleDisplayMode(.inline)
         .searchable(
             text: $searchText,
+            isPresented: $isSearchFieldPresented,
             placement: .navigationBarDrawer(displayMode: .always),
             prompt: "搜索歌曲、歌手、专辑或歌单"
         )
@@ -74,6 +83,8 @@ struct SearchTabView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
         .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
     }
 
@@ -133,6 +144,8 @@ struct SearchTabView: View {
             }
         }
         .listStyle(.insetGrouped)
+        .scrollContentBackground(.hidden)
+        .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
         .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .refreshable { await searchIfNeeded(using: client, force: true) }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isSearching)
@@ -373,4 +386,20 @@ private struct LibrarySearchRequest: Hashable {
     let connectionID: UUID?
     let query: String
     let revision: Int
+}
+
+private struct SearchActiveBridge: View {
+    let isSearchFieldPresented: Bool
+    @Binding var isSearchActive: Bool
+    @Environment(\.isSearching) private var isSearching
+
+    var body: some View {
+        Color.clear
+            .onChange(of: isSearching || isSearchFieldPresented, initial: true) { _, active in
+                isSearchActive = active
+            }
+            .onDisappear {
+                isSearchActive = false
+            }
+    }
 }

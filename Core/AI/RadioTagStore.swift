@@ -59,6 +59,22 @@ final class RadioTagStore {
 
     func tags() -> [String: RadioTag] { entries.mapValues(\.tag) }
 
+    var cachedTagCount: Int { entries.count }
+
+    func dailyBatchesUsed(at now: Date = Date()) -> Int {
+        (defaults.array(forKey: quotaKey) as? [Date] ?? [])
+            .filter { now.timeIntervalSince($0) < 86_400 }
+            .count
+    }
+
+    func clearCurrentAccount() {
+        cancel()
+        entries = [:]
+        if !storageKey.isEmpty {
+            defaults.removeObject(forKey: storageKey)
+        }
+    }
+
     func schedule(songs: [SubsonicSong], configuration: AIConfiguration,
                   service: DeepSeekCreativeService = DeepSeekCreativeService(),
                   now: Date = Date(), allowed: @escaping @MainActor () -> Bool) {

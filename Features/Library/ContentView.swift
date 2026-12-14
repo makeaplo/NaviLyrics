@@ -96,7 +96,6 @@ struct ContentView: View {
     @State private var isIndexRailVisible = false
     @State private var indexRailHideTask: Task<Void, Never>?
     @State private var scrubHapticTrigger = 0
-    @State private var showSettings = false
     @State private var flaggingTrack: FlaggableTrack?
     @State private var playlistSongsToAdd: [SubsonicSong]?
     @State private var albumsFeatherProgress: Double = 0
@@ -142,9 +141,6 @@ struct ContentView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showSettings) {
-            SettingsView()
-        }
         .sheet(item: $flaggingTrack) { track in
             TrackIssueFlagSheet(track: track, screen: "library_songs")
         }
@@ -163,7 +159,7 @@ struct ContentView: View {
     // MARK: - Compact Header & Pill Switcher
 
     private var headerBar: some View {
-        HStack(alignment: .center, spacing: 12) {
+        HStack(alignment: .center, spacing: 10) {
             Text("音乐库")
                 .font(.system(size: 30, weight: .bold))
                 .foregroundStyle(.primary)
@@ -196,17 +192,12 @@ struct ContentView: View {
                 .accessibilityLabel("歌曲排序")
             }
 
-            Button {
-                showSettings = true
-            } label: {
-                headerCircleIcon("gearshape")
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("设置")
+            // Reserve trailing space for the fixed RootView PersonalCenterButton
+            Color.clear.frame(width: 34, height: 34)
         }
+        .frame(height: 44)
         .padding(.horizontal, 16)
-        .padding(.top, 6)
-        .padding(.bottom, 10)
+        .padding(.bottom, 6)
     }
 
     private func headerCircleIcon(_ systemImage: String) -> some View {

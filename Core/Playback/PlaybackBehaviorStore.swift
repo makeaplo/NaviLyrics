@@ -74,8 +74,34 @@ final class PlaybackBehaviorStore {
     private(set) var mutedUntil: [String: Date] = [:]
     private var muteKey: String { "radio.mutedUntil.v1." + activeServerURL }
 
+    nonisolated struct SnoozedTrackEntry: Identifiable, Hashable, Sendable {
+        let id: String
+        let expiresAt: Date
+
+        func remainingDays(at now: Date = Date()) -> Int {
+            max(1, Int(ceil(expiresAt.timeIntervalSince(now) / 86_400)))
+        }
+    }
+
     func mutedIDs(at now: Date = Date()) -> Set<String> {
         Set(mutedUntil.compactMap { $0.value > now ? $0.key : nil })
+    }
+
+    func activeSnoozedEntries(at now: Date = Date()) -> [SnoozedTrackEntry] {
+        mutedUntil
+            .compactMap { key, expires in
+                expires > now ? SnoozedTrackEntry(id: key, expiresAt: expires) : nil
+            }
+            .sorted { lhs, rhs in
+                if lhs.expiresAt != rhs.expiresAt { return lhs.expiresAt > rhs.expiresAt }
+                return lhs.id < rhs.id
+            }
+    }
+
+    func clearAllSnoozes() {
+        guard !activeServerURL.isEmpty else { return }
+        mutedUntil = [:]
+        defaults.removeObject(forKey: muteKey)
     }
 
     func setSnoozed(_ snoozed: Bool, songID: String, now: Date = Date()) {

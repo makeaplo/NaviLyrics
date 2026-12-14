@@ -17,7 +17,6 @@ struct HomeView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.bottomBarClearance) private var bottomBarClearance
 
-    @State private var showSettings = false
     @State private var showRecap = false
     @State private var showAIMoodPlaylist = false
     @State private var playlistSongsToAdd: [SubsonicSong]?
@@ -88,9 +87,6 @@ struct HomeView: View {
             }
         }
         .toolbar(.hidden, for: .navigationBar)
-        .sheet(isPresented: $showSettings) {
-            SettingsView()
-        }
         .sheet(isPresented: $showRecap) {
             if let client = session.client {
                 ListeningRecapView(client: client)
@@ -127,33 +123,17 @@ struct HomeView: View {
     // MARK: - Header & Sections
 
     private var homeHeaderBar: some View {
-        HStack(alignment: .center) {
+        HStack(alignment: .center, spacing: 10) {
             Text(NaviTheme.greeting())
                 .font(.system(size: 30, weight: .bold))
                 .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
             Spacer()
-            Button {
-                showSettings = true
-            } label: {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
-                    .frame(width: 34, height: 34)
-                    .background(
-                        Circle()
-                            .fill(NaviTheme.subtlePillSurface(for: colorScheme))
-                    )
-                    .overlay(
-                        Circle()
-                            .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
-                    )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("设置")
+            // Reserve trailing space for the fixed RootView PersonalCenterButton
+            Color.clear.frame(width: 34, height: 34)
         }
+        .frame(height: 44)
         .padding(.horizontal, 16)
-        .padding(.top, 6)
-        .padding(.bottom, 6)
+        .padding(.bottom, 4)
     }
 
     private func quickListenSection(client: SubsonicClient) -> some View {
