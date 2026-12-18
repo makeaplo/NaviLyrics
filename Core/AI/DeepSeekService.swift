@@ -349,6 +349,7 @@ nonisolated struct DeepSeekService: AIMusicService {
             年份：\(year.map(String.init) ?? "未知")
             曲目列表（共 \(trackTitles.count) 首）：
             \(sample)
+            要求：主观赏析请避开百科式套话开头（不要写“《XX》是某歌手于某年发行的第几张专辑”），直接从整张唱片的听感气质、开篇曲目氛围或相邻曲目的情绪衔接切入。
             """
 
         case let .playlist(_, name, songCount, sampleTracks):

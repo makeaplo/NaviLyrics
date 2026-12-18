@@ -206,9 +206,10 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         code, body = _dispatch(self.srv.AnalyticsHandler, "GET", "/health")
         self.assertEqual(code, 200)
         health = json.loads(body)
-        self.assertEqual(health["serverVersion"], "0.7.5")
+        self.assertEqual(health["serverVersion"], "0.8.0")
         self.assertIn("dashboard_v1", health["capabilities"])
         self.assertIn("muse_pack_v1", health["capabilities"])
+        self.assertIn("vault_backup_v1", health["capabilities"])
 
         # Dashboard HTML served on / and /dashboard
         for route in ("/", "/dashboard"):
@@ -344,6 +345,172 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         code, after_body = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/manifest")
         self.assertEqual(code, 200)
         self.assertEqual(json.loads(after_body)["snapshotID"], manifest["snapshotID"])
+
+    def test_personal_vault_non_destructive_sync_restore_and_snapshots(self) -> None:
+        import gzip
+
+        account_hash = "e51b502ad0e2246f738c0003fb80747ff977a59ba9a65ab4bba46d90914e9bf8"
+
+        # 1. Invalid accountHash rejected (path traversal protection)
+        code, _ = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/vault/manifest?accountHash=../etc")
+        self.assertEqual(code, 400)
+
+        # 2. Empty manifest initially
+        code, body = _dispatch(self.srv.AnalyticsHandler, "GET", f"/api/v1/vault/manifest?accountHash={account_hash}")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(body)["status"], "empty")
+
+        # 3. Initial sync uploads AI insight + translation + user lyrics + history + session
+        payload1 = {
+            "accountHash": account_hash,
+            "deviceModel": "iPhone 16 Pro",
+            "appVersion": "0.8.1",
+            "vault": {
+                "schemaVersion": 1,
+                "aiInsights": [
+                    {
+                        "record": {
+                            "targetKey": "album-1",
+                            "kind": "album",
+                            "title": "八度空间",
+                            "subtitle": "周杰伦",
+                            "generatedAt": "2026-12-15T01:00:00Z",
+                            "model": "deepseek-chat",
+                        },
+                        "insight": {
+                            "objectiveNotes": "obj1",
+                            "subjectiveNotes": "sub1",
+                            "listeningMood": "mood1",
+                            "tags": ["华语"],
+                            "generatedAt": "2026-12-15T01:00:00Z",
+                        },
+                    }
+                ],
+                "aiTranslations": {
+                    "records": [
+                        {
+                            "songID": "s-en-1",
+                            "title": "Weather",
+                            "artist": "Novo Amor",
+                            "album": "乐趣精选",
+                            "translatedLineCount": 24,
+                            "translatedAt": "2026-12-15T01:05:00Z",
+                            "model": "deepseek-chat",
+                        }
+                    ],
+                    "skippedSongIDs": ["s-cn-1"],
+                },
+                "translatedLyrics": [
+                    {"songID": "s-en-1", "origin": "online", "rawLRC": "[00:01.00]Test", "savedAt": "2026-12-15T01:05:00Z"}
+                ],
+                "userLyricsOverrides": [
+                    {"songID": "s-user-1", "origin": "online", "rawLRC": "[00:02.00]Custom", "savedAt": "2026-12-12T11:26:00Z"}
+                ],
+                "listeningHistory": [
+                    {"id": "s-1", "title": "半岛铁盒", "artist": "周杰伦", "album": "八度空间", "duration": 319, "lastPlayedAt": "2026-12-15T01:00:00Z", "playCount": 5}
+                ],
+                "playbackBehavior": [
+                    {"id": "s-1", "title": "半岛铁盒", "artist": "周杰伦", "album": "八度空间", "duration": 319, "playCount": 5, "completionCount": 4, "skipCount": 0, "lastPlayedAt": "2026-12-15T01:00:00Z"}
+                ],
+                "snoozedTracks": {"s-mute": "2027-01-14T00:00:00Z"},
+                "listeningSessions": [
+                    {"id": "sess-1", "startedAt": "2026-12-15T01:00:00Z", "songID": "s-1"}
+                ],
+            },
+        }
+        code, body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/vault/sync",
+            gzip.compress(json.dumps(payload1).encode("utf-8")),
+            headers={"Content-Encoding": "gzip"},
+        )
+        self.assertEqual(code, 200)
+        res1 = json.loads(body)
+        self.assertTrue(res1["serverChanged"])
+        self.assertFalse(res1["clientNeedsPull"])
+        self.assertEqual(res1["manifest"]["counts"]["aiInsights"], 1)
+        self.assertEqual(res1["manifest"]["counts"]["aiTranslations"], 1)
+        self.assertEqual(res1["manifest"]["counts"]["userLyricsOverrides"], 1)
+
+        # 4. Sync from a brand-new EMPTY wiped device must NEVER erase NAS vault,
+        # and must signal clientNeedsPull=True!
+        empty_payload = {
+            "accountHash": account_hash,
+            "vault": {"schemaVersion": 1},
+        }
+        code, body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/vault/sync",
+            json.dumps(empty_payload).encode("utf-8"),
+        )
+        self.assertEqual(code, 200)
+        res_empty = json.loads(body)
+        self.assertFalse(res_empty["serverChanged"])
+        self.assertTrue(res_empty["clientNeedsPull"])
+        self.assertEqual(res_empty["manifest"]["counts"]["aiInsights"], 1)
+        self.assertEqual(res_empty["manifest"]["counts"]["userLyricsOverrides"], 1)
+
+        # 5. Adding a 2nd AI insight creates a rolling snapshot and merges cleanly
+        payload2 = {
+            "accountHash": account_hash,
+            "vault": {
+                "schemaVersion": 1,
+                "aiInsights": [
+                    {
+                        "record": {
+                            "targetKey": "artist-1",
+                            "kind": "artist",
+                            "title": "周杰伦",
+                            "subtitle": "10 张专辑",
+                            "generatedAt": "2026-12-15T02:00:00Z",
+                            "model": "deepseek-chat",
+                        },
+                        "insight": {
+                            "objectiveNotes": "obj2",
+                            "subjectiveNotes": "sub2",
+                            "listeningMood": "mood2",
+                            "tags": ["华语流行"],
+                            "generatedAt": "2026-12-15T02:00:00Z",
+                        },
+                    }
+                ],
+            },
+        }
+        code, body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/vault/sync",
+            json.dumps(payload2).encode("utf-8"),
+        )
+        self.assertEqual(code, 200)
+        res2 = json.loads(body)
+        self.assertTrue(res2["serverChanged"])
+        self.assertTrue(res2["clientNeedsPull"])
+        self.assertEqual(res2["manifest"]["counts"]["aiInsights"], 2)
+        self.assertEqual(res2["manifest"]["snapshotCount"], 1)
+
+        # 6. Download returns full merged vault with both AI insights intact
+        code, dl_body = _dispatch(self.srv.AnalyticsHandler, "GET", f"/api/v1/vault/download?accountHash={account_hash}")
+        self.assertEqual(code, 200)
+        vault = json.loads(dl_body)
+        keys = {x["record"]["targetKey"] for x in vault["aiInsights"]}
+        self.assertEqual(keys, {"album-1", "artist-1"})
+        self.assertEqual(len(vault["userLyricsOverrides"]), 1)
+        self.assertEqual(len(vault["listeningSessions"]), 1)
+
+        # 7. Bearer token protects vault endpoints
+        self.srv.INGEST_TOKEN = "vault-secret"
+        code, _ = _dispatch(self.srv.AnalyticsHandler, "GET", f"/api/v1/vault/manifest?accountHash={account_hash}")
+        self.assertEqual(code, 401)
+        code, _ = _dispatch(
+            self.srv.AnalyticsHandler,
+            "GET",
+            f"/api/v1/vault/manifest?accountHash={account_hash}",
+            headers={"Authorization": "Bearer vault-secret"},
+        )
+        self.assertEqual(code, 200)
 
 
 if __name__ == "__main__":

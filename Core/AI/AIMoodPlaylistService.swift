@@ -185,14 +185,14 @@ nonisolated struct DeepSeekCreativeService: Sendable {
         let topSongs = report.topSongs.prefix(4).map { "《\($0.title)》-\($0.artist)(\($0.playCount)次)" }.joined(separator: "、")
 
         let systemPrompt = """
-        你是懂音乐、克制而温暖的私人音乐主编。根据用户的真实听歌统计写一段 2-3 句（60-110字）的简体中文「听歌画像评语」。
-        要求：自然、有画面感、不浮夸、不要用分点列表，直接输出纯文本段落。
+        你是懂音乐、克制而精准的私人音乐主编。根据用户的真实听歌统计写一段 2 句（50-95字）的简体中文「听歌画像评语」。
+        要求：紧扣真实的常听曲目、音乐人与时段数据来写；严禁凭空臆测耳机佩戴、熬夜失眠、情绪倾诉等未提供给你的生活细节；自然、克制、不浮夸、不要用分点列表，直接输出纯文本段落。
         """
 
         let userPrompt = """
         周期：\(report.period.title)
         总收听：\(report.formattedListeningTime)，共 \(report.totalSessions) 次播放，涵盖 \(report.uniqueArtistCount) 位音乐人、\(report.uniqueSongCount) 首不同歌曲。
-        最活跃时段：\(report.dominantSlot.title)（平均完播率 \(Int((report.averageCompletionRatio * 100).rounded()))%）。
+        时段特征：\(report.hourlyDistributionSummary.isEmpty ? report.dominantSlot.title : report.hourlyDistributionSummary)（平均播放进度 \(Int((report.averageCompletionRatio * 100).rounded()))%）。
         常听音乐人：\(topArtists.isEmpty ? "暂无" : topArtists)
         常听单曲：\(topSongs.isEmpty ? "暂无" : topSongs)
         """

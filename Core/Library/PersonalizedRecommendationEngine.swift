@@ -37,6 +37,31 @@ nonisolated enum RecommendationReason: Hashable, Sendable {
             "为你发现"
         }
     }
+
+    var shortTag: String {
+        switch self {
+        case .favoriteArtist:
+            "挚爱歌手"
+        case .favoriteAlbum:
+            "收藏专辑"
+        case .familiarArtist:
+            "经常收听"
+        case .revisitArtist:
+            "久违重逢"
+        case let .timeOfDayArtist(slot, _):
+            "\(slot.title)常听"
+        case .acousticMatch:
+            "相似推荐"
+        case .acousticDiscovery:
+            "同频发现"
+        case .highCompletion:
+            "常整首听完"
+        case let .timeOfDayMood(slot):
+            "\(slot.title)氛围"
+        case .discover:
+            "为你发现"
+        }
+    }
 }
 
 nonisolated struct PersonalizedRecommendation: Hashable, Identifiable, Sendable {
@@ -1186,6 +1211,18 @@ final class PersonalizedRecommendationCache {
         return snapshot.recommendations.compactMap {
             $0.makeRecommendation()
         }
+    }
+
+    /// Returns the most recent persisted recommendations for the active account
+    /// even if signals (time slot, Muse sync, favorites) changed, so Home can
+    /// render instantaneously while fresh recommendations compute in the background.
+    func fallbackCachedRecommendations() -> [PersonalizedRecommendation]? {
+        guard !activeServerURL.isEmpty,
+              let snapshot = persistedCache().snapshotsByServer[activeServerURL] else {
+            return nil
+        }
+        let restored = snapshot.recommendations.compactMap { $0.makeRecommendation() }
+        return restored.isEmpty ? nil : restored
     }
 
     func save(

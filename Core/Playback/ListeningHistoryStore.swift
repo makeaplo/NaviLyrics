@@ -232,6 +232,57 @@ final class ListeningHistoryStore {
         return recoveredCount
     }
 
+    /// Idempotent union-merge used when restoring from a NAS vault backup.
+    /// Uses `max(playCount)` so re-importing the same snapshot never inflates counts.
+    @discardableResult
+    func importVaultItems(_ incoming: [ListeningHistoryItem], for serverURL: String) -> Int {
+        let key = Self.normalizedServerURL(serverURL)
+        guard !key.isEmpty, !incoming.isEmpty else { return 0 }
+        var persisted = persistedHistory()
+        let current = persisted.entriesByServer[key] ?? []
+        var byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+        var changed = 0
+
+        for item in incoming {
+            if var existing = byID[item.id] {
+                var didChange = false
+                if item.playCount > existing.playCount {
+                    existing.playCount = item.playCount
+                    didChange = true
+                }
+                if item.lastPlayedAt > existing.lastPlayedAt {
+                    existing.lastPlayedAt = item.lastPlayedAt
+                    existing.title = item.title
+                    existing.artist = item.artist
+                    existing.album = item.album
+                    if item.duration > 0 { existing.duration = item.duration }
+                    if let art = item.artworkIdentifier { existing.artworkIdentifier = art }
+                    if let suffix = item.suffix { existing.suffix = suffix }
+                    if let bitRate = item.bitRate { existing.bitRate = bitRate }
+                    didChange = true
+                }
+                if didChange {
+                    byID[item.id] = existing
+                    changed += 1
+                }
+            } else {
+                byID[item.id] = item
+                changed += 1
+            }
+        }
+        guard changed > 0 else { return 0 }
+        var merged = Array(byID.values).sorted { $0.lastPlayedAt > $1.lastPlayedAt }
+        if merged.count > Self.maximumStoredItems {
+            merged = Array(merged.prefix(Self.maximumStoredItems))
+        }
+        persisted.entriesByServer[key] = merged
+        save(persisted)
+        if activeServerURL == key {
+            items = merged
+        }
+        return changed
+    }
+
     private static func mergeEntries(
         primary: [ListeningHistoryItem],
         incoming: [ListeningHistoryItem]

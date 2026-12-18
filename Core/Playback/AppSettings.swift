@@ -267,6 +267,12 @@ final class AppSettings {
             defaults.set(analyticsToken, forKey: "analytics.token")
         }
     }
+    var vaultAutoBackupEnabled: Bool = false {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(vaultAutoBackupEnabled, forKey: "vault.autoBackupEnabled")
+        }
+    }
 
     func streamingParameters(isCellular: Bool) -> (format: String, maxBitRate: Int?) {
         guard isCellular else { return ("raw", nil) }
@@ -627,6 +633,10 @@ final class AppSettings {
         )
         analyticsEndpointURL = defaults.string(forKey: "analytics.endpointURL") ?? ""
         analyticsToken = defaults.string(forKey: "analytics.token") ?? ""
+        loadBoolean(
+            "vault.autoBackupEnabled",
+            into: &vaultAutoBackupEnabled
+        )
         if let rawAppearance = defaults.string(forKey: "appearance.preference"),
            let value = AppAppearancePreference(rawValue: rawAppearance) {
             appearancePreference = value

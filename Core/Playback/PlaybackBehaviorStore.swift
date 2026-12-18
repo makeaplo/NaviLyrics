@@ -258,6 +258,103 @@ final class PlaybackBehaviorStore {
         return recovered
     }
 
+    /// Idempotent union-merge used when restoring from a NAS vault backup.
+    /// Uses `max(...)` for counts so repeated syncs never inflate listening statistics.
+    @discardableResult
+    func importVaultSnapshot(
+        items incoming: [PlaybackBehaviorSummary],
+        snoozed incomingSnoozes: [String: Date],
+        for serverURL: String,
+        now: Date = Date()
+    ) -> Int {
+        let key = Self.normalizedServerURL(serverURL)
+        guard !key.isEmpty else { return 0 }
+        var changed = 0
+
+        if !incoming.isEmpty {
+            var persisted = persistedBehavior()
+            let current = persisted.entriesByServer[key] ?? []
+            var byID = Dictionary(uniqueKeysWithValues: current.map { ($0.id, $0) })
+
+            for item in incoming {
+                if var existing = byID[item.id] {
+                    var didChange = false
+                    if item.playCount > existing.playCount { existing.playCount = item.playCount; didChange = true }
+                    if item.completionCount > existing.completionCount { existing.completionCount = item.completionCount; didChange = true }
+                    if item.skipCount > existing.skipCount { existing.skipCount = item.skipCount; didChange = true }
+                    let mergedAutoPlay = max(existing.automaticPlayCount ?? 0, item.automaticPlayCount ?? 0)
+                    if mergedAutoPlay > (existing.automaticPlayCount ?? 0) { existing.automaticPlayCount = mergedAutoPlay; didChange = true }
+                    let mergedAutoComplete = max(existing.automaticCompletionCount ?? 0, item.automaticCompletionCount ?? 0)
+                    if mergedAutoComplete > (existing.automaticCompletionCount ?? 0) { existing.automaticCompletionCount = mergedAutoComplete; didChange = true }
+
+                    let maxPlayed = [existing.lastPlayedAt, item.lastPlayedAt].compactMap { $0 }.max()
+                    if maxPlayed != existing.lastPlayedAt { existing.lastPlayedAt = maxPlayed; didChange = true }
+                    let maxCompleted = [existing.lastCompletedAt, item.lastCompletedAt].compactMap { $0 }.max()
+                    if maxCompleted != existing.lastCompletedAt { existing.lastCompletedAt = maxCompleted; didChange = true }
+                    let maxSkipped = [existing.lastSkippedAt, item.lastSkippedAt].compactMap { $0 }.max()
+                    if maxSkipped != existing.lastSkippedAt { existing.lastSkippedAt = maxSkipped; didChange = true }
+
+                    let uniqueSkips = Array(Set((existing.earlySkips ?? []) + (item.earlySkips ?? []))).sorted().suffix(3)
+                    let mergedSkips = Array(uniqueSkips)
+                    if mergedSkips != (existing.earlySkips ?? []) && !mergedSkips.isEmpty {
+                        existing.earlySkips = mergedSkips
+                        didChange = true
+                    }
+                    if item.lastActivityAt > existing.lastActivityAt {
+                        existing.title = item.title
+                        existing.artist = item.artist
+                        existing.album = item.album
+                        if item.duration > 0 { existing.duration = item.duration }
+                        if let art = item.artworkIdentifier { existing.artworkIdentifier = art }
+                    }
+                    if didChange {
+                        byID[item.id] = existing
+                        changed += 1
+                    }
+                } else {
+                    byID[item.id] = item
+                    changed += 1
+                }
+            }
+
+            if changed > 0 {
+                var merged = Array(byID.values).sorted {
+                    if $0.lastActivityAt != $1.lastActivityAt { return $0.lastActivityAt > $1.lastActivityAt }
+                    return $0.id < $1.id
+                }
+                if merged.count > Self.maximumStoredItems {
+                    merged = Array(merged.prefix(Self.maximumStoredItems))
+                }
+                persisted.entriesByServer[key] = merged
+                save(persisted)
+                if activeServerURL == key {
+                    items = merged
+                }
+            }
+        }
+
+        if !incomingSnoozes.isEmpty {
+            let storageMuteKey = "radio.mutedUntil.v1." + key
+            var currentSnoozes = (defaults.dictionary(forKey: storageMuteKey) as? [String: Date] ?? [:])
+                .filter { $0.value > now }
+            var snoozeChanged = false
+            for (songID, expires) in incomingSnoozes where expires > now && !songID.isEmpty {
+                if let existing = currentSnoozes[songID], existing >= expires { continue }
+                currentSnoozes[songID] = expires
+                snoozeChanged = true
+                changed += 1
+            }
+            if snoozeChanged {
+                defaults.set(currentSnoozes, forKey: storageMuteKey)
+                if activeServerURL == key {
+                    mutedUntil = currentSnoozes
+                }
+            }
+        }
+
+        return changed
+    }
+
     private static func mergeSummaries(
         primary: [PlaybackBehaviorSummary],
         incoming: [PlaybackBehaviorSummary]

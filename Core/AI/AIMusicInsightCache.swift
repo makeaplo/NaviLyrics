@@ -22,17 +22,22 @@ nonisolated final class AIMusicInsightCache: @unchecked Sendable {
     private let rootDirectory: URL
     private let lock = NSLock()
 
+    var storageRootDirectory: URL { rootDirectory }
+
+    nonisolated struct VaultEntry: Codable, Equatable, Sendable {
+        let record: AIMusicInsightRecord
+        let insight: AIMusicInsight
+    }
+
     init(rootDirectory: URL? = nil) {
         if let rootDirectory {
             self.rootDirectory = rootDirectory
         } else {
-            let caches = FileManager.default.urls(
-                for: .cachesDirectory,
-                in: .userDomainMask
-            ).first ?? FileManager.default.temporaryDirectory
-            self.rootDirectory = caches
-                .appendingPathComponent("NaviLyrics", isDirectory: true)
-                .appendingPathComponent("AIInsights", isDirectory: true)
+            self.rootDirectory = PersistentStoragePaths.durableDirectory(
+                subpath: "AIInsights",
+                legacyCachesSubpath: "AIInsights",
+                excludeFromBackup: false
+            )
         }
     }
 
@@ -236,6 +241,125 @@ nonisolated final class AIMusicInsightCache: @unchecked Sendable {
         guard !accountKey.isEmpty else { return }
         lock.withLock {
             try? FileManager.default.removeItem(at: accountDirectory(for: accountKey))
+        }
+    }
+
+    /// Merges any insights & metadata stored under an alternate route key (e.g. a
+    /// secondary LAN URL) into the canonical primary account directory.
+    func mergeAccount(from sourceAccountKey: String, into destinationAccountKey: String) {
+        guard !sourceAccountKey.isEmpty,
+              !destinationAccountKey.isEmpty,
+              sourceAccountKey != destinationAccountKey else {
+            return
+        }
+        lock.withLock {
+            let sourceDir = accountDirectory(for: sourceAccountKey)
+            guard FileManager.default.fileExists(atPath: sourceDir.path) else { return }
+
+            let sourceIndex = readIndexLocked(accountKey: sourceAccountKey)
+            var destinationIndex = readIndexLocked(accountKey: destinationAccountKey)
+            let destDir = accountDirectory(for: destinationAccountKey)
+
+            // Merge non-index insight JSON files first.
+            if let items = try? FileManager.default.contentsOfDirectory(
+                at: sourceDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                PersistentStoragePaths.prepareDurableDirectory(destDir)
+                for item in items where item.lastPathComponent != Self.indexFilename {
+                    let target = destDir.appendingPathComponent(item.lastPathComponent)
+                    if !FileManager.default.fileExists(atPath: target.path) {
+                        try? FileManager.default.moveItem(at: item, to: target)
+                    } else {
+                        let sDate = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        let dDate = (try? target.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        if sDate > dDate {
+                            try? FileManager.default.removeItem(at: target)
+                            try? FileManager.default.moveItem(at: item, to: target)
+                        } else {
+                            try? FileManager.default.removeItem(at: item)
+                        }
+                    }
+                }
+            }
+
+            // Merge metadata index keeping newer timestamps.
+            var indexChanged = false
+            for (key, record) in sourceIndex {
+                if let existing = destinationIndex[key] {
+                    if record.generatedAt > existing.generatedAt {
+                        destinationIndex[key] = record
+                        indexChanged = true
+                    }
+                } else {
+                    destinationIndex[key] = record
+                    indexChanged = true
+                }
+            }
+            if indexChanged {
+                writeIndexLocked(destinationIndex, accountKey: destinationAccountKey)
+            }
+            try? FileManager.default.removeItem(at: sourceDir)
+        }
+    }
+
+    /// Exports all indexed AI insights & metadata for the given account so they can be
+    /// backed up to the user's self-hosted NAS vault.
+    func exportVaultEntries(accountKey: String) -> [VaultEntry] {
+        guard !accountKey.isEmpty else { return [] }
+        return lock.withLock {
+            let index = readIndexLocked(accountKey: accountKey)
+            var result: [VaultEntry] = []
+            result.reserveCapacity(index.count)
+            for record in index.values {
+                let url = fileURL(accountKey: accountKey, targetKey: record.targetKey)
+                guard let data = try? Data(contentsOf: url),
+                      let insight = try? JSONDecoder().decode(AIMusicInsight.self, from: data) else {
+                    continue
+                }
+                result.append(VaultEntry(record: record, insight: insight))
+            }
+            return result
+        }
+    }
+
+    /// Non-destructively merges restored vault entries into local storage, keeping
+    /// the newer entry on collision. Returns how many items were added or updated.
+    @discardableResult
+    func importVaultEntries(_ entries: [VaultEntry], accountKey: String) -> Int {
+        guard !accountKey.isEmpty, !entries.isEmpty else { return 0 }
+        return lock.withLock {
+            let directory = accountDirectory(for: accountKey)
+            PersistentStoragePaths.prepareDurableDirectory(directory, excludeFromBackup: false)
+            var index = readIndexLocked(accountKey: accountKey)
+            var changed = 0
+
+            for entry in entries {
+                let targetKey = entry.record.targetKey
+                guard !targetKey.isEmpty else { continue }
+                let destination = fileURL(accountKey: accountKey, targetKey: targetKey)
+                let existingRecord = index[targetKey]
+                let fileExists = FileManager.default.fileExists(atPath: destination.path)
+                if fileExists,
+                   let existingRecord,
+                   existingRecord.generatedAt >= entry.record.generatedAt {
+                    continue
+                }
+                if let data = try? JSONEncoder().encode(entry.insight) {
+                    do {
+                        try data.write(to: destination, options: .atomic)
+                        index[targetKey] = entry.record
+                        changed += 1
+                    } catch {
+                        // Continue merging remaining entries even if one write fails.
+                    }
+                }
+            }
+            if changed > 0 {
+                writeIndexLocked(index, accountKey: accountKey)
+            }
+            return changed
         }
     }
 

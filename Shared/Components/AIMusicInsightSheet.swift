@@ -235,40 +235,86 @@ struct AIMusicInsightPreviewCard: View {
     let insight: AIMusicInsight?
     let isAIConfigured: Bool
     var isLoading: Bool = false
+    var compactExpandable: Bool = false
+    var preferListeningPreview: Bool = false
     let onTap: () -> Void
 
+    @State private var isExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     var body: some View {
-        Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 8) {
-                if let insight {
+        Group {
+            if compactExpandable, let insight {
+                compactExpandableCard(insight)
+            } else {
+                Button(action: onTap) {
+                    standardCardContent
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func compactExpandableCard(_ insight: AIMusicInsight) -> some View {
+        let leadText: String = {
+            if preferListeningPreview {
+                return insight.subjectiveNotes.isEmpty
+                    ? insight.objectiveNotes
+                    : insight.subjectiveNotes
+            }
+            return insight.objectiveNotes.isEmpty
+                ? insight.subjectiveNotes
+                : insight.objectiveNotes
+        }()
+        let secondaryText: String = {
+            if preferListeningPreview {
+                return insight.subjectiveNotes.isEmpty ? "" : insight.objectiveNotes
+            }
+            return insight.objectiveNotes.isEmpty ? "" : insight.subjectiveNotes
+        }()
+
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                VStack(alignment: .leading, spacing: 7) {
                     HStack(spacing: 6) {
                         Label(title, systemImage: "sparkles")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.tint)
                         Spacer(minLength: 8)
-                        Text("查看完整")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Image(systemName: "chevron.right")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.tertiary)
+                        HStack(spacing: 3) {
+                            Text(isExpanded ? "收起" : "展开")
+                                .font(.caption)
+                            Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(.secondary)
                     }
 
-                    let preview = insight.objectiveNotes.isEmpty
-                        ? insight.subjectiveNotes
-                        : insight.objectiveNotes
-                    if !preview.isEmpty {
-                        Text(preview)
+                    if !leadText.isEmpty {
+                        Text(leadText)
                             .font(.subheadline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(3)
-                            .lineSpacing(3)
+                            .foregroundStyle(.primary.opacity(0.92))
+                            .lineLimit(isExpanded ? nil : 2)
+                            .lineSpacing(3.5)
                             .multilineTextAlignment(.leading)
                     }
 
-                    if !insight.tags.isEmpty {
+                    if isExpanded, !secondaryText.isEmpty {
+                        Text(secondaryText)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineSpacing(3)
+                            .multilineTextAlignment(.leading)
+                            .padding(.top, 2)
+                    }
+
+                    if isExpanded, !insight.tags.isEmpty {
                         HStack(spacing: 6) {
-                            ForEach(Array(insight.tags.prefix(3)), id: \.self) { tag in
+                            ForEach(Array(insight.tags.prefix(4)), id: \.self) { tag in
                                 Text(tag)
                                     .font(.caption2.weight(.medium))
                                     .padding(.horizontal, 8)
@@ -278,54 +324,135 @@ struct AIMusicInsightPreviewCard: View {
                                     .lineLimit(1)
                             }
                         }
+                        .padding(.top, 2)
                     }
-                } else {
-                    HStack(spacing: 10) {
-                        Image(systemName: "sparkles")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.tint)
-                            .frame(width: 28, height: 28)
-                            .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
 
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(title)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.primary)
-                            Text(
-                                isLoading
-                                    ? "正在由 DeepSeek 自动生成…"
-                                    : (isAIConfigured ? emptyPrompt : unconfiguredPrompt)
-                            )
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
-
-                        Spacer(minLength: 4)
-
-                        if isLoading {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
+            if isExpanded {
+                HStack {
+                    if !insight.listeningMood.isEmpty {
+                        Text(insight.listeningMood)
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 8)
+                    Button(action: onTap) {
+                        HStack(spacing: 2) {
+                            Text("完整导赏")
                             Image(systemName: "chevron.right")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.tint)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
+    }
+
+    private var standardCardContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let insight {
+                HStack(spacing: 6) {
+                    Label(title, systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tint)
+                    Spacer(minLength: 8)
+                    Text("查看完整")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+
+                let preview = insight.objectiveNotes.isEmpty
+                    ? insight.subjectiveNotes
+                    : insight.objectiveNotes
+                if !preview.isEmpty {
+                    Text(preview)
+                        .font(.subheadline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(3)
+                        .lineSpacing(3)
+                        .multilineTextAlignment(.leading)
+                }
+
+                if !insight.tags.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(Array(insight.tags.prefix(3)), id: \.self) { tag in
+                            Text(tag)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.tint.opacity(0.12), in: Capsule())
+                                .foregroundStyle(.tint)
+                                .lineLimit(1)
                         }
                     }
                 }
+            } else {
+                HStack(spacing: 10) {
+                    Image(systemName: "sparkles")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.tint)
+                        .frame(width: 28, height: 28)
+                        .background(.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(
+                            isLoading
+                                ? "正在由 DeepSeek 自动生成…"
+                                : (isAIConfigured ? emptyPrompt : unconfiguredPrompt)
+                        )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(uiColor: .secondarySystemGroupedBackground))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
-            )
         }
-        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(Color(uiColor: .secondarySystemGroupedBackground))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 0.5)
+        )
     }
 }

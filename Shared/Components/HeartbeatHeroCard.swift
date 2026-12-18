@@ -27,11 +27,12 @@ struct HeartbeatHeroCard: View {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(spacing: 6) {
                         if isActive {
-                            Circle()
-                                .fill(NaviTheme.warmCoral)
-                                .frame(width: 6, height: 6)
+                            Image(systemName: "waveform")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(NaviTheme.warmCoral)
+                                .symbolEffect(.variableColor.iterative, isActive: !reduceMotion)
                         }
-                        Text(isActive ? "正在调频" : "私人调频")
+                        Text(isActive ? "已开启" : "私人调频")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(Color(red: 1.0, green: 0.68, blue: 0.56))
                     }
@@ -53,7 +54,7 @@ struct HeartbeatHeroCard: View {
                             Text(isStarting ? "调频中…" : "心动模式")
                                 .font(.system(size: 22, weight: .bold))
                                 .foregroundStyle(NaviTheme.warmWhite)
-                            Text("从你喜欢的歌开始")
+                            Text(isActive ? "看看接下来听什么" : "从你喜欢的歌开始")
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(NaviTheme.warmWhite.opacity(0.68))
                         }
@@ -71,11 +72,10 @@ struct HeartbeatHeroCard: View {
                                     .tint(NaviTheme.warmWhite)
                                     .controlSize(.small)
                             } else {
-                                Image(systemName: isActive ? "waveform" : "play.fill")
+                                Image(systemName: isActive ? "list.bullet" : "play.fill")
                                     .font(.system(size: isActive ? 18 : 17, weight: .bold))
                                     .foregroundStyle(NaviTheme.warmWhite)
                                     .offset(x: isActive ? 0 : 1.5)
-                                    .symbolEffect(.variableColor.iterative, isActive: isActive && !reduceMotion)
                             }
                         }
                     }
@@ -99,8 +99,8 @@ struct HeartbeatHeroCard: View {
         .buttonStyle(HeroCardPressStyle())
         .disabled(isDisabled)
         .opacity(isDisabled && !isStarting ? 0.65 : 1)
-        .accessibilityLabel(isActive ? "心动模式，正在调频" : "开启心动模式")
-        .accessibilityHint("从你喜欢的歌开始连续推荐")
+        .accessibilityLabel(isActive ? "心动模式已开启，查看播放队列" : "开启心动模式")
+        .accessibilityHint(isActive ? "查看当前队列与下一首待播歌曲" : "从你喜欢的歌开始连续推荐")
     }
 
     private var soundwaveLayer: some View {

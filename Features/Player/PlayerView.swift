@@ -1295,12 +1295,13 @@ private struct LyricsLoadRequest: Hashable {
     let revision: Int
 }
 
-private struct PlayerQueueView: View {
+struct PlayerQueueView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(PlayerStore.self) private var player
     @Environment(NavidromeSession.self) private var session
     @Environment(LibrarySongCatalogStore.self) private var catalog
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showSaveQueue = false
     @State private var editMode: EditMode = .inactive
     @State private var playlistSongsToAdd: [SubsonicSong]?
@@ -1323,6 +1324,10 @@ private struct PlayerQueueView: View {
         return Array((currentIndex + 1)..<player.queue.count)
     }
 
+    private var accent: Color {
+        NaviTheme.accent(for: colorScheme)
+    }
+
     var body: some View {
         NavigationStack {
             Group {
@@ -1335,7 +1340,21 @@ private struct PlayerQueueView: View {
                     List {
                         if let currentIndex {
                             Section {
-                                HStack(spacing: 12) {
+                                currentPlayingHeroRow(at: currentIndex)
+                                    .listRowInsets(EdgeInsets(top: 8, leading: 14, bottom: 8, trailing: 14))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                                    .moveDisabled(true)
+                                    .deleteDisabled(true)
+
+                                heartbeatCard
+                                    .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 6, trailing: 14))
+                                    .listRowBackground(Color.clear)
+                                    .listRowSeparator(.hidden)
+                                    .moveDisabled(true)
+                                    .deleteDisabled(true)
+
+                                HStack(spacing: 10) {
                                     Button {
                                         player.toggleShuffle()
                                     } label: {
@@ -1345,9 +1364,11 @@ private struct PlayerQueueView: View {
                                         )
                                         .font(.subheadline.weight(.medium))
                                         .frame(maxWidth: .infinity)
+                                        .frame(height: 36)
                                     }
                                     .buttonStyle(.bordered)
-                                    .tint(player.isShuffleEnabled ? .accentColor : .secondary)
+                                    .buttonBorderShape(.capsule)
+                                    .tint(player.isShuffleEnabled ? accent : .secondary)
 
                                     Button {
                                         player.cycleRepeatMode()
@@ -1358,92 +1379,24 @@ private struct PlayerQueueView: View {
                                         )
                                         .font(.subheadline.weight(.medium))
                                         .frame(maxWidth: .infinity)
+                                        .frame(height: 36)
                                     }
                                     .buttonStyle(.bordered)
-                                    .tint(player.repeatMode.isActive ? .accentColor : .secondary)
+                                    .buttonBorderShape(.capsule)
+                                    .tint(player.repeatMode.isActive ? accent : .secondary)
                                 }
-                                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+                                .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 6, trailing: 14))
                                 .listRowBackground(Color.clear)
+                                .listRowSeparator(.hidden)
                                 .moveDisabled(true)
                                 .deleteDisabled(true)
-                            }
-
-                            Section("正在播放") {
-                                queueRow(at: currentIndex)
-                                    .moveDisabled(true)
-                                    .deleteDisabled(true)
-
-                                HStack(spacing: 10) {
-                                    if player.isHeartbeatReplenishing {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Image(systemName: "waveform.path.ecg")
-                                            .foregroundStyle(player.isHeartbeatModeEnabled ? Color.pink : Color.secondary)
-                                    }
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text("心动模式")
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundStyle(.primary)
-                                        Text(
-                                            player.heartbeatStatusMessage
-                                                ?? (player.isHeartbeatModeEnabled
-                                                    ? "顺着当前听感自动衔接，保留你手动插播的歌"
-                                                    : "开启后按当前听感为你连续挑选相似曲目")
-                                        )
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    }
-                                    Spacer(minLength: 6)
-                                    Toggle(
-                                        "",
-                                        isOn: Binding(
-                                            get: { player.isHeartbeatModeEnabled },
-                                            set: { enabled in
-                                                player.setHeartbeatMode(enabled)
-                                                AnalyticsEventStore.shared.trackUI(
-                                                    "toggle_heartbeat_mode",
-                                                    screen: "player_queue",
-                                                    properties: ["enabled": "\(enabled)"]
-                                                )
-                                            }
-                                        )
-                                    )
-                                    .labelsHidden()
-                                    .tint(.pink)
-                                }
-                                .moveDisabled(true)
-                                .deleteDisabled(true)
-
-                                if player.isHeartbeatModeEnabled {
-                                    Button {
-                                        if upcomingIndices.isEmpty {
-                                            player.requestHeartbeatReplenishNow(advanceWhenReady: false)
-                                        } else {
-                                            player.refreshHeartbeatUpcoming()
-                                        }
-                                    } label: {
-                                        HStack(spacing: 8) {
-                                            Image(systemName: upcomingIndices.isEmpty ? "sparkles" : "arrow.triangle.2.circlepath")
-                                                .foregroundStyle(.pink)
-                                            Text(
-                                                player.isHeartbeatReplenishing
-                                                    ? "心动模式正在挑选下一批曲目…"
-                                                    : (upcomingIndices.isEmpty ? "立即补充下一批心动曲目" : "换一批心动推荐")
-                                            )
-                                            .font(.subheadline)
-                                            .foregroundStyle(.pink)
-                                        }
-                                    }
-                                    .disabled(player.isHeartbeatReplenishing)
-                                    .moveDisabled(true)
-                                    .deleteDisabled(true)
-                                }
                             }
 
                             if !upcomingIndices.isEmpty {
                                 Section {
                                     ForEach(upcomingIndices, id: \.self) { index in
                                         queueRow(at: index)
+                                            .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
                                     }
                                     .onDelete {
                                         removeItems(
@@ -1459,7 +1412,13 @@ private struct PlayerQueueView: View {
                                         )
                                     }
                                 } header: {
-                                    Text("接下来 · \(upcomingIndices.count)")
+                                    HStack {
+                                        Text("接下来")
+                                        Spacer()
+                                        Text("\(upcomingIndices.count) 首")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
                                 } footer: {
                                     if player.isHeartbeatModeEnabled {
                                         Text("心动模式运行中 · 队列接近末尾时将自动为你无缝续播")
@@ -1472,12 +1431,13 @@ private struct PlayerQueueView: View {
                                             ProgressView().controlSize(.small)
                                         } else {
                                             Image(systemName: "waveform.path.ecg")
-                                                .foregroundStyle(.pink)
+                                                .foregroundStyle(accent)
                                         }
                                         Text(player.isHeartbeatReplenishing ? "正在为你续播心动曲目…" : "心动模式已就绪 · 播完本首自动接续下一批")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
+                                    .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
                                 } header: {
                                     Text("接下来")
                                 }
@@ -1487,6 +1447,7 @@ private struct PlayerQueueView: View {
                                 Section("已播放 · \(previousIndices.count)") {
                                     ForEach(previousIndices, id: \.self) { index in
                                         queueRow(at: index)
+                                            .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
                                     }
                                     .onDelete {
                                         removeItems(
@@ -1508,10 +1469,14 @@ private struct PlayerQueueView: View {
                                 ForEach(player.queue.indices, id: \.self) {
                                     index in
                                     queueRow(at: index)
+                                        .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
                                 }
                             }
                         }
                     }
+                    .listStyle(.insetGrouped)
+                    .scrollContentBackground(.hidden)
+                    .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
                 }
             }
             .environment(\.editMode, $editMode)
@@ -1587,31 +1552,199 @@ private struct PlayerQueueView: View {
         }
     }
 
+    private func currentPlayingHeroRow(at index: Int) -> some View {
+        let song = player.queue[index]
+        return HStack(spacing: 14) {
+            LibraryArtwork(url: song.artworkURL, size: 54)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.35 : 0.14), radius: 10, y: 4)
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 5) {
+                    Image(systemName: "waveform")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(accent)
+                    Text("正在播放")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(accent)
+                }
+                Text(song.title)
+                    .font(.headline.weight(.bold))
+                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+                    .lineLimit(1)
+                Text(
+                    [song.artist, song.album]
+                        .filter { !$0.isEmpty }
+                        .joined(separator: " · ")
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Text(timeString(song.duration))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var heartbeatCard: some View {
+        let nextSong = upcomingIndices.first.map { player.queue[$0] }
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                if player.isHeartbeatReplenishing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(accent)
+                } else {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(player.isHeartbeatModeEnabled ? accent : Color.secondary)
+                }
+
+                Text("心动模式")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+
+                Spacer(minLength: 8)
+
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { player.isHeartbeatModeEnabled },
+                        set: { enabled in
+                            player.setHeartbeatMode(enabled)
+                            AnalyticsEventStore.shared.trackUI(
+                                "toggle_heartbeat_mode",
+                                screen: "player_queue",
+                                properties: ["enabled": "\(enabled)"]
+                            )
+                        }
+                    )
+                )
+                .labelsHidden()
+                .tint(accent)
+            }
+
+            Text(
+                player.heartbeatStatusMessage
+                    ?? (player.isHeartbeatModeEnabled
+                        ? "顺着当前听感自动衔接，保留你手动插播的歌"
+                        : "开启后按当前听感为你连续挑选相似曲目")
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+            if nextSong != nil || player.isHeartbeatModeEnabled {
+                HStack(spacing: 10) {
+                    if let nextSong {
+                        HStack(spacing: 5) {
+                            Text("下一首")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                            Text(nextSong.title)
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+                                .lineLimit(1)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if player.isHeartbeatModeEnabled {
+                        Button {
+                            if upcomingIndices.isEmpty {
+                                player.requestHeartbeatReplenishNow(advanceWhenReady: false)
+                            } else {
+                                player.refreshHeartbeatUpcoming()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: upcomingIndices.isEmpty ? "sparkles" : "arrow.triangle.2.circlepath")
+                                    .font(.caption2.weight(.semibold))
+                                Text(
+                                    player.isHeartbeatReplenishing
+                                        ? "挑选中…"
+                                        : (upcomingIndices.isEmpty ? "补充推荐" : "换一批")
+                                )
+                                .font(.caption.weight(.semibold))
+                            }
+                            .foregroundStyle(accent)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(player.isHeartbeatReplenishing)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(
+                    player.isHeartbeatModeEnabled
+                        ? accent.opacity(colorScheme == .dark ? 0.14 : 0.08)
+                        : NaviTheme.cardSurface(for: colorScheme)
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    player.isHeartbeatModeEnabled
+                        ? accent.opacity(colorScheme == .dark ? 0.30 : 0.22)
+                        : NaviTheme.hairlineBorder(for: colorScheme),
+                    lineWidth: 0.7
+                )
+        )
+    }
+
     private func queueRow(at index: Int) -> some View {
         let song = player.queue[index]
+        let isCurrent = player.queueIndex == index
+        let showManualTag = player.isHeartbeatModeEnabled
+            && !isCurrent
+            && player.isManuallyQueued(at: index)
         return Button {
             player.playQueueItem(at: index)
             dismiss()
         } label: {
-            HStack(spacing: 12) {
-                if player.queueIndex == index {
+            HStack(spacing: 10) {
+                if isCurrent {
                     Image(systemName: "speaker.wave.2.fill")
-                        .foregroundStyle(Color.accentColor)
-                        .frame(width: 22)
+                        .foregroundStyle(accent)
+                        .frame(width: 24)
                 } else {
                     Text("\(index + 1)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
-                        .frame(width: 22)
+                        .frame(width: 24)
                 }
+
+                LibraryArtwork(url: song.artworkURL, size: 40)
+
                 VStack(alignment: .leading, spacing: 2) {
                     Text(song.title)
-                        .foregroundStyle(.primary)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
                         .lineLimit(2)
-                    Text(song.artist)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(song.artist)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if showManualTag {
+                            Text("插播")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(accent)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(accent.opacity(0.14), in: Capsule())
+                        }
+                    }
                 }
                 Spacer(minLength: 8)
                 Text(timeString(song.duration))
@@ -1631,8 +1764,8 @@ private struct PlayerQueueView: View {
                 .tint(.indigo)
             }
         }
-        .moveDisabled(player.queueIndex == index)
-        .deleteDisabled(player.queueIndex == index)
+        .moveDisabled(isCurrent)
+        .deleteDisabled(isCurrent)
     }
 
     private func removeItems(from indices: [Int], at offsets: IndexSet) {

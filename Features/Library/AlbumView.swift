@@ -4,10 +4,13 @@ struct AlbumView: View {
     let client: SubsonicClient
     let album: SubsonicAlbum
     @Environment(AppSettings.self) private var settings
+    @Environment(NavidromeSession.self) private var session
     @Environment(PlayerStore.self) private var player
     @Environment(FavoritesStore.self) private var favorites
     @Environment(\.playerPresentation) private var playerPresentation
     @Environment(\.bottomBarClearance) private var bottomBarClearance
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var songs: [SubsonicSong] = []
     @State private var isLoading = true
@@ -15,58 +18,163 @@ struct AlbumView: View {
     @State private var loadRevision = 0
     @State private var requestRevision = UUID()
     @State private var showAIInsight = false
+    @State private var showAddToPlaylist = false
     @State private var cachedInsight: AIMusicInsight?
     @State private var isAutoGeneratingInsight = false
+    @State private var showCompactNavTitle = false
+    @State private var headerPalette: ArtworkPalette?
+    @State private var resolvedArtist: SubsonicArtist?
+
+    private var matchedArtist: SubsonicArtist? {
+        if let resolvedArtist { return resolvedArtist }
+        let target = album.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return nil }
+        return session.cachedArtists.first {
+            $0.name.localizedCaseInsensitiveCompare(target) == .orderedSame
+        }
+    }
+
+    private var playingTrackIndex: Int? {
+        guard let currentID = player.currentSong?.id else { return nil }
+        return songs.firstIndex { $0.id == currentID }
+    }
+
+    private var uniformAudioFormat: String? {
+        guard !songs.isEmpty else { return nil }
+        let formats = Set(
+            songs.compactMap { $0.suffix?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() }
+                .filter { !$0.isEmpty }
+        )
+        return formats.count == 1 ? formats.first : nil
+    }
+
+    private var headerEyebrowText: String {
+        var parts: [String] = []
+        if let year = album.year, year > 0 {
+            parts.append(String(year))
+        }
+        if !songs.isEmpty {
+            parts.append("\(songs.count) 首歌曲")
+        }
+        if let format = uniformAudioFormat {
+            parts.append(format)
+        }
+        return parts.joined(separator: "  /  ")
+    }
+
+    private var headerWashColor: Color {
+        let isDark = colorScheme == .dark
+        let palette = headerPalette ?? ArtworkColorExtractor.fallback(seed: album.title)
+        let blended = ArtworkRGB.blend(palette.topLeading, palette.topTrailing)
+        return blended.adjusted(forDarkMode: isDark, boost: isDark ? 0.85 : 0.7)
+    }
 
     var body: some View {
-        List {
-            header
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
+        ScrollViewReader { proxy in
+            List {
+                header
+                    .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 8, trailing: 16))
+                    .listRowSeparator(.hidden)
+                    .listRowBackground(Color.clear)
 
-            if isLoading && songs.isEmpty {
-                HStack {
-                    Spacer()
-                    ProgressView("正在载入曲目…")
-                    Spacer()
-                }
-                .listRowBackground(Color.clear)
-            } else if let errorMessage, songs.isEmpty {
-                ContentUnavailableView {
-                    Label("无法载入专辑", systemImage: "wifi.exclamationmark")
-                } description: {
-                    Text(errorMessage)
-                } actions: {
-                    Button("重试") { loadRevision &+= 1 }
-                }
-                .listRowBackground(Color.clear)
-            } else if songs.isEmpty {
-                ContentUnavailableView(
-                    "专辑内没有歌曲",
-                    systemImage: "music.note"
-                )
-                .listRowBackground(Color.clear)
-            } else {
-                if let errorMessage {
-                    LibraryRefreshNotice(message: errorMessage) { loadRevision &+= 1 }
-                }
-                Section("\(songs.count) 首歌曲") {
-                    ForEach(songs.indices, id: \.self) { index in
-                        songRow(songs[index], at: index)
+                if isLoading && songs.isEmpty {
+                    HStack {
+                        Spacer()
+                        ProgressView("正在载入曲目…")
+                        Spacer()
+                    }
+                    .listRowBackground(Color.clear)
+                } else if let errorMessage, songs.isEmpty {
+                    ContentUnavailableView {
+                        Label("无法载入专辑", systemImage: "wifi.exclamationmark")
+                    } description: {
+                        Text(errorMessage)
+                    } actions: {
+                        Button("重试") { loadRevision &+= 1 }
+                    }
+                    .listRowBackground(Color.clear)
+                } else if songs.isEmpty {
+                    ContentUnavailableView(
+                        "专辑内没有歌曲",
+                        systemImage: "music.note"
+                    )
+                    .listRowBackground(Color.clear)
+                } else {
+                    if let errorMessage {
+                        LibraryRefreshNotice(message: errorMessage) { loadRevision &+= 1 }
+                    }
+                    Section {
+                        ForEach(songs.indices, id: \.self) { index in
+                            songRow(songs[index], at: index)
+                                .id(songs[index].id)
+                        }
+                    } header: {
+                        trackSectionHeader(proxy: proxy)
                     }
                 }
             }
+            .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
+            .background {
+                ZStack(alignment: .top) {
+                    NaviTheme.canvasBackground(for: colorScheme)
+                    LinearGradient(
+                        colors: [
+                            headerWashColor.opacity(colorScheme == .dark ? 0.65 : 0.55),
+                            headerWashColor.opacity(colorScheme == .dark ? 0.22 : 0.16),
+                            Color.clear,
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                    .frame(height: 360)
+                }
+                .ignoresSafeArea()
+            }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                (geometry.contentOffset.y + geometry.contentInsets.top) > 108
+            } action: { _, shouldShow in
+                if showCompactNavTitle != shouldShow {
+                    showCompactNavTitle = shouldShow
+                }
+            }
+            .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         }
-        .listStyle(.insetGrouped)
-        .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
-        .navigationTitle(album.title)
+        .navigationTitle(showCompactNavTitle ? album.title : "")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showAIInsight = true
+                Menu {
+                    Button {
+                        showAIInsight = true
+                    } label: {
+                        Label("AI 专辑导赏", systemImage: "sparkles")
+                    }
+
+                    if !songs.isEmpty {
+                        Divider()
+
+                        Button {
+                            player.enqueue(playbackQueue(from: songs), afterCurrent: true)
+                        } label: {
+                            Label("下一首播放整张", systemImage: "text.line.first.and.arrowtriangle.forward")
+                        }
+
+                        Button {
+                            player.enqueue(playbackQueue(from: songs), afterCurrent: false)
+                        } label: {
+                            Label("加入播放队列末尾", systemImage: "text.append")
+                        }
+
+                        Button {
+                            showAddToPlaylist = true
+                        } label: {
+                            Label("整张加入歌单", systemImage: "text.badge.plus")
+                        }
+                    }
                 } label: {
-                    Label("AI 专辑导赏", systemImage: "sparkles")
+                    Image(systemName: "ellipsis")
+                        .accessibilityLabel("更多专辑操作")
                 }
             }
         }
@@ -88,65 +196,126 @@ struct AlbumView: View {
                 onInsightReady: { cachedInsight = $0 }
             )
         }
+        .sheet(isPresented: $showAddToPlaylist) {
+            PlaylistSelectionView(client: client, songs: songs)
+        }
         .onAppear { reloadCachedInsight() }
         .task(id: loadRevision) { await load() }
+        .task(id: album.coverArt) { await loadHeaderPalette() }
+        .task(id: album.artist) {
+            if !album.artist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                resolvedArtist = await session.resolveArtist(named: album.artist)
+            }
+        }
         .task(id: "\(album.id)-\(songs.count)-\(settings.aiAutoAlbumInsight)") {
             await autoGenerateInsightIfNeeded()
         }
         .refreshable { await load() }
     }
 
+    private func trackSectionHeader(proxy: ScrollViewProxy) -> some View {
+        HStack(spacing: 8) {
+            Text("曲目")
+            Spacer(minLength: 8)
+            if let index = playingTrackIndex, songs.indices.contains(index) {
+                Button {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.35)) {
+                        proxy.scrollTo(songs[index].id, anchor: .center)
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "waveform")
+                            .font(.caption2.weight(.bold))
+                        Text("正在听第 \(index + 1) 首")
+                            .font(.caption.weight(.semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundStyle(NaviTheme.accent(for: colorScheme))
+                    .textCase(nil)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
     private var header: some View {
-        VStack(spacing: 18) {
-            HStack(spacing: 16) {
+        VStack(spacing: 14) {
+            HStack(alignment: .center, spacing: 15) {
                 LibraryArtwork(
                     url: client.coverURL(
                         coverArt: album.coverArt,
                         size: 400
                     ),
-                    size: 108
+                    size: 102
                 )
-                .shadow(color: .black.opacity(0.14), radius: 12, y: 6)
+                .shadow(color: .black.opacity(colorScheme == .dark ? 0.32 : 0.14), radius: 14, y: 6)
 
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 5) {
+                    if !headerEyebrowText.isEmpty {
+                        Text(headerEyebrowText)
+                            .font(.caption2.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(NaviTheme.accent(for: colorScheme).opacity(0.92))
+                            .lineLimit(1)
+                    }
+
                     Text(album.title)
-                        .font(.title3.bold())
+                        .font(.title2.bold())
+                        .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
                         .lineLimit(3)
-                    Text(album.artist.isEmpty ? "未知歌手" : album.artist)
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                    if let year = album.year {
-                        Text(String(year))
-                            .font(.caption)
-                            .foregroundStyle(.tertiary)
+
+                    if let artist = matchedArtist {
+                        NavigationLink(value: artist) {
+                            HStack(spacing: 3) {
+                                Text(album.artist)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    } else {
+                        Text(album.artist.isEmpty ? "未知歌手" : album.artist)
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
                     }
                 }
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 Button {
                     playAll()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "play.fill")
-                        Text("播放")
+                        Text("播放专辑")
                     }
-                    .font(.body.weight(.semibold))
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.white)
                     .frame(maxWidth: .infinity)
+                    .frame(height: 36)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
                 .disabled(songs.isEmpty)
 
                 Button {
                     shufflePlay()
                 } label: {
-                    Label("随机播放", systemImage: "shuffle")
-                        .frame(maxWidth: .infinity)
+                    HStack(spacing: 6) {
+                        Image(systemName: "shuffle")
+                        Text("随机播放")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
                 }
                 .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
                 .disabled(songs.isEmpty)
             }
 
@@ -156,12 +325,34 @@ struct AlbumView: View {
                 unconfiguredPrompt: "前往个人中心配置 DeepSeek API Key 以解锁专辑导赏",
                 insight: cachedInsight,
                 isAIConfigured: settings.aiConfiguration != nil,
-                isLoading: isAutoGeneratingInsight
+                isLoading: isAutoGeneratingInsight,
+                compactExpandable: true,
+                preferListeningPreview: true
             ) {
                 showAIInsight = true
             }
         }
-        .padding(.vertical, 8)
+        .padding(.vertical, 4)
+    }
+
+    private func loadHeaderPalette() async {
+        guard let url = client.coverURL(coverArt: album.coverArt, size: 300),
+              url.scheme != "navi-demo" else {
+            headerPalette = nil
+            return
+        }
+        if let cached = ArtworkPaletteCache.shared.palette(for: url) {
+            headerPalette = cached
+            return
+        }
+        guard let image = await ArtworkImageRepository.shared.image(for: url),
+              !Task.isCancelled,
+              let extracted = await ArtworkColorExtractor.extract(from: image),
+              !Task.isCancelled else {
+            return
+        }
+        ArtworkPaletteCache.shared.store(extracted, for: url)
+        headerPalette = extracted
     }
 
     private var insightTarget: AIMusicInsightTarget {
@@ -233,15 +424,17 @@ struct AlbumView: View {
         _ song: SubsonicSong,
         at index: Int
     ) -> some View {
-        LibrarySongRow(
+        let meta = songMetadata(song)
+        return LibrarySongRow(
             song: song,
             leadingLabel: player.currentSong?.id == song.id
                 ? nil
-                : "\(index + 1)",
+                : String(format: "%02d", index + 1),
             leadingSymbol: player.currentSong?.id == song.id
                 ? "speaker.wave.2.fill"
                 : nil,
-            metadata: songMetadata(song),
+            metadata: meta,
+            showsMetadata: !meta.isEmpty,
             isFavorite: favorites.isFavorite(
                 songID: song.id,
                 fallback: song.isStarred
@@ -312,13 +505,17 @@ struct AlbumView: View {
         if !song.artist.isEmpty, song.artist != album.artist {
             values.append(song.artist)
         }
-        if let suffix = song.suffix, !suffix.isEmpty {
-            values.append(suffix.uppercased())
+        // Only repeat format/bitrate per track when the album contains mixed formats;
+        // uniform format (e.g. FLAC) is already displayed in the album header.
+        if uniformAudioFormat == nil {
+            if let suffix = song.suffix, !suffix.isEmpty {
+                values.append(suffix.uppercased())
+            }
+            if let bitRate = song.bitRate, bitRate > 0 {
+                values.append("\(bitRate) kbps")
+            }
         }
-        if let bitRate = song.bitRate, bitRate > 0 {
-            values.append("\(bitRate) kbps")
-        }
-        return values.isEmpty ? "音频" : values.joined(separator: " · ")
+        return values.joined(separator: " · ")
     }
 
     private func timeString(_ time: TimeInterval) -> String {

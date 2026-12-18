@@ -207,6 +207,17 @@ struct SettingsView: View {
                     }
 
                     NavigationLink {
+                        PersonalDataVaultSettingsView()
+                    } label: {
+                        SettingsCategoryRow(
+                            title: "数据安全与 NAS 云备份",
+                            subtitle: vaultBackupSummary,
+                            systemImage: "externaldrive.badge.checkmark",
+                            iconColor: .teal
+                        )
+                    }
+
+                    NavigationLink {
                         StorageDiagnosticsSettingsView()
                     } label: {
                         SettingsCategoryRow(
@@ -295,37 +306,44 @@ struct SettingsView: View {
                 isPresented: $showSignOutConfirmation,
                 titleVisibility: .visible
             ) {
-                Button(
-                    session.isDemoMode ? "退出演示" : "退出并清除账号",
-                    role: .destructive
-                ) {
-                    batchCoordinator.resetForAccountSwitch()
-                    if let client = session.client, !session.isDemoMode {
-                        let accountKey = NaviLyricsStore.accountCacheKey(for: client)
-                        NaviLyricsStore.clearDiskCache(for: client)
-                        LosslessFLACCache.shared.clearAll()
-                        AIMusicInsightCache.shared.clearAccount(accountKey: accountKey)
-                        AITranslationRecordStore.shared.clearAccount(accountKey: accountKey)
-                        scrobbleSync.clearPending(for: session.activeLibraryIdentifier)
-                    }
-                    history.clearCurrentServerHistory()
-                    behavior.clearCurrentServerBehavior()
-                    recommendationCache.clearCurrentAccount()
-                    if session.isDemoMode {
+                if session.isDemoMode {
+                    Button("退出演示", role: .destructive) {
+                        batchCoordinator.resetForAccountSwitch()
                         player.reset()
                         session.requireSignIn()
-                    } else {
+                        dismiss()
+                    }
+                } else {
+                    Button("退出登录（保留本机 AI 档案与记录）") {
+                        batchCoordinator.resetForAccountSwitch()
                         player.reset(clearsPersistedState: true)
                         session.signOut(settings: settings)
+                        dismiss()
                     }
-                    dismiss()
+                    Button("退出并彻底清除本机全部数据", role: .destructive) {
+                        batchCoordinator.resetForAccountSwitch()
+                        if let client = session.client {
+                            let accountKey = NaviLyricsStore.accountCacheKey(for: client)
+                            NaviLyricsStore.clearDiskCache(for: client)
+                            LosslessFLACCache.shared.clearAll()
+                            AIMusicInsightCache.shared.clearAccount(accountKey: accountKey)
+                            AITranslationRecordStore.shared.clearAccount(accountKey: accountKey)
+                            scrobbleSync.clearPending(for: session.activeLibraryIdentifier)
+                        }
+                        history.clearCurrentServerHistory()
+                        behavior.clearCurrentServerBehavior()
+                        recommendationCache.clearCurrentAccount()
+                        player.reset(clearsPersistedState: true)
+                        session.signOut(settings: settings)
+                        dismiss()
+                    }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
                 Text(
                     session.isDemoMode
                         ? "将返回连接页，已保存的真实服务器账号不会被清除。"
-                        : "之后必须重新验证服务器才能使用 NaviLyrics。"
+                        : "默认仅退出当前账号，本机已生成的 AI 赏析、翻译记录、自定义歌词与听歌历史都会安全保留；若选择彻底清除，这些本机数据将被永久删除。"
                 )
             }
         }
@@ -406,6 +424,30 @@ struct SettingsView: View {
     private var storageSummary: String {
         let audioPart = flacCacheBytes > 0 ? "音频 \(Self.formatBytes(flacCacheBytes)) · " : ""
         return "\(audioPart)歌词 \(cachedLyricsCount) 首 · 诊断与上报"
+    }
+
+    private var vaultBackupSummary: String {
+        let vault = PersonalDataVaultStore.shared
+        if vault.isSyncing {
+            return "正在同步个人档案到 NAS…"
+        }
+        if vault.isRestoring {
+            return "正在从 NAS 恢复个人数据…"
+        }
+        if let manifest = vault.remoteManifest, manifest.hasRemoteBackup, let counts = manifest.counts {
+            let localTotal = cachedAIInsightsCount + cachedTranslationsCount
+            if !settings.vaultAutoBackupEnabled && localTotal == 0 && counts.aiArchiveTotal > 0 {
+                return "发现 NAS 备份（\(counts.aiArchiveTotal) 条 AI 档案）· 点此一键恢复"
+            }
+            if settings.vaultAutoBackupEnabled {
+                return "自动同步已开 · NAS 已存 \(counts.aiArchiveTotal) 条 AI 档案"
+            }
+            return "NAS 已备份 \(counts.aiArchiveTotal) 条 AI 档案 · 手动模式"
+        }
+        if settings.vaultAutoBackupEnabled {
+            return "自动双向同步已开启 · 保护 AI 档案与听歌记录"
+        }
+        return "将 AI 档案、自定义歌词与听歌记录备份到 NAS"
     }
 
     private func handleVersionTap() {
@@ -1514,5 +1556,285 @@ private struct AnalyticsReporterConfigSheet: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
+    }
+}
+
+// MARK: - Personal Data Vault (NAS Cloud Backup & Restore)
+
+struct PersonalDataVaultSettingsView: View {
+    @Environment(AppSettings.self) private var settings
+    @Environment(NavidromeSession.self) private var session
+    @Environment(ListeningHistoryStore.self) private var history
+    @Environment(PlaybackBehaviorStore.self) private var behavior
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var vault: PersonalDataVaultStore { PersonalDataVaultStore.shared }
+
+    @State private var localCounts: PersonalVaultCounts = .empty
+    @State private var showRestoreConfirmation = false
+    @State private var showEndpointSheet = false
+
+    private var accountKey: String {
+        session.activeLibraryIdentifier
+    }
+
+    private var activeServerURL: String? {
+        session.client?.baseURL.absoluteString
+    }
+
+    private var resolvedEndpointDisplay: String {
+        AnalyticsReporter.resolvedBaseURL(
+            settings: settings,
+            activeServerURL: activeServerURL
+        )?.absoluteString ?? "未配置"
+    }
+
+    private var canReachEndpoint: Bool {
+        !session.isDemoMode
+            && !accountKey.isEmpty
+            && AnalyticsReporter.resolvedBaseURL(settings: settings, activeServerURL: activeServerURL) != nil
+    }
+
+    var body: some View {
+        List {
+            // 1. Local vs NAS Summary
+            Section {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "externaldrive.badge.checkmark")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(.teal)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("个人数据保险箱 (NAS)")
+                                .font(.headline)
+                            Text(vaultHeadline)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 4)
+                        if vault.isSyncing || vault.isRestoring || vault.isCheckingManifest {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+
+                    Divider()
+
+                    HStack(spacing: 12) {
+                        vaultCompareColumn(
+                            title: "本机持久存储",
+                            counts: localCounts,
+                            accent: NaviTheme.accent(for: colorScheme)
+                        )
+                        Divider().frame(height: 76)
+                        vaultCompareColumn(
+                            title: "NAS 云端备份",
+                            counts: vault.remoteManifest?.counts ?? .empty,
+                            accent: .teal,
+                            isEmptyRemote: !(vault.remoteManifest?.hasRemoteBackup ?? false)
+                        )
+                    }
+                }
+                .padding(.vertical, 6)
+            } footer: {
+                Text("本机 AI 档案、翻译歌词、自定义歌词与听歌账本现已全部移出临时缓存目录，持久保存在 Application Support 并随 iPhone 整机备份；开启 NAS 云备份后可进一步防御删 App、重签或换机丢失。")
+            }
+
+            // 2. Auto Sync & Actions
+            Section {
+                Toggle(
+                    "自动双向同步到 NAS",
+                    isOn: Binding(
+                        get: { settings.vaultAutoBackupEnabled },
+                        set: { enabled in
+                            settings.vaultAutoBackupEnabled = enabled
+                            if enabled, canReachEndpoint {
+                                Task { await runSync(trigger: "toggle_enable") }
+                            }
+                        }
+                    )
+                )
+                .disabled(session.isDemoMode)
+
+                Button {
+                    Task { await runSync(trigger: "manual_sync") }
+                } label: {
+                    HStack {
+                        Label("立即同步并备份到 NAS", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                            .foregroundStyle(.teal)
+                        Spacer()
+                        if vault.isSyncing {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(!canReachEndpoint || vault.isSyncing || vault.isRestoring)
+
+                Button {
+                    showRestoreConfirmation = true
+                } label: {
+                    HStack {
+                        Label("从 NAS 恢复全部个人数据", systemImage: "icloud.and.arrow.down")
+                            .foregroundStyle(NaviTheme.accent(for: colorScheme))
+                        Spacer()
+                        if vault.isRestoring {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .disabled(!canReachEndpoint || vault.isSyncing || vault.isRestoring)
+            } header: {
+                Text("同步与灾备恢复")
+            } footer: {
+                Text("采用防误清空双向并集合并：即使在全新重装的空手机上同步，也绝不会覆盖清空 NAS 已有档案，而是自动将云端档案拉回本机；NAS 每次更新前还会自动保留最近 10 份历史快照。")
+            }
+
+            // 3. Status & NAS Details
+            Section {
+                LabeledContent("NAS 备份服务", value: resolvedEndpointDisplay)
+                if let lastSynced = vault.lastSyncedAt {
+                    LabeledContent("上次同步") {
+                        Text(lastSynced, style: .relative)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let manifest = vault.remoteManifest, manifest.hasRemoteBackup {
+                    if let compressed = manifest.compressedBytes, compressed > 0 {
+                        LabeledContent("云端备份体积", value: SettingsView.formatBytes(Int64(compressed)))
+                    }
+                    if let snaps = manifest.snapshotCount {
+                        LabeledContent("NAS 历史快照", value: "\(snaps) 份（最多保留 10 份）")
+                    }
+                }
+                if let status = vault.lastStatusMessage, !status.isEmpty {
+                    Text(status)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if let err = vault.lastErrorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
+                Button("检查或修改 NAS 服务地址") {
+                    showEndpointSheet = true
+                }
+            } header: {
+                Text("NAS 备份详情")
+            } footer: {
+                Text("隐私边界：Navidrome 密码与 DeepSeek API Key 仅存于本机系统钥匙串（Keychain），绝不会上传到 NAS 备份。")
+            }
+        }
+        .navigationTitle("数据安全与 NAS 云备份")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            refreshLocalCounts()
+        }
+        .task(id: accountKey) {
+            refreshLocalCounts()
+            if canReachEndpoint {
+                _ = await vault.fetchManifest(
+                    accountKey: accountKey,
+                    settings: settings,
+                    activeServerURL: activeServerURL,
+                    isDemoMode: session.isDemoMode
+                )
+            }
+        }
+        .sheet(isPresented: $showEndpointSheet) {
+            AnalyticsReporterConfigSheet()
+        }
+        .confirmationDialog(
+            "从 NAS 恢复个人数据？",
+            isPresented: $showRestoreConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("从 NAS 恢复并合并") {
+                Task { await runRestore() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将从 NAS 拉取已备份的 AI 赏析、翻译歌词、自定义歌词、听歌账本与偏好，以非破坏性合并方式写入本机，不会删除本机新增的数据。")
+        }
+    }
+
+    private var vaultHeadline: String {
+        if session.isDemoMode {
+            return "演示模式不连接 NAS 备份"
+        }
+        if let manifest = vault.remoteManifest, manifest.hasRemoteBackup {
+            return "NAS 已有云端备份 · 防重装防换机"
+        }
+        return "尚未在 NAS 创建备份 · 点击下方立即同步"
+    }
+
+    private func vaultCompareColumn(
+        title: String,
+        counts: PersonalVaultCounts,
+        accent: Color,
+        isEmptyRemote: Bool = false
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(accent)
+            if isEmptyRemote {
+                Text("暂无云端备份")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .padding(.top, 4)
+            } else {
+                statMiniRow("AI 赏析", "\(counts.aiInsights) 条")
+                statMiniRow("AI 译文", "\(counts.aiTranslations) 首")
+                statMiniRow("自选歌词", "\(counts.userLyricsOverrides) 首")
+                statMiniRow("听歌记录", "\(counts.listeningSessions) 条")
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func statMiniRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            Text(value)
+                .font(.caption.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.primary)
+        }
+    }
+
+    private func refreshLocalCounts() {
+        localCounts = vault.localCounts(
+            accountKey: accountKey,
+            history: history,
+            behavior: behavior
+        )
+    }
+
+    private func runSync(trigger: String) async {
+        _ = await vault.syncBidirectional(
+            accountKey: accountKey,
+            settings: settings,
+            activeServerURL: activeServerURL,
+            isDemoMode: session.isDemoMode,
+            history: history,
+            behavior: behavior,
+            trigger: trigger
+        )
+        refreshLocalCounts()
+    }
+
+    private func runRestore() async {
+        _ = await vault.restoreFromNAS(
+            accountKey: accountKey,
+            settings: settings,
+            activeServerURL: activeServerURL,
+            isDemoMode: session.isDemoMode,
+            history: history,
+            behavior: behavior
+        )
+        refreshLocalCounts()
     }
 }

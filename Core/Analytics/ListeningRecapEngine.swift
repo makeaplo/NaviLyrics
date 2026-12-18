@@ -50,6 +50,15 @@ nonisolated enum ListeningTimeSlot: String, CaseIterable, Codable, Sendable, Ide
         case .lateNight: "moon.stars.fill"
         }
     }
+
+    var homeRecommendationsTitle: String {
+        switch self {
+        case .morning: "清晨想听"
+        case .afternoon: "午后想听"
+        case .evening: "今晚想听"
+        case .lateNight: "今晚想听"
+        }
+    }
 }
 
 nonisolated enum RecapPeriod: String, CaseIterable, Identifiable, Sendable {
@@ -117,6 +126,14 @@ nonisolated struct ListeningRecapReport: Equatable, Sendable {
         Int((totalPlayedSeconds / 60.0).rounded())
     }
 
+    var listeningHours: Int {
+        totalMinutes / 60
+    }
+
+    var listeningRemainingMinutes: Int {
+        totalMinutes % 60
+    }
+
     var formattedListeningTime: String {
         let mins = totalMinutes
         if mins < 60 {
@@ -125,6 +142,76 @@ nonisolated struct ListeningRecapReport: Equatable, Sendable {
         let hours = mins / 60
         let rem = mins % 60
         return rem > 0 ? "\(hours) 小时 \(rem) 分钟" : "\(hours) 小时"
+    }
+
+    var compactListeningTime: String {
+        let mins = totalMinutes
+        if mins < 60 {
+            return "\(max(mins, totalSessions > 0 ? 1 : 0)) 分钟"
+        }
+        let hours = mins / 60
+        let rem = mins % 60
+        return rem > 0 ? "\(hours) 小时 \(rem) 分" : "\(hours) 小时"
+    }
+
+    /// Hours outside `dominantSlot` that stand out with high single-hour play counts.
+    var standoutNonDominantHours: [Int] {
+        guard hourlyCounts.count == 24,
+              let maxCount = hourlyCounts.max(),
+              maxCount >= 2 else {
+            return []
+        }
+        let threshold = max(2, Int(ceil(Double(maxCount) * 0.65)))
+        return (0..<24).filter { hour in
+            ListeningTimeSlot.slot(forHour: hour) != dominantSlot
+                && hourlyCounts[hour] >= threshold
+        }
+    }
+
+    /// Factual, locally computed explanation distinguishing dominant slot total vs single-hour peaks.
+    var hourlyDistributionSummary: String {
+        guard totalSessions > 0,
+              hourlyCounts.count == 24,
+              let maxCount = hourlyCounts.max(),
+              maxCount > 0 else {
+            return ""
+        }
+        let slotLead: String
+        switch dominantSlot {
+        case .lateNight: slotLead = "深夜时段听得很集中"
+        case .morning: slotLead = "清晨时段听得很集中"
+        case .afternoon: slotLead = "午后时段听得很集中"
+        case .evening: slotLead = "傍晚时段听得很集中"
+        }
+
+        let standout = standoutNonDominantHours
+        if !standout.isEmpty {
+            let highlighted = Array(standout.prefix(2))
+            let formattedHours = Self.describeHours(highlighted)
+            let countPhrase = highlighted.count >= 2 ? "这\(highlighted.count)小时" : "这一小时"
+            return "\(slotLead)，\(formattedHours)\(countPhrase)的播放次数也很突出。"
+        }
+
+        if let peakHour = hourlyCounts.indices.max(by: { hourlyCounts[$0] < hourlyCounts[$1] }) {
+            return "\(slotLead)，其中\(Self.describeHours([peakHour]))前后播放最频繁。"
+        }
+        return "\(slotLead)。"
+    }
+
+    private static func describeHours(_ hours: [Int]) -> String {
+        guard !hours.isEmpty else { return "" }
+        func periodPrefix(for hour: Int) -> String {
+            switch hour {
+            case 0..<5: return "凌晨"
+            case 5..<12: return "上午"
+            case 12..<18: return "下午"
+            default: return "晚上"
+            }
+        }
+        if hours.count == 2, periodPrefix(for: hours[0]) == periodPrefix(for: hours[1]) {
+            return "\(periodPrefix(for: hours[0])) \(hours[0]) 点和 \(hours[1]) 点"
+        }
+        return hours.map { "\(periodPrefix(for: $0)) \($0) 点" }.joined(separator: "、")
     }
 
     var cacheSignature: String {

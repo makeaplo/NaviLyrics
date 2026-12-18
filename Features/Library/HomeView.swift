@@ -19,6 +19,7 @@ struct HomeView: View {
 
     @State private var showRecap = false
     @State private var showAIMoodPlaylist = false
+    @State private var showQueueSheet = false
     @State private var playlistSongsToAdd: [SubsonicSong]?
     @State private var recommendations: [PersonalizedRecommendation] = []
     @State private var recommendationAccount = ""
@@ -97,6 +98,9 @@ struct HomeView: View {
                 AIMoodPlaylistSheet(client: client)
             }
         }
+        .sheet(isPresented: $showQueueSheet) {
+            PlayerQueueView()
+        }
         .sheet(
             isPresented: Binding(
                 get: { playlistSongsToAdd != nil },
@@ -142,11 +146,16 @@ struct HomeView: View {
         return Section {
             VStack(spacing: 10) {
                 HeartbeatHeroCard(
-                    isActive: player.isHeartbeatModeEnabled,
+                    isActive: player.isHeartbeatModeEnabled && !player.queue.isEmpty,
                     isStarting: isStartingShuffle,
                     isDisabled: isStartingShuffle || session.albums.isEmpty
                 ) {
-                    Task { await startHeartbeatMode(using: client) }
+                    if player.isHeartbeatModeEnabled, !player.queue.isEmpty {
+                        AnalyticsEventStore.shared.trackUI("open_heartbeat_queue", screen: "home")
+                        showQueueSheet = true
+                    } else {
+                        Task { await startHeartbeatMode(using: client) }
+                    }
                 }
 
                 HStack(spacing: 10) {
@@ -185,19 +194,20 @@ struct HomeView: View {
                             Image(systemName: "chart.bar.fill")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(accent)
-                            Text("本周回顾")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
-                                .lineLimit(1)
                             if recap.totalSessions > 0 {
-                                Text(recap.formattedListeningTime)
-                                    .font(.caption.weight(.medium).monospacedDigit())
-                                    .foregroundStyle(.secondary)
+                                Text("回顾 · \(recap.compactListeningTime)")
+                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
                                     .lineLimit(1)
-                                    .minimumScaleFactor(0.8)
+                                    .minimumScaleFactor(0.82)
+                            } else {
+                                Text("本周回顾")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+                                    .lineLimit(1)
                             }
                         }
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 10)
                         .frame(maxWidth: .infinity)
                         .frame(height: 44)
                         .background(
@@ -228,15 +238,16 @@ struct HomeView: View {
 
     @ViewBuilder
     private func recommendationsSection(client: SubsonicClient) -> some View {
+        let displayedPicks = Array(visibleRecommendations.prefix(3))
         Section {
-            if isLoadingRecommendations {
+            if isLoadingRecommendations && displayedPicks.isEmpty {
                 HStack {
                     Spacer()
                     ProgressView("正在生成本机推荐…")
                     Spacer()
                 }
                 .listRowBackground(Color.clear)
-            } else if let recommendationErrorMessage {
+            } else if let recommendationErrorMessage, displayedPicks.isEmpty {
                 HStack(spacing: 10) {
                     Label(recommendationErrorMessage, systemImage: "wifi.exclamationmark")
                         .font(.footnote)
@@ -244,57 +255,82 @@ struct HomeView: View {
                     Button("重试") { recommendationReloadRevision &+= 1 }
                         .font(.footnote.weight(.semibold))
                 }
-            } else if !visibleRecommendations.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 14) {
-                        ForEach(Array(visibleRecommendations.enumerated()), id: \.element.id) { index, recommendation in
-                            HomeSquareTrackCard(
-                                title: recommendation.song.title,
-                                subtitle: recommendation.song.artist.isEmpty ? "未知音乐人" : recommendation.song.artist,
-                                detail: recommendation.reason.title,
-                                artworkURL: client.coverURL(coverArt: recommendation.song.coverArt, size: 400),
-                                size: 140
-                            ) {
-                                let snapshot = visibleRecommendations
-                                guard let selected = snapshot.firstIndex(where: { $0.id == recommendation.id }) else { return }
-                                trackRecommendation("recommendation_click", songID: recommendation.id, index: selected)
-                                let queue = snapshot.map {
-                                    client.makeNowPlayingSong(from: $0.song)
-                                }
-                                player.load(
-                                    queue: queue,
-                                    startingAt: selected,
-                                    source: .homeRecommend
-                                )
-                                playerPresentation.wrappedValue = true
+            } else if !displayedPicks.isEmpty {
+                ForEach(Array(displayedPicks.enumerated()), id: \.element.id) { index, recommendation in
+                    Button {
+                        let snapshot = visibleRecommendations
+                        guard let selected = snapshot.firstIndex(where: { $0.id == recommendation.id }) else { return }
+                        trackRecommendation("recommendation_click", songID: recommendation.id, index: selected)
+                        let queue = snapshot.map {
+                            client.makeNowPlayingSong(from: $0.song)
+                        }
+                        player.load(
+                            queue: queue,
+                            startingAt: selected,
+                            source: .homeRecommend
+                        )
+                        playerPresentation.wrappedValue = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            LibraryArtwork(
+                                url: client.coverURL(coverArt: recommendation.song.coverArt, size: 200),
+                                size: 46
+                            )
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(recommendation.song.title)
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+                                    .lineLimit(1)
+                                Text(recommendation.song.artist.isEmpty ? "未知音乐人" : recommendation.song.artist)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
                             }
-                            .onScrollVisibilityChange(threshold: 0.6) { visible in
-                                if visible, visibleImpressions.insert(recommendation.id).inserted {
-                                    trackRecommendation("recommendation_impression", songID: recommendation.id, index: index)
-                                }
-                            }
-                            .contextMenu {
-                                Button {
-                                    behavior.setSnoozed(true, songID: recommendation.id)
-                                    player.removeAutomaticUpcoming(songID: recommendation.id)
-                                    trackRecommendation("recommendation_snooze", songID: recommendation.id, index: index)
-                                } label: { Label("30 天内不推荐这首歌", systemImage: "moon.zzz") }
-                            }
+                            Spacer(minLength: 8)
+                            Text(recommendation.reason.shortTag)
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
+                    .onAppear {
+                        if visibleImpressions.insert(recommendation.id).inserted {
+                            trackRecommendation("recommendation_impression", songID: recommendation.id, index: index)
                         }
                     }
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 4)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            player.enqueue([client.makeNowPlayingSong(from: recommendation.song)], afterCurrent: true)
+                        } label: {
+                            Label("下一首", systemImage: "text.line.first.and.arrowtriangle.forward")
+                        }
+                        .tint(.orange)
+                    }
+                    .contextMenu {
+                        Button {
+                            player.enqueue([client.makeNowPlayingSong(from: recommendation.song)], afterCurrent: true)
+                        } label: { Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward") }
+                        Button {
+                            playlistSongsToAdd = [recommendation.song]
+                        } label: { Label("加入歌单", systemImage: "text.badge.plus") }
+                        Divider()
+                        Button {
+                            behavior.setSnoozed(true, songID: recommendation.id)
+                            player.removeAutomaticUpcoming(songID: recommendation.id)
+                            trackRecommendation("recommendation_snooze", songID: recommendation.id, index: index)
+                        } label: { Label("30 天内不推荐这首歌", systemImage: "moon.zzz") }
+                    }
                 }
-                .scrollClipDisabled()
-                .listRowInsets(EdgeInsets())
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
             }
         } header: {
             HStack {
-                Text("为你推荐")
+                Text(ListeningTimeSlot.current().homeRecommendationsTitle)
                 Spacer()
-                Button("刷新") {
+                Button("换一组") {
                     recommendationRefreshSalt &+= 1
                     recommendationReloadRevision &+= 1
                 }
@@ -751,6 +787,15 @@ struct HomeView: View {
             recommendationErrorMessage = nil
             isLoadingRecommendations = false
             return
+        }
+
+        // Seed immediately with the last persisted snapshot for this account so
+        // cold launches or Muse/catalog refreshes never trap Home on a spinner.
+        if !force,
+           visibleRecommendations.isEmpty,
+           let stale = recommendationCache.fallbackCachedRecommendations() {
+            recommendationAccount = account
+            recommendations = stale
         }
 
         let revision = UUID()

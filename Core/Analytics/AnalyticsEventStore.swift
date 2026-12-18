@@ -26,6 +26,7 @@ final class AnalyticsEventStore {
     private let maxPendingUIEvents = 600
     private let maxPendingSessions = 400
     private let maxArchivedSessions = 4_000
+    let storageRootDirectory: URL
     private let storageURL: URL
     private let archiveURL: URL
     private let defaults: UserDefaults
@@ -54,14 +55,12 @@ final class AnalyticsEventStore {
         if let storageDirectory {
             baseDir = storageDirectory
         } else {
-            let appSupport = FileManager.default.urls(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask
-            ).first ?? FileManager.default.temporaryDirectory
-            baseDir = appSupport
-                .appendingPathComponent("NaviLyrics", isDirectory: true)
-                .appendingPathComponent("Analytics", isDirectory: true)
+            baseDir = PersistentStoragePaths.durableDirectory(
+                subpath: "Analytics",
+                excludeFromBackup: false
+            )
         }
+        self.storageRootDirectory = baseDir
         self.storageURL = baseDir.appendingPathComponent("pending_queue.json")
         self.archiveURL = baseDir.appendingPathComponent("ledger_archive.json")
         self.totalRecordedSessionsCount = defaults.integer(forKey: "analytics.totalSessionsCount")
@@ -164,6 +163,29 @@ final class AnalyticsEventStore {
         pendingListeningSessions.removeAll()
         lastUploadedDiagnosticTimestamp = nil
         persistNow()
+    }
+
+    /// Idempotently merges restored listening session records into the local archive
+    /// (deduplicating by `id`, sorted chronologically, capped at `maxArchivedSessions`).
+    @discardableResult
+    func importArchivedSessions(_ incoming: [ListeningSessionRecord]) -> Int {
+        guard !incoming.isEmpty else { return 0 }
+        var byID = Dictionary(uniqueKeysWithValues: archivedListeningSessions.map { ($0.id, $0) })
+        var added = 0
+        for record in incoming where byID[record.id] == nil {
+            byID[record.id] = record
+            added += 1
+        }
+        guard added > 0 else { return 0 }
+        var merged = Array(byID.values).sorted { $0.startedAt < $1.startedAt }
+        if merged.count > maxArchivedSessions {
+            merged = Array(merged.suffix(maxArchivedSessions))
+        }
+        archivedListeningSessions = merged
+        totalRecordedSessionsCount = max(totalRecordedSessionsCount, merged.count)
+        defaults.set(totalRecordedSessionsCount, forKey: "analytics.totalSessionsCount")
+        persistNow()
+        return added
     }
 
     // MARK: - Persistence

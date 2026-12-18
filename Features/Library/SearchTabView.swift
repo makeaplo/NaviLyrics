@@ -151,53 +151,97 @@ struct SearchTabView: View {
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: isSearching)
     }
 
-    private var searchScopeBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(LibrarySearchScope.allCases) { scope in
-                    Button {
-                        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                            searchScope = scope
-                        }
-                    } label: {
-                        Text("\(scope.title) \(scopeCount(for: scope))")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(searchScope == scope ? Color.white : Color.primary)
-                            .padding(.horizontal, 12)
-                            .frame(minHeight: 32)
-                            .background(
-                                searchScope == scope
-                                    ? Color.accentColor
-                                    : Color.secondary.opacity(0.12),
-                                in: Capsule()
-                            )
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+    private var visibleScopes: [LibrarySearchScope] {
+        let nonEmptyCategories = LibrarySearchScope.allCases.filter {
+            $0 != .all && scopeCount(for: $0) > 0
         }
-        .listRowInsets(EdgeInsets())
-        .listRowSeparator(.hidden)
-        .listRowBackground(Color.clear)
+        guard nonEmptyCategories.count > 1 else {
+            return []
+        }
+        var scopes: [LibrarySearchScope] = [.all]
+        scopes.append(contentsOf: nonEmptyCategories)
+        if !scopes.contains(searchScope) {
+            scopes.append(searchScope)
+        }
+        return scopes
+    }
+
+    @ViewBuilder
+    private var searchScopeBar: some View {
+        let scopes = visibleScopes
+        if !scopes.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(scopes) { scope in
+                        Button {
+                            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
+                                searchScope = scope
+                            }
+                        } label: {
+                            Text("\(scope.title) \(scopeCount(for: scope))")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(searchScope == scope ? Color.white : Color.primary)
+                                .padding(.horizontal, 12)
+                                .frame(minHeight: 32)
+                                .background(
+                                    searchScope == scope
+                                        ? Color.accentColor
+                                        : Color.secondary.opacity(0.12),
+                                    in: Capsule()
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+            }
+            .listRowInsets(EdgeInsets())
+            .listRowSeparator(.hidden)
+            .listRowBackground(Color.clear)
+        }
     }
 
     @ViewBuilder
     private func searchSections(client: SubsonicClient) -> some View {
         if searchScope.showsSongs, !searchResults.songs.isEmpty {
+            let groupedItems = SearchSongVersionGrouper.group(searchResults.songs)
             Section("歌曲 · \(searchResults.songs.count)") {
-                ForEach(searchResults.songs.indices, id: \.self) { index in
-                    let song = searchResults.songs[index]
-                    LibrarySongRow(
-                        song: song,
-                        artworkURL: client.coverURL(coverArt: song.coverArt, size: 180),
-                        isFavorite: favorites.isFavorite(songID: song.id, fallback: song.isStarred),
-                        isFavoriteUpdating: favorites.isUpdating(songID: song.id),
-                        client: client,
-                        onPlay: { playSearchResult(at: index, using: client) },
-                        onToggleFavorite: { toggleFavorite(song, using: client) }
-                    )
+                ForEach(groupedItems) { item in
+                    switch item {
+                    case let .single(song, index):
+                        LibrarySongRow(
+                            song: song,
+                            artworkURL: client.coverURL(coverArt: song.coverArt, size: 180),
+                            isFavorite: favorites.isFavorite(songID: song.id, fallback: song.isStarred),
+                            isFavoriteUpdating: favorites.isUpdating(songID: song.id),
+                            client: client,
+                            onPlay: { playSearchResult(at: index, using: client) },
+                            onToggleFavorite: { toggleFavorite(song, using: client) }
+                        )
+                    case let .group(_, baseTitle, artist, entries):
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(baseTitle)
+                                .font(.headline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                                .lineLimit(2)
+                            Text(
+                                [artist.isEmpty ? nil : artist, "\(entries.count) 个版本"]
+                                    .compactMap { $0 }
+                                    .joined(separator: " · ")
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        }
+                        .padding(.top, 4)
+                        .padding(.bottom, 2)
+                        .listRowSeparator(.hidden, edges: .bottom)
+
+                        ForEach(entries) { entry in
+                            searchVersionRow(entry, using: client)
+                        }
+                    }
                 }
             }
         }
@@ -311,6 +355,9 @@ struct SearchTabView: View {
             activeSearchQuery = query
             searchResults = loaded
             completedSearchRequest = request
+            if searchScope != .all, scopeCount(for: searchScope) == 0, !loaded.isEmpty {
+                searchScope = .all
+            }
         } catch is CancellationError {
             return
         } catch {
@@ -350,6 +397,66 @@ struct SearchTabView: View {
         let queue = searchResults.songs.map { client.makeNowPlayingSong(from: $0) }
         player.load(queue: queue, startingAt: index, source: .search)
         playerPresentation.wrappedValue = true
+    }
+
+    private func searchVersionRow(
+        _ entry: SearchSongVersionGrouper.VersionEntry,
+        using client: SubsonicClient
+    ) -> some View {
+        let song = entry.song
+        let isFav = favorites.isFavorite(songID: song.id, fallback: song.isStarred)
+        return HStack(spacing: 8) {
+            Button {
+                playSearchResult(at: entry.originalIndex, using: client)
+            } label: {
+                HStack(spacing: 10) {
+                    LibraryArtwork(
+                        url: client.coverURL(coverArt: song.coverArt, size: 180),
+                        size: 48
+                    )
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(entry.versionLabel)
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        Text(entry.detailSubtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 8)
+                    Text(Self.timeString(song.duration))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(
+                "\(song.title)，\(entry.versionLabel)，\(entry.detailSubtitle)，\(Self.timeString(song.duration))"
+            )
+            .accessibilityHint("播放该版本；长按查看更多操作")
+
+            FavoriteButton(
+                isFavorite: isFav,
+                isUpdating: favorites.isUpdating(songID: song.id)
+            ) {
+                toggleFavorite(song, using: client)
+            }
+        }
+        .modifier(
+            SongQuickActionsModifier(
+                song: song,
+                client: client,
+                isFavorite: isFav,
+                enableTrailingSwipeActions: true
+            )
+        )
+    }
+
+    private static func timeString(_ time: TimeInterval) -> String {
+        guard time.isFinite, time > 0 else { return "--:--" }
+        return String(format: "%d:%02d", Int(time) / 60, Int(time) % 60)
     }
 
     private func toggleFavorite(_ song: SubsonicSong, using client: SubsonicClient) {

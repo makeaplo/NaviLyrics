@@ -6,6 +6,7 @@ struct LibrarySongRow: View {
     let leadingLabel: String?
     let leadingSymbol: String?
     let metadata: String?
+    let showsMetadata: Bool
     let isFavorite: Bool
     let isFavoriteUpdating: Bool
     let quickActionClient: SubsonicClient?
@@ -19,6 +20,7 @@ struct LibrarySongRow: View {
         leadingLabel: String? = nil,
         leadingSymbol: String? = nil,
         metadata: String? = nil,
+        showsMetadata: Bool = true,
         isFavorite: Bool,
         isFavoriteUpdating: Bool,
         client: SubsonicClient? = nil,
@@ -31,6 +33,7 @@ struct LibrarySongRow: View {
         self.leadingLabel = leadingLabel
         self.leadingSymbol = leadingSymbol
         self.metadata = metadata
+        self.showsMetadata = showsMetadata
         self.isFavorite = isFavorite
         self.isFavoriteUpdating = isFavoriteUpdating
         quickActionClient = client
@@ -65,10 +68,12 @@ struct LibrarySongRow: View {
                         Text(song.title)
                             .foregroundStyle(.primary)
                             .lineLimit(2)
-                        Text(resolvedMetadata)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if showsMetadata, !resolvedMetadata.isEmpty {
+                            Text(resolvedMetadata)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
                     Spacer(minLength: 8)
                     Text(Self.timeString(song.duration))

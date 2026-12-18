@@ -38,6 +38,7 @@ struct RootView: View {
     @Environment(SleepTimerController.self) private var sleepTimer
     @Environment(ScrobbleSyncStore.self) private var scrobbleSync
     @Environment(AnalyticsReporter.self) private var analyticsReporter
+    @Environment(AIBatchEnrichmentCoordinator.self) private var batchCoordinator
     @State private var isPlayerPresented = false
     @State private var navigationPath = NavigationPath()
     @State private var homePath = NavigationPath()
@@ -102,7 +103,9 @@ struct RootView: View {
                 history.activate(serverURL: libraryIdentifier)
                 behavior.activate(serverURL: libraryIdentifier)
                 // Automatically merge historical records from the configured LAN URL (if any)
-                // so switching between LAN IP and Tailscale IP never orphans playback history.
+                // Merge any data stored under the alternate LAN route key into the
+                // canonical primary account key so switching between LAN Wi-Fi and
+                // Tailscale/5G never splits history, behavior, AI archives, or lyrics.
                 let trimmedLocal = settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !session.isDemoMode,
                    !trimmedLocal.isEmpty,
@@ -113,6 +116,10 @@ struct RootView: View {
                     )
                     history.mergeAlternateAccount(from: localKey, into: libraryIdentifier)
                     behavior.mergeAlternateAccount(from: localKey, into: libraryIdentifier)
+                    AIMusicInsightCache.shared.mergeAccount(from: localKey, into: libraryIdentifier)
+                    AITranslationRecordStore.shared.mergeAccount(from: localKey, into: libraryIdentifier)
+                    LyricsDiskCache.shared.mergeAccount(from: localKey, into: libraryIdentifier)
+                    UserLyricsOverrideStore.shared.mergeAccount(from: localKey, into: libraryIdentifier)
                 }
                 favorites.activate(serverURL: libraryIdentifier)
                 recommendationCache.activate(serverURL: libraryIdentifier)
@@ -142,6 +149,10 @@ struct RootView: View {
                             activeServerURL: client.baseURL.absoluteString,
                             account: libraryIdentifier,
                             isDemoMode: session.isDemoMode
+                        )
+                        await runLaunchVaultSync(
+                            accountKey: libraryIdentifier,
+                            activeServerURL: client.baseURL.absoluteString
                         )
                     }
                 } else {
@@ -173,6 +184,9 @@ struct RootView: View {
                 searchPath = NavigationPath()
                 selectedTab = .home
             }
+        }
+        .onChange(of: batchCoordinator.state) { _, newState in
+            handleAIBatchStateChange(newState)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
@@ -209,16 +223,72 @@ struct RootView: View {
                 player.persistPlaybackState(force: true)
                 AnalyticsEventStore.shared.persistNow()
                 if phase == .background {
-                    Task { @MainActor in
-                        _ = await analyticsReporter.uploadIfEligible(
-                            settings: settings,
-                            activeServerURL: session.client?.baseURL.absoluteString,
-                            isDemoMode: session.isDemoMode,
-                            trigger: "auto_background"
-                        )
-                    }
+                    triggerBackgroundSync()
                 }
             }
+        }
+    }
+
+    private func runLaunchVaultSync(accountKey: String, activeServerURL: String) async {
+        if settings.vaultAutoBackupEnabled {
+            _ = await PersonalDataVaultStore.shared.syncIfEligible(
+                accountKey: accountKey,
+                settings: settings,
+                activeServerURL: activeServerURL,
+                isDemoMode: session.isDemoMode,
+                history: history,
+                behavior: behavior,
+                trigger: "auto_launch"
+            )
+        } else if settings.analyticsAutoReportEnabled
+                    || !settings.analyticsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = await PersonalDataVaultStore.shared.fetchManifest(
+                accountKey: accountKey,
+                settings: settings,
+                activeServerURL: activeServerURL,
+                isDemoMode: session.isDemoMode
+            )
+        }
+    }
+
+    private func handleAIBatchStateChange(_ newState: AIBatchRunState) {
+        guard (newState == .completed || newState == .paused),
+              batchCoordinator.generatedCount > 0,
+              settings.vaultAutoBackupEnabled,
+              !session.isDemoMode,
+              let client = session.client else {
+            return
+        }
+        PersonalDataVaultStore.shared.scheduleDebouncedSync(
+            accountKey: session.activeLibraryIdentifier,
+            settings: settings,
+            activeServerURL: client.baseURL.absoluteString,
+            isDemoMode: session.isDemoMode,
+            history: history,
+            behavior: behavior,
+            trigger: "ai_batch_finish"
+        )
+    }
+
+    private func triggerBackgroundSync() {
+        let account = session.activeLibraryIdentifier
+        let activeURL = session.client?.baseURL.absoluteString
+        Task { @MainActor in
+            _ = await analyticsReporter.uploadIfEligible(
+                settings: settings,
+                activeServerURL: activeURL,
+                isDemoMode: session.isDemoMode,
+                trigger: "auto_background"
+            )
+            _ = await PersonalDataVaultStore.shared.syncIfEligible(
+                accountKey: account,
+                settings: settings,
+                activeServerURL: activeURL,
+                isDemoMode: session.isDemoMode,
+                history: history,
+                behavior: behavior,
+                trigger: "auto_background"
+            )
         }
     }
 

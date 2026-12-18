@@ -18,17 +18,17 @@ nonisolated final class LyricsDiskCache: Sendable {
 
     private let rootDirectory: URL
 
+    var storageRootDirectory: URL { rootDirectory }
+
     init(rootDirectory: URL? = nil) {
         if let rootDirectory {
             self.rootDirectory = rootDirectory
         } else {
-            let caches = FileManager.default.urls(
-                for: .cachesDirectory,
-                in: .userDomainMask
-            ).first ?? FileManager.default.temporaryDirectory
-            self.rootDirectory = caches
-                .appendingPathComponent("NaviLyrics", isDirectory: true)
-                .appendingPathComponent("Lyrics", isDirectory: true)
+            self.rootDirectory = PersistentStoragePaths.durableDirectory(
+                subpath: "Lyrics",
+                legacyCachesSubpath: "Lyrics",
+                excludeFromBackup: false
+            )
         }
     }
 
@@ -80,6 +80,49 @@ nonisolated final class LyricsDiskCache: Sendable {
     func clearAccount(accountKey: String) {
         let directory = accountDirectory(for: accountKey)
         try? FileManager.default.removeItem(at: directory)
+    }
+
+    func mergeAccount(from sourceAccountKey: String, into destinationAccountKey: String) {
+        guard !sourceAccountKey.isEmpty,
+              !destinationAccountKey.isEmpty,
+              sourceAccountKey != destinationAccountKey else {
+            return
+        }
+        PersistentStoragePaths.migrateDirectoryContents(
+            from: accountDirectory(for: sourceAccountKey),
+            to: accountDirectory(for: destinationAccountKey),
+            excludeFromBackup: false
+        )
+    }
+
+    /// Exports cached lyrics records for the specified `songIDs` (e.g. songs with
+    /// DeepSeek AI translations) so paid translations can be backed up and restored.
+    func exportRecords(accountKey: String, songIDs: Set<String>) -> [CachedLyricsRecord] {
+        guard !accountKey.isEmpty, !songIDs.isEmpty else { return [] }
+        var result: [CachedLyricsRecord] = []
+        result.reserveCapacity(songIDs.count)
+        for songID in songIDs {
+            if let record = load(accountKey: accountKey, songID: songID) {
+                result.append(record)
+            }
+        }
+        return result
+    }
+
+    /// Non-destructively merges restored cached lyrics records, keeping newer records on collision.
+    @discardableResult
+    func importRecords(_ records: [CachedLyricsRecord], accountKey: String) -> Int {
+        guard !accountKey.isEmpty, !records.isEmpty else { return 0 }
+        var changed = 0
+        for record in records where !record.songID.isEmpty {
+            if let existing = load(accountKey: accountKey, songID: record.songID),
+               existing.savedAt >= record.savedAt {
+                continue
+            }
+            save(record, accountKey: accountKey)
+            changed += 1
+        }
+        return changed
     }
 
     func clearAll() {

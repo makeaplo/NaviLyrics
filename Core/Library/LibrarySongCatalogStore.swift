@@ -66,17 +66,28 @@ final class LibrarySongCatalogStore {
     }
 
     private let persistence: DiskPersistence
+    let storageRootDirectory: URL
     private(set) var activeAccount = ""
     private(set) var hasCachedCatalog = false
     private var memoryCatalog: PersistedCatalog?
 
     init(directory: URL? = nil) {
-        let baseDirectory = directory
-            ?? FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)
-                .first?
-                .appendingPathComponent("NaviLyrics", isDirectory: true)
-            ?? FileManager.default.temporaryDirectory
-                .appendingPathComponent("NaviLyricsCatalog", isDirectory: true)
+        let baseDirectory: URL
+        if let directory {
+            baseDirectory = directory
+        } else {
+            let durable = PersistentStoragePaths.durableDirectory(
+                subpath: "LibraryCatalog",
+                excludeFromBackup: true
+            )
+            PersistentStoragePaths.migrateMatchingFiles(
+                prefix: "library-catalog-",
+                to: durable,
+                excludeFromBackup: true
+            )
+            baseDirectory = durable
+        }
+        storageRootDirectory = baseDirectory
         persistence = DiskPersistence(directory: baseDirectory)
     }
 

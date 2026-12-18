@@ -236,7 +236,39 @@ enum TimedLyricTextBuilder {
         }
     }
 
-    private static func lineBreakCharacterOffsets(
+    static func plannedLines(
+        in source: String,
+        constrainedWidth: CGFloat?,
+        fontSize: CGFloat,
+        fontWeight: LyricsFontWeight = .bold,
+        usesTimedRunBoundaries: Bool = true
+    ) -> [String] {
+        let offsets = lineBreakCharacterOffsets(
+            in: source,
+            constrainedWidth: constrainedWidth,
+            fontSize: fontSize,
+            fontWeight: fontWeight,
+            usesTimedRunBoundaries: usesTimedRunBoundaries
+        )
+        guard !offsets.isEmpty else {
+            return source.components(separatedBy: "\n")
+        }
+        let characters = Array(source)
+        var planned = ""
+        planned.reserveCapacity(source.utf8.count + offsets.count)
+        for (offset, character) in characters.enumerated() {
+            if offsets.contains(offset),
+               offset > 0,
+               !characters[offset - 1].isNewline,
+               !character.isNewline {
+                planned.append("\n")
+            }
+            planned.append(character)
+        }
+        return planned.components(separatedBy: "\n")
+    }
+
+    static func lineBreakCharacterOffsets(
         in source: String,
         constrainedWidth: CGFloat?,
         fontSize: CGFloat,
@@ -256,11 +288,11 @@ enum TimedLyricTextBuilder {
             ofSize: fontSize,
             weight: fontWeight.uiKitWeight
         )
-        let layoutFont = CTFontCreateWithName(
-            uiFont.fontName as CFString,
-            fontSize,
-            nil
-        )
+        // Use the toll-free bridged system UIFont directly as a CTFont.
+        // Passing private `.SFUI-*` names to `CTFontCreateWithName` falls back
+        // to `TimesNewRomanPSMT`, causing Core Text's planned line breaks to
+        // diverge from SwiftUI's actual SF Pro rendering (e.g. orphan words).
+        let layoutFont: CTFont = uiFont as CTFont
         var attributes: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String):
                 layoutFont,

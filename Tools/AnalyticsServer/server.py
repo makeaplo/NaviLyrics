@@ -10,6 +10,7 @@ archives (/data/logs/YYYY-MM-DD.jsonl) for easy inspection or AI analysis.
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import json
 import os
 import re
@@ -27,6 +28,7 @@ if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 
 from muse_pack import MusePackStore  # noqa: E402
+from vault_store import PersonalVaultStore  # noqa: E402
 
 HOST = os.environ.get("NAVILYRICS_HOST", "0.0.0.0")
 PORT = int(os.environ.get("NAVILYRICS_PORT", "8787"))
@@ -34,14 +36,19 @@ DATA_DIR = Path(os.environ.get("NAVILYRICS_DATA_DIR", "/data"))
 INGEST_TOKEN = os.environ.get("NAVILYRICS_INGEST_TOKEN", "").strip()
 MAX_BODY_BYTES = int(os.environ.get("NAVILYRICS_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
 MAX_MUSE_IMPORT_BYTES = int(os.environ.get("NAVILYRICS_MAX_MUSE_IMPORT_BYTES", str(128 * 1024 * 1024)))
-SERVER_VERSION = "0.7.5"
+MAX_VAULT_BYTES = int(os.environ.get("NAVILYRICS_MAX_VAULT_BYTES", str(32 * 1024 * 1024)))
+SERVER_VERSION = "0.8.0"
 SCHEMA_MIGRATION = 3
-CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07", "dashboard_v1", "muse_pack_v1"]
+CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07", "dashboard_v1", "muse_pack_v1", "vault_backup_v1"]
 DASHBOARD_HTML_PATH = Path(__file__).resolve().with_name("dashboard.html")
 
 _MUSE_STORE_LOCK = threading.Lock()
 _MUSE_STORE_INSTANCE: MusePackStore | None = None
 _MUSE_STORE_DIR: Path | None = None
+
+_VAULT_STORE_LOCK = threading.Lock()
+_VAULT_STORE_INSTANCE: PersonalVaultStore | None = None
+_VAULT_STORE_DIR: Path | None = None
 
 
 def get_muse_store() -> MusePackStore:
@@ -51,6 +58,15 @@ def get_muse_store() -> MusePackStore:
             _MUSE_STORE_INSTANCE = MusePackStore(DATA_DIR)
             _MUSE_STORE_DIR = DATA_DIR
         return _MUSE_STORE_INSTANCE
+
+
+def get_vault_store() -> PersonalVaultStore:
+    global _VAULT_STORE_INSTANCE, _VAULT_STORE_DIR
+    with _VAULT_STORE_LOCK:
+        if _VAULT_STORE_INSTANCE is None or _VAULT_STORE_DIR != DATA_DIR:
+            _VAULT_STORE_INSTANCE = PersonalVaultStore(DATA_DIR)
+            _VAULT_STORE_DIR = DATA_DIR
+        return _VAULT_STORE_INSTANCE
 
 DB_LOCK = threading.Lock()
 
@@ -1425,6 +1441,34 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             self._send_json(code, result)
             return
 
+        if path == "/api/v1/vault/manifest":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            account_hash = (qs.get("accountHash") or [""])[0].strip()
+            try:
+                manifest = get_vault_store().get_manifest(account_hash)
+                self._send_json(200, manifest)
+            except ValueError as exc:
+                self._send_json(400, {"status": "error", "message": str(exc)})
+            return
+
+        if path == "/api/v1/vault/download":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            account_hash = (qs.get("accountHash") or [""])[0].strip()
+            try:
+                raw = get_vault_store().read_vault_json_bytes(account_hash)
+            except ValueError as exc:
+                self._send_json(400, {"status": "error", "message": str(exc)})
+                return
+            if raw is None:
+                self._send_json(404, {"status": "empty", "message": "No personal vault backup stored for this account yet"})
+                return
+            self._send_bytes(200, raw, "application/json; charset=utf-8")
+            return
+
         self._send_json(404, {"status": "error", "message": "Not Found"})
 
     def _handle_muse_import(self, qs: dict[str, list[str]]) -> None:
@@ -1497,11 +1541,59 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
 
+    def _handle_vault_sync(self) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(400, {"status": "error", "message": "Invalid Content-Length"})
+            return
+
+        if length <= 0 or length > MAX_VAULT_BYTES:
+            self._send_json(413, {"status": "error", "message": "Vault payload empty or too large (max 32 MB)"})
+            return
+
+        raw_body = self.rfile.read(length)
+        content_encoding = (self.headers.get("Content-Encoding") or "").strip().lower()
+        if content_encoding == "gzip":
+            try:
+                raw_body = gzip.decompress(raw_body)
+            except Exception:
+                self._send_json(400, {"status": "error", "message": "Invalid gzip body"})
+                return
+
+        try:
+            envelope = json.loads(raw_body.decode("utf-8"))
+        except Exception:
+            self._send_json(400, {"status": "error", "message": "Invalid JSON body"})
+            return
+
+        if not isinstance(envelope, dict):
+            self._send_json(400, {"status": "error", "message": "Expected JSON object"})
+            return
+
+        account_hash = str(envelope.get("accountHash") or "").strip()
+        vault_payload = envelope.get("vault") if isinstance(envelope.get("vault"), dict) else envelope
+        device_model = str(envelope.get("deviceModel") or "iPhone")
+        app_version = str(envelope.get("appVersion") or "")
+
+        try:
+            result = get_vault_store().sync_vault(
+                account_hash=account_hash,
+                incoming_payload=vault_payload,
+                device_model=device_model,
+                app_version=app_version,
+            )
+            self._send_json(200, result)
+        except ValueError as exc:
+            self._send_json(400, {"status": "error", "message": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"status": "error", "message": str(exc)})
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
-        if path not in ("/api/v1/ingest", "/api/v1/issues/resolve", "/api/v1/muse/import"):
+        if path not in ("/api/v1/ingest", "/api/v1/issues/resolve", "/api/v1/muse/import", "/api/v1/vault/sync"):
             self._send_json(404, {"status": "error", "message": "Not Found"})
             return
 
@@ -1511,6 +1603,10 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
 
         if path == "/api/v1/muse/import":
             self._handle_muse_import(qs)
+            return
+
+        if path == "/api/v1/vault/sync":
+            self._handle_vault_sync()
             return
 
         try:

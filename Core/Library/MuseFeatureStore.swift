@@ -452,6 +452,7 @@ final class MuseFeatureStore {
     private(set) var lastErrorMessage: String?
 
     private let rootDirectory: URL
+    var storageRootDirectory: URL { rootDirectory }
     private let transport: any AnalyticsHTTPTransport
     private let defaults: UserDefaults
     private var syncTask: Task<Bool, Never>?
@@ -465,11 +466,11 @@ final class MuseFeatureStore {
         if let rootDirectory {
             self.rootDirectory = rootDirectory
         } else {
-            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
-                ?? FileManager.default.temporaryDirectory
-            self.rootDirectory = caches
-                .appendingPathComponent("NaviLyrics", isDirectory: true)
-                .appendingPathComponent("MuseFeatures", isDirectory: true)
+            self.rootDirectory = PersistentStoragePaths.durableDirectory(
+                subpath: "MuseFeatures",
+                legacyCachesSubpath: "MuseFeatures",
+                excludeFromBackup: true
+            )
         }
         self.transport = transport
         self.defaults = defaults

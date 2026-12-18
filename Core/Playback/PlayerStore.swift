@@ -934,7 +934,7 @@ final class PlayerStore {
             var seen = existingUpcomingIDs
             let filtered = additions.filter { seen.insert($0.id).inserted }
             if replacingRecommendations && filtered.isEmpty {
-                self.heartbeatStatusMessage = "没有新的推荐，已保留原队列"
+                self.heartbeatStatusMessage = "本次没有新推荐，接着听原来的队列"
                 if shouldAdvance { self.pause() }
                 return
             }
@@ -948,10 +948,13 @@ final class PlayerStore {
             let toEnqueue = filtered
             // Commit only after a usable result. Keep explicit manual entries, moved rows and
             // songs already reached while waiting for the provider.
+            var preservedManualCount = 0
             if replacingRecommendations, let index = self.queueIndex {
+                let upcomingEntryIDs = self.queueEntryIDs.dropFirst(index + 1)
+                preservedManualCount = upcomingEntryIDs.filter { self.explicitManualEntryIDs.contains($0) }.count
                 let removed = replaceable
                     .subtracting(self.explicitManualEntryIDs)
-                    .intersection(self.queueEntryIDs.dropFirst(index + 1))
+                    .intersection(upcomingEntryIDs)
                 for i in self.queueEntryIDs.indices.reversed() where removed.contains(self.queueEntryIDs[i]) {
                     self.queueEntryIDs.remove(at: i)
                     self.queue.remove(at: i)
@@ -965,9 +968,13 @@ final class PlayerStore {
                 self.heartbeatRecentIDs = Array(self.heartbeatRecentIDs.suffix(80))
             }
             self.enqueue(toEnqueue, afterCurrent: false, recommended: true)
-            self.heartbeatStatusMessage = replacingRecommendations
-                ? "已为你挑选 \(toEnqueue.count) 首心动曲目"
-                : "心动模式已续播 \(toEnqueue.count) 首歌曲"
+            if replacingRecommendations {
+                self.heartbeatStatusMessage = preservedManualCount > 0
+                    ? "已换 \(toEnqueue.count) 首新推荐，保留你插播的 \(preservedManualCount) 首"
+                    : "已为你挑选 \(toEnqueue.count) 首心动曲目"
+            } else {
+                self.heartbeatStatusMessage = "心动模式已续播 \(toEnqueue.count) 首歌曲"
+            }
             self.updateRemoteCommandAvailability()
 
             if shouldAdvance,
@@ -977,6 +984,12 @@ final class PlayerStore {
                 self.loadCurrentSong(self.queue[idx + 1], autoplay: true)
             }
         }
+    }
+
+    /// Returns true if the queue item at `index` was explicitly inserted or reordered by the user.
+    func isManuallyQueued(at index: Int) -> Bool {
+        guard queueEntryIDs.indices.contains(index) else { return false }
+        return explicitManualEntryIDs.contains(queueEntryIDs[index])
     }
 
     /// Replaces upcoming tracks with a fresh Heartbeat Mode batch while keeping the current song playing.

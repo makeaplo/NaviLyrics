@@ -27,17 +27,22 @@ nonisolated final class AITranslationRecordStore: @unchecked Sendable {
     private let rootDirectory: URL
     private let lock = NSLock()
 
+    var storageRootDirectory: URL { rootDirectory }
+
+    nonisolated struct VaultSnapshot: Codable, Equatable, Sendable {
+        let records: [AITranslationRecord]
+        let skippedSongIDs: [String]
+    }
+
     init(rootDirectory: URL? = nil) {
         if let rootDirectory {
             self.rootDirectory = rootDirectory
         } else {
-            let caches = FileManager.default.urls(
-                for: .cachesDirectory,
-                in: .userDomainMask
-            ).first ?? FileManager.default.temporaryDirectory
-            self.rootDirectory = caches
-                .appendingPathComponent("NaviLyrics", isDirectory: true)
-                .appendingPathComponent("AITranslations", isDirectory: true)
+            self.rootDirectory = PersistentStoragePaths.durableDirectory(
+                subpath: "AITranslations",
+                legacyCachesSubpath: "AITranslations",
+                excludeFromBackup: false
+            )
         }
     }
 
@@ -159,6 +164,82 @@ nonisolated final class AITranslationRecordStore: @unchecked Sendable {
         guard !accountKey.isEmpty else { return }
         lock.withLock {
             try? FileManager.default.removeItem(at: fileURL(accountKey: accountKey))
+        }
+    }
+
+    /// Merges translation records & skipped IDs from an alternate route account key
+    /// into the canonical primary account key.
+    func mergeAccount(from sourceAccountKey: String, into destinationAccountKey: String) {
+        guard !sourceAccountKey.isEmpty,
+              !destinationAccountKey.isEmpty,
+              sourceAccountKey != destinationAccountKey else {
+            return
+        }
+        lock.withLock {
+            let sourceURL = fileURL(accountKey: sourceAccountKey)
+            guard FileManager.default.fileExists(atPath: sourceURL.path) else { return }
+            let sourcePayload = loadPayloadLocked(accountKey: sourceAccountKey)
+            var destPayload = loadPayloadLocked(accountKey: destinationAccountKey)
+
+            for (songID, record) in sourcePayload.records {
+                if let existing = destPayload.records[songID] {
+                    if record.translatedAt > existing.translatedAt {
+                        destPayload.records[songID] = record
+                    }
+                } else {
+                    destPayload.records[songID] = record
+                }
+            }
+            for skippedID in sourcePayload.skippedSongIDs where destPayload.records[skippedID] == nil {
+                destPayload.skippedSongIDs.insert(skippedID)
+            }
+            savePayloadLocked(destPayload, accountKey: destinationAccountKey)
+            try? FileManager.default.removeItem(at: sourceURL)
+        }
+    }
+
+    func exportVaultSnapshot(accountKey: String) -> VaultSnapshot {
+        guard !accountKey.isEmpty else {
+            return VaultSnapshot(records: [], skippedSongIDs: [])
+        }
+        return lock.withLock {
+            let payload = loadPayloadLocked(accountKey: accountKey)
+            return VaultSnapshot(
+                records: Array(payload.records.values),
+                skippedSongIDs: Array(payload.skippedSongIDs).sorted()
+            )
+        }
+    }
+
+    @discardableResult
+    func importVaultSnapshot(_ snapshot: VaultSnapshot, accountKey: String) -> Int {
+        guard !accountKey.isEmpty else { return 0 }
+        return lock.withLock {
+            var payload = loadPayloadLocked(accountKey: accountKey)
+            var changed = 0
+            for record in snapshot.records {
+                guard !record.songID.isEmpty else { continue }
+                if let existing = payload.records[record.songID] {
+                    if record.translatedAt > existing.translatedAt {
+                        payload.records[record.songID] = record
+                        payload.skippedSongIDs.remove(record.songID)
+                        changed += 1
+                    }
+                } else {
+                    payload.records[record.songID] = record
+                    payload.skippedSongIDs.remove(record.songID)
+                    changed += 1
+                }
+            }
+            for skippedID in snapshot.skippedSongIDs where !skippedID.isEmpty && payload.records[skippedID] == nil {
+                if payload.skippedSongIDs.insert(skippedID).inserted {
+                    changed += 1
+                }
+            }
+            if changed > 0 {
+                savePayloadLocked(payload, accountKey: accountKey)
+            }
+            return changed
         }
     }
 

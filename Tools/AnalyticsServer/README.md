@@ -6,7 +6,7 @@
 
 ## 1. 部署到 Docker / NAS（3 步）
 
-1. 将本目录的 `server.py`、`muse_pack.py` 与 `dashboard.html` 放到 NAS 宿主机文件夹（例如 `/share/Container/navilyrics-analytics/`）。
+1. 将本目录的 `server.py`、`muse_pack.py`、`vault_store.py` 与 `dashboard.html` 放到 NAS 宿主机文件夹（例如 `/share/Container/navilyrics-analytics/`）。
 2. 参考 `docker-compose.yml` 创建容器，并将 `volumes` 左侧路径修改为宿主机上的**绝对目录路径**（例如 `- /share/Container/navilyrics-analytics:/app`）。
 3. 启动容器（`data/` 目录会自动在同级生成）。服务默认监听 `8787` 端口，可通过局域网或私有组网地址访问（如 `http://<NAS_IP>:8787/health`）。
 
@@ -22,6 +22,7 @@
   - 零外网 CDN 依赖，局域网离线秒开。
 - 聚合看板接口：`GET http://<NAS_IP>:8787/api/v1/dashboard?days=all&build=all`
 - AudioMuse 声学包接口：`GET /api/v1/muse/manifest`、`/tracks`、`/vectors`、`/search`、`/similar`；导入接口：`POST /api/v1/muse/import`
+- 个人数据保险箱（NAS 双向非破坏性备份与恢复）：`GET /api/v1/vault/manifest?accountHash=...`、`GET /api/v1/vault/download?accountHash=...`、`POST /api/v1/vault/sync`（压缩存储于 `data/vault/<hash>/vault.json.gz`，每次变更自动保留最近 10 份历史快照，不包含任何密码或 API Key）
 - 健康检查：`GET http://<NAS_IP>:8787/health`
 - 统计摘要：`GET http://<NAS_IP>:8787/api/v1/summary`
 - 异常待办：`GET http://<NAS_IP>:8787/api/v1/issues?status=open`
