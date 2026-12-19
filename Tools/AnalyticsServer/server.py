@@ -39,7 +39,7 @@ MAX_MUSE_IMPORT_BYTES = int(os.environ.get("NAVILYRICS_MAX_MUSE_IMPORT_BYTES", s
 MAX_VAULT_BYTES = int(os.environ.get("NAVILYRICS_MAX_VAULT_BYTES", str(32 * 1024 * 1024)))
 SERVER_VERSION = "0.8.0"
 SCHEMA_MIGRATION = 3
-CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07", "dashboard_v1", "muse_pack_v1", "vault_backup_v1"]
+CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07", "dashboard_v1", "muse_pack_v1", "vault_backup_v1", "vault_user_slots_v2"]
 DASHBOARD_HTML_PATH = Path(__file__).resolve().with_name("dashboard.html")
 
 _MUSE_STORE_LOCK = threading.Lock()
@@ -1446,8 +1446,14 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
                 self._send_json(401, {"status": "error", "message": "Unauthorized"})
                 return
             account_hash = (qs.get("accountHash") or [""])[0].strip()
+            user_slot_key = (qs.get("userSlotKey") or [""])[0].strip() or None
+            alias_hashes = (qs.get("aliasHashes") or [""])[0].strip() or None
             try:
-                manifest = get_vault_store().get_manifest(account_hash)
+                manifest = get_vault_store().get_manifest(
+                    account_hash,
+                    user_slot_key=user_slot_key,
+                    alias_hashes=alias_hashes,
+                )
                 self._send_json(200, manifest)
             except ValueError as exc:
                 self._send_json(400, {"status": "error", "message": str(exc)})
@@ -1458,8 +1464,14 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
                 self._send_json(401, {"status": "error", "message": "Unauthorized"})
                 return
             account_hash = (qs.get("accountHash") or [""])[0].strip()
+            user_slot_key = (qs.get("userSlotKey") or [""])[0].strip() or None
+            alias_hashes = (qs.get("aliasHashes") or [""])[0].strip() or None
             try:
-                raw = get_vault_store().read_vault_json_bytes(account_hash)
+                raw = get_vault_store().read_vault_json_bytes(
+                    account_hash,
+                    user_slot_key=user_slot_key,
+                    alias_hashes=alias_hashes,
+                )
             except ValueError as exc:
                 self._send_json(400, {"status": "error", "message": str(exc)})
                 return
@@ -1572,6 +1584,8 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             return
 
         account_hash = str(envelope.get("accountHash") or "").strip()
+        user_slot_key = str(envelope.get("userSlotKey") or "").strip() or None
+        alias_hashes = envelope.get("aliasHashes")
         vault_payload = envelope.get("vault") if isinstance(envelope.get("vault"), dict) else envelope
         device_model = str(envelope.get("deviceModel") or "iPhone")
         app_version = str(envelope.get("appVersion") or "")
@@ -1582,6 +1596,8 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
                 incoming_payload=vault_payload,
                 device_model=device_model,
                 app_version=app_version,
+                user_slot_key=user_slot_key,
+                alias_hashes=alias_hashes,
             )
             self._send_json(200, result)
         except ValueError as exc:

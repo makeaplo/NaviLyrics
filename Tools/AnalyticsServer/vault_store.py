@@ -60,6 +60,34 @@ def _sanitize_account_hash(raw: Any) -> str:
     return value
 
 
+def _sanitize_optional_hash(raw: Any) -> str | None:
+    value = str(raw or "").strip().lower()
+    if not value:
+        return None
+    if not _ACCOUNT_HASH_RE.fullmatch(value):
+        return None
+    return value
+
+
+def _sanitize_alias_hashes(raw: Any) -> list[str]:
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        items = raw.split(",")
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return []
+    result: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        clean = _sanitize_optional_hash(item)
+        if clean and clean not in seen:
+            seen.add(clean)
+            result.append(clean)
+    return result
+
+
 def _canonical_digest(obj: Any) -> str:
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -390,6 +418,83 @@ class PersonalVaultStore:
     def _snapshots_dir(self, account_hash: str) -> Path:
         return self._account_dir(account_hash) / "snapshots"
 
+    def _user_slots_path(self) -> Path:
+        return self.vault_root / "user_slots.json"
+
+    def _load_user_slots_unlocked(self) -> dict[str, str]:
+        path = self._user_slots_path()
+        if not path.exists():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            slots = raw.get("slots") if isinstance(raw, dict) else None
+            if not isinstance(slots, dict):
+                return {}
+            result: dict[str, str] = {}
+            for k, v in slots.items():
+                ck = _sanitize_optional_hash(k)
+                cv = _sanitize_optional_hash(v)
+                if ck and cv:
+                    result[ck] = cv
+            return result
+        except Exception:
+            return {}
+
+    def _bind_user_slot_unlocked(self, user_slot_key: str | None, canonical_hash: str) -> None:
+        clean_slot = _sanitize_optional_hash(user_slot_key)
+        if not clean_slot:
+            return
+        slots = self._load_user_slots_unlocked()
+        if slots.get(clean_slot) == canonical_hash:
+            return
+        slots[clean_slot] = canonical_hash
+        payload = {
+            "schemaVersion": 1,
+            "updatedAt": _utc_now_iso(),
+            "slots": slots,
+        }
+        self._atomic_write_bytes(
+            self._user_slots_path(),
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8"),
+        )
+
+    def _resolve_account_hash_unlocked(
+        self,
+        account_hash: str,
+        user_slot_key: str | None = None,
+        alias_hashes: Any = None,
+        bind_on_write: bool = False,
+    ) -> str:
+        clean = _sanitize_account_hash(account_hash)
+        clean_slot = _sanitize_optional_hash(user_slot_key)
+        clean_aliases = _sanitize_alias_hashes(alias_hashes)
+        slots = self._load_user_slots_unlocked() if clean_slot else {}
+
+        # 1. Bound user slot always resolves to the user's established canonical NAS vault,
+        #    regardless of which network URL (LAN IP / Tailscale / public domain) the app used to sign in.
+        if clean_slot:
+            mapped = slots.get(clean_slot)
+            if mapped and self._vault_path(mapped).exists():
+                return mapped
+
+        # 2. Direct existing vault for requested accountHash.
+        if self._vault_path(clean).exists():
+            if clean_slot:
+                self._bind_user_slot_unlocked(clean_slot, clean)
+            return clean
+
+        # 3. Existing vault under an alternate route hash for the same user.
+        for alias in clean_aliases:
+            if self._vault_path(alias).exists():
+                if clean_slot:
+                    self._bind_user_slot_unlocked(clean_slot, alias)
+                return alias
+
+        # 4. New vault slot (bind userSlotKey only when actually writing a vault).
+        if clean_slot and bind_on_write:
+            self._bind_user_slot_unlocked(clean_slot, clean)
+        return clean
+
     @staticmethod
     def _atomic_write_bytes(path: Path, data: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -442,9 +547,19 @@ class PersonalVaultStore:
         for stale in snapshots[: max(excess, 0)]:
             stale.unlink(missing_ok=True)
 
-    def get_manifest(self, account_hash: str) -> dict[str, Any]:
-        clean = _sanitize_account_hash(account_hash)
+    def get_manifest(
+        self,
+        account_hash: str,
+        user_slot_key: str | None = None,
+        alias_hashes: Any = None,
+    ) -> dict[str, Any]:
         with self._lock:
+            clean = self._resolve_account_hash_unlocked(
+                account_hash,
+                user_slot_key=user_slot_key,
+                alias_hashes=alias_hashes,
+                bind_on_write=False,
+            )
             mpath = self._manifest_path(clean)
             if mpath.exists():
                 try:
@@ -466,9 +581,19 @@ class PersonalVaultStore:
                 "counts": _counts_for_vault(_empty_vault(clean)),
             }
 
-    def read_vault_json_bytes(self, account_hash: str) -> bytes | None:
-        clean = _sanitize_account_hash(account_hash)
+    def read_vault_json_bytes(
+        self,
+        account_hash: str,
+        user_slot_key: str | None = None,
+        alias_hashes: Any = None,
+    ) -> bytes | None:
         with self._lock:
+            clean = self._resolve_account_hash_unlocked(
+                account_hash,
+                user_slot_key=user_slot_key,
+                alias_hashes=alias_hashes,
+                bind_on_write=False,
+            )
             path = self._vault_path(clean)
             if not path.exists():
                 return None
@@ -480,9 +605,16 @@ class PersonalVaultStore:
         incoming_payload: dict[str, Any],
         device_model: str = "",
         app_version: str = "",
+        user_slot_key: str | None = None,
+        alias_hashes: Any = None,
     ) -> dict[str, Any]:
-        clean = _sanitize_account_hash(account_hash)
         with self._lock:
+            clean = self._resolve_account_hash_unlocked(
+                account_hash,
+                user_slot_key=user_slot_key,
+                alias_hashes=alias_hashes,
+                bind_on_write=True,
+            )
             existing = self._read_vault_unlocked(clean)
             merged, server_changed, client_needs_pull = merge_vault_payloads(
                 existing=existing,

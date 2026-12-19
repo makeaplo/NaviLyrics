@@ -842,38 +842,51 @@ private struct SnoozedTracksManagementView: View {
     }
 }
 
-// MARK: - Level 2: 服务器与连接
+// MARK: - Level 2: 账号与连接通道
 
 private struct ConnectionSettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
+    @Environment(PlayerStore.self) private var player
     @Environment(ListeningHistoryStore.self) private var history
     @Environment(PlaybackBehaviorStore.self) private var behavior
-    @State private var isProbingRoute = false
+    @State private var remoteServerDraft = ""
+    @State private var isProbingRoutes = false
     @State private var routeProbeMessage: String?
+    @State private var companionProbeResults: [NASCompanionProbeResult] = []
     @State private var historyMergeMessage: String?
+
+    private var activeCompanionSummary: String {
+        if let kind = NASRouteManager.shared.activeCompanionRouteKind {
+            return kind.title
+        }
+        let candidates = NASRouteManager.shared.companionCandidates(
+            settings: settings,
+            activeNavidromeURL: session.client?.baseURL.absoluteString
+        )
+        switch candidates.count {
+        case 0: return "未配置"
+        case 1: return "\(candidates[0].routeKind.title)（单线路）"
+        default: return "内外网双线路自动切换"
+        }
+    }
 
     var body: some View {
         @Bindable var settings = settings
         return Form {
-            Section("当前音乐库") {
+            Section {
                 if session.isDemoMode {
                     Label("开发演示模式", systemImage: "hammer.fill")
                         .foregroundStyle(.orange)
                     Text("当前使用本地虚拟音乐库，不连接 NAS，不会修改真实服务器数据。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                }
-                LabeledContent("主服务器") {
-                    Text(session.isDemoMode ? "本地演示数据" : settings.serverURL)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.trailing)
-                        .lineLimit(2)
-                }
-                if !session.isDemoMode {
-                    LabeledContent("用户名", value: settings.username)
-                    LabeledContent("当前通道", value: session.activeServerRouteLabel)
-                    Label("连接正常", systemImage: "checkmark.circle.fill")
+                } else {
+                    LabeledContent("登录账号", value: settings.username)
+                    LabeledContent("音乐库当前通道", value: session.activeServerRouteLabel)
+                    LabeledContent("备份与声学通道", value: activeCompanionSummary)
+                    Label("连接正常 · 全通道共享同一份数据", systemImage: "checkmark.circle.fill")
+                        .font(.subheadline)
                         .foregroundStyle(.green)
                 }
                 if !session.isDemoMode,
@@ -882,56 +895,92 @@ private struct ConnectionSettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.orange)
                 }
+            } header: {
+                Text("账号身份")
+            } footer: {
+                if !session.isDemoMode {
+                    Text("账号与网络地址已彻底解耦：修改路由器网段、换域名或在家庭内网与外网间切换，均不会分裂你的歌单、AI 赏析、翻译或备份数据。")
+                }
             }
 
             if !session.isDemoMode {
                 Section {
-                    TextField(
-                        "家里局域网地址（如 http://192.168.1.10:4533）",
-                        text: $settings.localServerURL
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("音乐库地址（Navidrome）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            "如 http://192.168.1.10:4533",
+                            text: $settings.localServerURL
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    }
 
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("备份与声学服务地址（选填）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            "留空自动用同机 :8787",
+                            text: $settings.localAnalyticsEndpointURL
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    }
+                } header: {
+                    Label("家庭内网通道（在家优先）", systemImage: "house.fill")
+                } footer: {
+                    Text("在家连 Wi-Fi 时优先走局域网直连，无损听歌、数据备份和声学同步速度最快。")
+                }
+
+                Section {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("音乐库地址（Navidrome）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            "如 Tailscale IP 或 https://music.example.com",
+                            text: $remoteServerDraft
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("备份与声学服务地址（选填）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            "留空自动用同机 :8787（外网走反代时可单独填 Tailscale）",
+                            text: $settings.analyticsEndpointURL
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    }
+                } header: {
+                    Label("外网远程通道（出门自动兜底）", systemImage: "globe")
+                } footer: {
+                    Text("出门在 5G 或外部 Wi-Fi 下自动切换到此通道；即使外网音乐库走域名反代、备份服务走 Tailscale，分开填写后也会自动协同工作。")
+                }
+
+                Section {
                     Button {
-                        Task {
-                            isProbingRoute = true
-                            routeProbeMessage = nil
-                            defer { isProbingRoute = false }
-                            let trimmedLocal = settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if let localNormalized = ServerAddress.normalizedURL(from: trimmedLocal) {
-                                let localKey = LibraryIdentity.account(
-                                    serverURL: localNormalized.absoluteString,
-                                    username: settings.username
-                                )
-                                let merged = history.mergeAlternateAccount(
-                                    from: localKey,
-                                    into: session.activeLibraryIdentifier
-                                )
-                                _ = behavior.mergeAlternateAccount(
-                                    from: localKey,
-                                    into: session.activeLibraryIdentifier
-                                )
-                                if merged > 0 {
-                                    historyMergeMessage = "已自动找回并合并 \(merged) 条旧地址播放历史！"
-                                }
-                            }
-                            let switched = await session.preferFastestServerIfConfigured(using: settings)
-                            routeProbeMessage = switched
-                                ? "已自动切换至：\(session.activeServerRouteLabel)"
-                                : "当前已处于最优通道（\(session.activeServerRouteLabel)）"
-                        }
+                        Task { await probeAndApplyRoutes() }
                     } label: {
                         HStack {
-                            Text("立即测速切换通道")
+                            Label("应用并检测双通道", systemImage: "bolt.horizontal.circle.fill")
                             Spacer()
-                            if isProbingRoute {
+                            if isProbingRoutes {
                                 ProgressView().controlSize(.small)
                             }
                         }
                     }
-                    .disabled(isProbingRoute || settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(isProbingRoutes)
 
                     if let routeProbeMessage {
                         Text(routeProbeMessage)
@@ -939,16 +988,35 @@ private struct ConnectionSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
 
+                    ForEach(companionProbeResults, id: \.url) { probe in
+                        HStack(spacing: 8) {
+                            Image(systemName: probe.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(probe.ok ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("NAS 服务 · \(probe.routeKind.title)")
+                                    .font(.footnote.weight(.medium))
+                                Text(probe.url.absoluteString)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text(probe.latencyMs.map { "\(probe.message) · \($0)ms" } ?? probe.message)
+                                .font(.caption)
+                                .foregroundStyle(probe.ok ? .green : .secondary)
+                        }
+                    }
+
                     if history.otherStoredAccountsItemCount > 0 {
                         Button {
                             let mergedHistory = history.mergeAllOtherAccountsIntoActive()
                             _ = behavior.mergeAllOtherAccountsIntoActive()
                             historyMergeMessage = mergedHistory > 0
-                                ? "已找回并合并 \(mergedHistory) 首旧地址历史播放记录"
+                                ? "已合并 \(mergedHistory) 首早期旧地址记录到当前账号"
                                 : "暂无可合并的旧记录"
                         } label: {
                             Label(
-                                "找回并合并本机旧地址播放记录（\(history.otherStoredAccountsItemCount) 首）",
+                                "合并早期遗留记录（\(history.otherStoredAccountsItemCount) 首）",
                                 systemImage: "arrow.triangle.merge"
                             )
                         }
@@ -960,13 +1028,11 @@ private struct ConnectionSettingsView: View {
                             .foregroundStyle(.green)
                     }
                 } header: {
-                    Text("在家直连加速")
-                } footer: {
-                    Text("在家连 Wi-Fi 时优先直连家里服务器，出门时自动切换回主地址；两条线路共享同一份歌词、收藏与听歌记录。")
+                    Text("连通性检测")
                 }
             }
 
-            Section("当前网络通道") {
+            Section("当前网络状态") {
                 LabeledContent(
                     "网络类型",
                     value: NetworkPathMonitor.shared.isCellular ? "蜂窝移动网络 (5G/LTE)" : "Wi-Fi / 局域网"
@@ -977,8 +1043,59 @@ private struct ConnectionSettingsView: View {
                 )
             }
         }
-        .navigationTitle("服务器与连接")
+        .navigationTitle("账号与连接通道")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            if remoteServerDraft.isEmpty {
+                remoteServerDraft = settings.serverURL
+            }
+        }
+    }
+
+    private func probeAndApplyRoutes() async {
+        isProbingRoutes = true
+        routeProbeMessage = nil
+        companionProbeResults = []
+        defer { isProbingRoutes = false }
+
+        let trimmedRemote = remoteServerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRemote.isEmpty {
+            settings.updateServerRoutes(
+                primaryURL: trimmedRemote,
+                localURL: settings.localServerURL
+            )
+            remoteServerDraft = settings.serverURL
+        }
+
+        let trimmedLocal = settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let localNormalized = ServerAddress.normalizedURL(from: trimmedLocal) {
+            let localKey = LibraryIdentity.account(
+                serverURL: localNormalized.absoluteString,
+                username: settings.username
+            )
+            let merged = history.mergeAlternateAccount(
+                from: localKey,
+                into: session.activeLibraryIdentifier
+            )
+            _ = behavior.mergeAlternateAccount(
+                from: localKey,
+                into: session.activeLibraryIdentifier
+            )
+            if merged > 0 {
+                historyMergeMessage = "已自动合并 \(merged) 条旧地址记录"
+            }
+        }
+
+        let applied = await session.applyUpdatedRoutes(using: settings)
+        if applied, let client = session.client {
+            player.refreshQueueURLs(using: client)
+        }
+        routeProbeMessage = "音乐库当前走：\(session.activeServerRouteLabel)"
+
+        companionProbeResults = await NASRouteManager.shared.probeAllCompanionRoutes(
+            settings: settings,
+            activeNavidromeURL: session.client?.baseURL.absoluteString
+        )
     }
 }
 
@@ -1457,7 +1574,8 @@ private struct AnalyticsReporterConfigSheet: View {
     @Environment(AnalyticsReporter.self) private var reporter
     @Environment(\.dismiss) private var dismiss
 
-    @State private var connectionResult: (ok: Bool, message: String)?
+    @State private var probeResults: [NASCompanionProbeResult] = []
+    @State private var isProbing = false
     @State private var uploadResultMessage: String?
 
     var body: some View {
@@ -1467,52 +1585,79 @@ private struct AnalyticsReporterConfigSheet: View {
                 Section {
                     Toggle("自动上报行为埋点与异常日志", isOn: $settings.analyticsAutoReportEnabled)
 
-                    TextField(
-                        "NAS 上报地址（如 http://your-nas-ip:8787）",
-                        text: $settings.analyticsEndpointURL
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("家庭内网服务地址（在家优先）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            "留空自动沿用内网音乐库 :8787",
+                            text: $settings.localAnalyticsEndpointURL
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("外网远程服务地址（出门兜底）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextField(
+                            "留空自动沿用主服务器 :8787",
+                            text: $settings.analyticsEndpointURL
+                        )
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    }
 
                     SecureField("可选校验 Token（未配置留空）", text: $settings.analyticsToken)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 } header: {
-                    Text("自托管 NAS 接收服务")
+                    Text("NAS 伴侣服务双线路（备份 / 声学 / 诊断共用）")
                 } footer: {
-                    Text("仅向你自己部署在 NAS 上的接收服务发送匿名 UI 交互、精细听歌会话与异常诊断日志，绝不包含服务器密码、Token 或 AI API Key。")
+                    Text("自动按家庭内网优先、外网远程兜底切换，备份、AudioMuse 声学同步与诊断上报共用此通道；绝不上传服务器密码或 AI API Key。")
                 }
 
                 Section("操作与验证") {
                     Button {
                         Task {
-                            let target = settings.analyticsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                ? AnalyticsReporter.suggestedEndpoint(from: session.client?.baseURL.absoluteString ?? settings.serverURL)
-                                : settings.analyticsEndpointURL
-                            connectionResult = await reporter.testConnection(
-                                endpointURL: target,
-                                token: settings.analyticsToken
+                            isProbing = true
+                            defer { isProbing = false }
+                            probeResults = await NASRouteManager.shared.probeAllCompanionRoutes(
+                                settings: settings,
+                                activeNavidromeURL: session.client?.baseURL.absoluteString
                             )
                         }
                     } label: {
                         HStack {
-                            Text("测试连接")
+                            Text("检测内外网双通道")
                             Spacer()
-                            if reporter.isTestingConnection {
+                            if isProbing {
                                 ProgressView().controlSize(.small)
                             }
                         }
                     }
-                    .disabled(reporter.isTestingConnection || AnalyticsReporter.resolvedBaseURL(settings: settings, activeServerURL: session.client?.baseURL.absoluteString) == nil)
+                    .disabled(isProbing || NASRouteManager.shared.companionCandidates(settings: settings, activeNavidromeURL: session.client?.baseURL.absoluteString).isEmpty)
 
-                    if let connectionResult {
-                        Label(
-                            connectionResult.message,
-                            systemImage: connectionResult.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
-                        )
-                        .font(.footnote)
-                        .foregroundStyle(connectionResult.ok ? .green : .orange)
+                    ForEach(probeResults, id: \.url) { probe in
+                        HStack(spacing: 8) {
+                            Image(systemName: probe.ok ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                                .foregroundStyle(probe.ok ? .green : .orange)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(probe.routeKind.title)
+                                    .font(.footnote.weight(.medium))
+                                Text(probe.url.absoluteString)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text(probe.latencyMs.map { "\(probe.message) · \($0)ms" } ?? probe.message)
+                                .font(.caption)
+                                .foregroundStyle(probe.ok ? .green : .secondary)
+                        }
                     }
 
                     Button {
@@ -1610,17 +1755,28 @@ struct PersonalDataVaultSettingsView: View {
         session.client?.baseURL.absoluteString
     }
 
-    private var resolvedEndpointDisplay: String {
-        AnalyticsReporter.resolvedBaseURL(
+    private var companionCandidates: [NASCompanionCandidate] {
+        NASRouteManager.shared.companionCandidates(
             settings: settings,
-            activeServerURL: activeServerURL
-        )?.absoluteString ?? "未配置"
+            activeNavidromeURL: activeServerURL
+        )
+    }
+
+    private var activeRouteSummary: String {
+        if let kind = NASRouteManager.shared.activeCompanionRouteKind {
+            return "\(kind.title)（自动双线路）"
+        }
+        switch companionCandidates.count {
+        case 0: return "未配置"
+        case 1: return companionCandidates[0].routeKind.title
+        default: return "家庭内网 + 外网远程（自动切换）"
+        }
     }
 
     private var canReachEndpoint: Bool {
         !session.isDemoMode
             && !accountKey.isEmpty
-            && AnalyticsReporter.resolvedBaseURL(settings: settings, activeServerURL: activeServerURL) != nil
+            && !companionCandidates.isEmpty
     }
 
     var body: some View {
@@ -1718,7 +1874,15 @@ struct PersonalDataVaultSettingsView: View {
 
             // 3. Status & NAS Details
             Section {
-                LabeledContent("备份地址", value: resolvedEndpointDisplay)
+                LabeledContent("同步通道", value: activeRouteSummary)
+                ForEach(companionCandidates, id: \.url) { candidate in
+                    LabeledContent(candidate.routeKind.title) {
+                        Text(candidate.url.absoluteString)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
                 if let lastSynced = vault.lastSyncedAt {
                     LabeledContent("上次备份") {
                         Text(lastSynced, style: .relative)
@@ -1744,13 +1908,13 @@ struct PersonalDataVaultSettingsView: View {
                         .foregroundStyle(.orange)
                 }
 
-                Button("检查或修改备份地址") {
+                Button("管理内外网备份通道") {
                     showEndpointSheet = true
                 }
             } header: {
-                Text("备份详情")
+                Text("备份通道与详情")
             } footer: {
-                Text("密码与 AI 密钥仅保存在本机安全区域，绝不会上传到 NAS。")
+                Text("无论在家直连还是出门远程，均同步到你账号下的同一份 NAS 备份。密码与 AI 密钥仅保存在本机安全区域，绝不会上传。")
             }
         }
         .navigationTitle("我的数据备份")

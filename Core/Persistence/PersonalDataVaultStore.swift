@@ -68,6 +68,8 @@ nonisolated struct PersonalVaultPayload: Codable, Sendable {
 
 private nonisolated struct VaultSyncEnvelope: Encodable {
     let accountHash: String
+    let userSlotKey: String?
+    let aliasHashes: [String]?
     let deviceModel: String
     let appVersion: String
     let vault: PersonalVaultPayload
@@ -229,10 +231,10 @@ final class PersonalDataVaultStore {
         isDemoMode: Bool = false
     ) async -> PersonalVaultManifest? {
         guard !isDemoMode, !accountKey.isEmpty else { return nil }
-        guard let baseURL = AnalyticsReporter.resolvedBaseURL(
+        guard !NASRouteManager.shared.companionCandidates(
             settings: settings,
-            activeServerURL: activeServerURL
-        ) else {
+            activeNavidromeURL: activeServerURL
+        ).isEmpty else {
             return nil
         }
 
@@ -240,20 +242,21 @@ final class PersonalDataVaultStore {
         defer { isCheckingManifest = false }
 
         let hash = Self.accountHash(for: accountKey)
-        var components = URLComponents(
-            url: baseURL.appendingPathComponent("api/v1/vault/manifest"),
-            resolvingAgainstBaseURL: false
+        let queryItems = vaultIdentityQueryItems(
+            accountHash: hash,
+            accountKey: accountKey,
+            settings: settings
         )
-        components?.queryItems = [URLQueryItem(name: "accountHash", value: hash)]
-        guard let url = components?.url else { return nil }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        applyAuthorization(to: &request, token: settings.analyticsToken)
 
         do {
-            let (data, response) = try await transport.data(for: request)
-            guard let http = response as? HTTPURLResponse else { return nil }
+            let (data, http, _) = try await NASRouteManager.shared.executeCompanionRequest(
+                path: "api/v1/vault/manifest",
+                queryItems: queryItems,
+                method: "GET",
+                settings: settings,
+                activeNavidromeURL: activeServerURL,
+                transport: transport
+            )
             if http.statusCode == 404 {
                 lastErrorMessage = "NAS 服务尚未升级到支持云备份的版本（需 v0.8.0+）"
                 return nil
@@ -290,10 +293,10 @@ final class PersonalDataVaultStore {
         guard !isSyncing && !isRestoring else {
             return .skipped("正在同步中")
         }
-        guard let baseURL = AnalyticsReporter.resolvedBaseURL(
+        guard !NASRouteManager.shared.companionCandidates(
             settings: settings,
-            activeServerURL: activeServerURL
-        ) else {
+            activeNavidromeURL: activeServerURL
+        ).isEmpty else {
             let msg = "未配置可用的 NAS 地址"
             lastErrorMessage = msg
             return .failed(msg)
@@ -304,6 +307,12 @@ final class PersonalDataVaultStore {
         defer { isSyncing = false }
 
         let hash = Self.accountHash(for: accountKey)
+        let slotKey = LibraryIdentity.userSlotKey(username: settings.username)
+        let aliases = NASRouteManager.aliasAccountHashes(
+            settings: settings,
+            username: settings.username,
+            canonicalAccountKey: accountKey
+        )
         let localPayload = buildLocalPayload(
             accountKey: accountKey,
             history: history,
@@ -312,6 +321,8 @@ final class PersonalDataVaultStore {
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0"
         let envelope = VaultSyncEnvelope(
             accountHash: hash,
+            userSlotKey: slotKey.isEmpty ? nil : slotKey,
+            aliasHashes: aliases.isEmpty ? nil : aliases,
             deviceModel: "iPhone",
             appVersion: appVersion,
             vault: localPayload
@@ -326,19 +337,16 @@ final class PersonalDataVaultStore {
             return .failed(msg)
         }
 
-        var request = URLRequest(url: baseURL.appendingPathComponent("api/v1/vault/sync"))
-        request.httpMethod = "POST"
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        applyAuthorization(to: &request, token: settings.analyticsToken)
-        request.httpBody = bodyData
-
         do {
-            let (data, response) = try await transport.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                let msg = "NAS 返回了无效响应"
-                lastErrorMessage = msg
-                return .failed(msg)
-            }
+            let (data, http, candidate) = try await NASRouteManager.shared.executeCompanionRequest(
+                path: "api/v1/vault/sync",
+                method: "POST",
+                headers: ["Content-Type": "application/json; charset=utf-8"],
+                body: bodyData,
+                settings: settings,
+                activeNavidromeURL: activeServerURL,
+                transport: transport
+            )
             if http.statusCode == 404 {
                 let msg = "NAS 端尚未更新到 v0.8.0（请同步更新 Tools/AnalyticsServer/server.py 与 vault_store.py）"
                 lastErrorMessage = msg
@@ -361,8 +369,12 @@ final class PersonalDataVaultStore {
             var restoredCount = 0
             if syncResponse.clientNeedsPull {
                 if let downloaded = try await downloadVault(
-                    baseURL: baseURL,
-                    accountHash: hash,
+                    baseURL: candidate.url,
+                    queryItems: vaultIdentityQueryItems(
+                        accountHash: syncResponse.manifest.accountHash,
+                        accountKey: accountKey,
+                        settings: settings
+                    ),
                     token: settings.analyticsToken
                 ) {
                     restoredCount = applyVaultPayload(
@@ -379,13 +391,14 @@ final class PersonalDataVaultStore {
             lastAutoSyncAt = now
             defaults.set(now, forKey: "vault.lastSyncedAt")
 
+            let routeTag = candidate.routeKind.title
             let counts = syncResponse.manifest.counts ?? .empty
             if restoredCount > 0 {
-                lastStatusMessage = "双向同步完成 · 从 NAS 恢复了 \(restoredCount) 项（云端共 \(counts.aiArchiveTotal) 条 AI 档案）"
+                lastStatusMessage = "双向同步完成（\(routeTag)）· 从 NAS 恢复了 \(restoredCount) 项（云端共 \(counts.aiArchiveTotal) 条 AI 档案）"
             } else if syncResponse.serverChanged {
-                lastStatusMessage = "已安全备份到 NAS（\(counts.aiArchiveTotal) 条 AI 档案 · \(counts.userLyricsOverrides) 首自定义歌词 · \(counts.listeningSessions) 条听歌记录）"
+                lastStatusMessage = "已通过\(routeTag)备份到 NAS（\(counts.aiArchiveTotal) 条 AI 档案 · \(counts.userLyricsOverrides) 首自定义歌词 · \(counts.listeningSessions) 条听歌记录）"
             } else {
-                lastStatusMessage = "已与 NAS 保持一致（\(counts.aiArchiveTotal) 条 AI 档案 · \(counts.listeningSessions) 条听歌记录）"
+                lastStatusMessage = "已通过\(routeTag)与 NAS 保持一致（\(counts.aiArchiveTotal) 条 AI 档案 · \(counts.listeningSessions) 条听歌记录）"
             }
             lastErrorMessage = nil
 
@@ -394,6 +407,7 @@ final class PersonalDataVaultStore {
                 screen: "vault",
                 properties: [
                     "trigger": trigger,
+                    "route": candidate.routeKind.rawValue,
                     "serverChanged": "\(syncResponse.serverChanged)",
                     "restored": "\(restoredCount)",
                 ]
@@ -425,10 +439,10 @@ final class PersonalDataVaultStore {
         guard !isSyncing && !isRestoring else {
             return .skipped("正在处理中")
         }
-        guard let baseURL = AnalyticsReporter.resolvedBaseURL(
+        guard !NASRouteManager.shared.companionCandidates(
             settings: settings,
-            activeServerURL: activeServerURL
-        ) else {
+            activeNavidromeURL: activeServerURL
+        ).isEmpty else {
             let msg = "未配置可用的 NAS 地址"
             lastErrorMessage = msg
             return .failed(msg)
@@ -439,16 +453,31 @@ final class PersonalDataVaultStore {
         defer { isRestoring = false }
 
         let hash = Self.accountHash(for: accountKey)
+        let queryItems = vaultIdentityQueryItems(
+            accountHash: hash,
+            accountKey: accountKey,
+            settings: settings
+        )
         do {
-            guard let downloaded = try await downloadVault(
-                baseURL: baseURL,
-                accountHash: hash,
-                token: settings.analyticsToken
-            ) else {
+            let (data, http, candidate) = try await NASRouteManager.shared.executeCompanionRequest(
+                path: "api/v1/vault/download",
+                queryItems: queryItems,
+                method: "GET",
+                settings: settings,
+                activeNavidromeURL: activeServerURL,
+                transport: transport
+            )
+            if http.statusCode == 404 {
                 let msg = "NAS 上还没有此账号的云端备份"
                 lastErrorMessage = msg
                 return .failed(msg)
             }
+            guard (200...299).contains(http.statusCode) else {
+                let msg = "从 NAS 恢复失败（HTTP \(http.statusCode)）"
+                lastErrorMessage = msg
+                return .failed(msg)
+            }
+            let downloaded = try Self.makeDecoder().decode(PersonalVaultPayload.self, from: data)
             let restored = applyVaultPayload(
                 downloaded,
                 accountKey: accountKey,
@@ -477,9 +506,10 @@ final class PersonalDataVaultStore {
             let now = Date()
             lastSyncedAt = now
             defaults.set(now, forKey: "vault.lastSyncedAt")
+            let routeTag = candidate.routeKind.title
             lastStatusMessage = restored > 0
-                ? "已从 NAS 恢复并合并 \(restored) 项个人数据"
-                : "本机数据已是最新，无需额外恢复"
+                ? "已通过\(routeTag)恢复并合并 \(restored) 项个人数据"
+                : "本机数据已通过\(routeTag)核对完毕，无需额外恢复"
             lastErrorMessage = nil
             return .success(pushedChanges: false, restoredCount: restored, manifest: manifest)
         } catch {
@@ -547,16 +577,37 @@ final class PersonalDataVaultStore {
 
     // MARK: - Private Helpers
 
+    private func vaultIdentityQueryItems(
+        accountHash: String,
+        accountKey: String,
+        settings: AppSettings
+    ) -> [URLQueryItem] {
+        var items = [URLQueryItem(name: "accountHash", value: accountHash)]
+        let slotKey = LibraryIdentity.userSlotKey(username: settings.username)
+        if !slotKey.isEmpty {
+            items.append(URLQueryItem(name: "userSlotKey", value: slotKey))
+        }
+        let aliases = NASRouteManager.aliasAccountHashes(
+            settings: settings,
+            username: settings.username,
+            canonicalAccountKey: accountKey
+        )
+        if !aliases.isEmpty {
+            items.append(URLQueryItem(name: "aliasHashes", value: aliases.joined(separator: ",")))
+        }
+        return items
+    }
+
     private func downloadVault(
         baseURL: URL,
-        accountHash: String,
+        queryItems: [URLQueryItem],
         token: String
     ) async throws -> PersonalVaultPayload? {
         var components = URLComponents(
             url: baseURL.appendingPathComponent("api/v1/vault/download"),
             resolvingAgainstBaseURL: false
         )
-        components?.queryItems = [URLQueryItem(name: "accountHash", value: accountHash)]
+        components?.queryItems = queryItems
         guard let url = components?.url else { return nil }
 
         var request = URLRequest(url: url)

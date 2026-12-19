@@ -13,6 +13,7 @@ final class NetworkPathMonitor {
     private(set) var isCellular = false
     private(set) var isReachable = true
     @ObservationIgnored private var lastRouteSignature: String?
+    var currentRouteSignature: String { lastRouteSignature ?? "" }
 
     @ObservationIgnored var onReachabilityRestored: (() -> Void)?
     /// Fired whenever the network becomes reachable, transitions between Wi-Fi and cellular

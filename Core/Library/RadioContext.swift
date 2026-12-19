@@ -38,6 +38,15 @@ nonisolated enum HeartbeatSteerMode: String, CaseIterable, Identifiable, Codable
     }
 }
 
+/// Coarse script/language family used as a soft cohesion signal during continuous listening.
+nonisolated enum TrackLanguageFamily: Equatable, Hashable, Sendable {
+    case chinese
+    case japanese
+    case korean
+    case latin
+    case unknown
+}
+
 /// A snapshot per request. The ranker never touches the network or mutates the queue.
 nonisolated struct RadioContext: Sendable {
     let seed: NowPlayingSong?
@@ -343,6 +352,85 @@ nonisolated struct RadioContext: Sendable {
         return primaryArtistKey(artist) + "\u{1f}" + name
     }
 
+    static func languageFamily(title: String, artist: String) -> TrackLanguageFamily {
+        let titleLang = scriptFamily(of: title)
+        let artistLang = scriptFamily(of: artist)
+        switch titleLang {
+        case .japanese, .korean, .chinese:
+            return titleLang
+        case .latin, .unknown:
+            switch artistLang {
+            case .japanese, .korean, .chinese:
+                return artistLang
+            case .latin:
+                return .latin
+            case .unknown:
+                return titleLang
+            }
+        }
+    }
+
+    private static func scriptFamily(of text: String) -> TrackLanguageFamily {
+        var hasKana = false
+        var hasHangul = false
+        var hasHan = false
+        var hasLatin = false
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v)
+                || (0x31F0...0x31FF).contains(v) || (0xFF66...0xFF9D).contains(v) {
+                hasKana = true
+            } else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v)
+                || (0x3130...0x318F).contains(v) {
+                hasHangul = true
+            } else if (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+                || (0xF900...0xFAFF).contains(v) || (0x20000...0x2A6DF).contains(v) {
+                hasHan = true
+            } else if (0x0041...0x005A).contains(v) || (0x0061...0x007A).contains(v)
+                || (0x00C0...0x024F).contains(v) {
+                hasLatin = true
+            }
+        }
+        if hasKana { return .japanese }
+        if hasHangul { return .korean }
+        if hasHan { return .chinese }
+        if hasLatin { return .latin }
+        return .unknown
+    }
+
+    static func languageCohesionScore(
+        reference: TrackLanguageFamily,
+        candidate: TrackLanguageFamily
+    ) -> Double {
+        guard reference != .unknown, candidate != .unknown else { return 0.5 }
+        return reference == candidate ? 1.0 : 0.0
+    }
+
+    /// Soft language-continuity adjustment (never a hard block, preserving ~20% cross-language discovery).
+    static func languageCohesionBonus(
+        last: TrackLanguageFamily?,
+        seed: TrackLanguageFamily?,
+        candidate: TrackLanguageFamily,
+        steerMode: HeartbeatSteerMode
+    ) -> Double {
+        let lastScore = last.map { languageCohesionScore(reference: $0, candidate: candidate) }
+        let seedScore = seed.map { languageCohesionScore(reference: $0, candidate: candidate) }
+        let blended: Double
+        switch (lastScore, seedScore) {
+        case let (l?, s?): blended = 0.65 * l + 0.35 * s
+        case let (l?, nil): blended = l
+        case let (nil, s?): blended = s
+        case (nil, nil): return 0.0
+        }
+        let maxSwing: Double
+        switch steerMode {
+        case .flow: maxSwing = 10.0
+        case .chill, .energy: maxSwing = 7.0
+        case .fresh: maxSwing = 5.0
+        }
+        return (blended - 0.5) * maxSwing
+    }
+
     func intentBonus(for song: SubsonicSong) -> Double {
         var hash = salt
         for byte in song.id.utf8 { hash = (hash ^ UInt64(byte)) &* 1099511628211 }
@@ -352,18 +440,35 @@ nonisolated struct RadioContext: Sendable {
         if let style = song.genre?.lowercased(), !style.isEmpty,
            recent.contains(where: { $0.genre?.lowercased() == style }) { bonus += 7 }
         if let seed {
-            bonus += transition(from: seed.id, artist: seed.artist, genre: seed.genre, bpm: seed.bpm, to: song) * 0.5
+            bonus += transition(
+                from: seed.id,
+                title: seed.title,
+                artist: seed.artist,
+                genre: seed.genre,
+                bpm: seed.bpm,
+                to: song
+            ) * 0.5
         }
         return bonus
     }
 
-    private func transition(from id: String, artist: String, genre: String?, bpm: Int?, to song: SubsonicSong) -> Double {
+    private func transition(
+        from id: String,
+        title: String,
+        artist: String,
+        genre: String?,
+        bpm: Int?,
+        to song: SubsonicSong
+    ) -> Double {
         var bonus = 0.0
         if let genre, !genre.isEmpty, song.genre?.lowercased() == genre.lowercased() { bonus += 14 }
         if let bpm, let next = song.bpm, (30...260).contains(bpm), (30...260).contains(next) {
             let difference = abs(bpm - next)
-            bonus += difference <= 12 ? 12 : (difference <= 25 ? 5 : -4)
+            bonus += difference <= 20 ? 8 : (difference <= 40 ? 4 : -2)
         }
+        let refLang = Self.languageFamily(title: title, artist: artist)
+        let candLang = Self.languageFamily(title: song.title, artist: song.artist)
+        bonus += (Self.languageCohesionScore(reference: refLang, candidate: candLang) - 0.5) * 8.0
         if let first = tags[id], let second = tags[song.id] {
             if first.mood != "unknown", first.mood == second.mood { bonus += 9 }
             if first.energy != "unknown", first.energy == second.energy { bonus += 4 }
@@ -423,9 +528,9 @@ nonisolated struct RadioContext: Sendable {
                 let song = item.song
                 var score = item.score
                 if let last {
-                    score += transition(from: last.id, artist: last.artist, genre: last.genre, bpm: last.bpm, to: song)
+                    score += transition(from: last.id, title: last.title, artist: last.artist, genre: last.genre, bpm: last.bpm, to: song)
                 } else if let seed {
-                    score += transition(from: seed.id, artist: seed.artist, genre: seed.genre, bpm: seed.bpm, to: song)
+                    score += transition(from: seed.id, title: seed.title, artist: seed.artist, genre: seed.genre, bpm: seed.bpm, to: song)
                 }
                 let artistKey = Self.primaryArtistKey(song.artist)
                 if !artistKey.isEmpty, counts[artistKey, default: 0] >= 2 { score -= 200 }
@@ -445,7 +550,12 @@ nonisolated struct RadioContext: Sendable {
                     case 0: if isKnown { score += 24 }
                     case 2: if !isKnown { score += 100 }
                     case 4:
-                        if let lastPlay = behavior[song.id]?.lastPlayedAt,
+                        if let summary = behavior[song.id],
+                           PersonalizedRecommendationEngine.isProvenRevisitClassic(
+                               summary,
+                               isFavorite: favoriteIDs.contains(song.id)
+                           ),
+                           let lastPlay = summary.lastPlayedAt,
                            now.timeIntervalSince(lastPlay) > 21 * 86_400 { score += 55 }
                     default: break
                     }
@@ -525,8 +635,8 @@ nonisolated struct RadioContext: Sendable {
             }
         }
 
-        // Static per-candidate normalized signals
-        let prefRanks = Self.percentileRanks(pool.map { Optional($0.score) })
+        // Static per-candidate normalized signals (use pure preferenceScore so random intentBonus hash never inflates into 30pt noise).
+        let prefRanks = Self.percentileRanks(pool.map { Optional($0.preferenceScore) })
         var prefByID = [String: Double](minimumCapacity: pool.count)
         var recentByID = [String: Double](minimumCapacity: pool.count)
         var freshnessByID = [String: Double](minimumCapacity: pool.count)
@@ -576,6 +686,11 @@ nonisolated struct RadioContext: Sendable {
         let seedFeature = seed.flatMap { muse.trustedFeature(for: $0) }
         let seedBPM = seedFeature?.bpm ?? seed?.bpm.map(Double.init)
         let seedEnergyPct = seedFeature?.energyPct
+        let seedLanguage = seed.map { Self.languageFamily(title: $0.title, artist: $0.artist) }
+        var languageByID = [String: TrackLanguageFamily](minimumCapacity: pool.count)
+        for item in pool {
+            languageByID[item.song.id] = Self.languageFamily(title: item.song.title, artist: item.song.artist)
+        }
 
         func pairTempoEnergy(
             refBPM: Double?,
@@ -587,14 +702,14 @@ nonisolated struct RadioContext: Sendable {
                 guard let b1 = refBPM, let b2 = candBPM,
                       (30...260).contains(b1), (30...260).contains(b2) else { return nil }
                 let diff = abs(b1 - b2)
-                return diff <= 12 ? 1.0 : (diff <= 25 ? 0.6 : 0.2)
+                return diff <= 15 ? 1.0 : max(0.35, 1.0 - (diff - 15.0) / 85.0)
             }()
             let energyScore: Double? = {
                 guard let e1 = refEnergy, let e2 = candEnergy else { return nil }
                 return max(0, min(1, 1.0 - abs(e1 - e2)))
             }()
             switch (bpmScore, energyScore) {
-            case let (b?, e?): return (b + e) * 0.5
+            case let (b?, e?): return 0.30 * b + 0.70 * e
             case let (b?, nil): return b
             case let (nil, e?): return e
             case (nil, nil): return nil
@@ -609,21 +724,25 @@ nonisolated struct RadioContext: Sendable {
             let lastFeature: MuseTrackFeature?
             let lastBPM: Double?
             let lastEnergyPct: Double?
+            let lastLanguage: TrackLanguageFamily?
             if let last = result.last?.song {
                 bridgeArtist = last.artist
                 lastFeature = featureByID[last.id]
                 lastBPM = lastFeature?.bpm ?? last.bpm.map(Double.init)
                 lastEnergyPct = lastFeature?.energyPct
+                lastLanguage = languageByID[last.id] ?? Self.languageFamily(title: last.title, artist: last.artist)
             } else if let seed {
                 bridgeArtist = seed.artist
                 lastFeature = nil
                 lastBPM = nil
                 lastEnergyPct = nil
+                lastLanguage = nil
             } else {
                 bridgeArtist = ""
                 lastFeature = nil
                 lastBPM = nil
                 lastEnergyPct = nil
+                lastLanguage = nil
             }
 
             // Smooth consecutive transition (65% previous track) while anchoring to seed (35%) to prevent chain drift.
@@ -691,6 +810,13 @@ nonisolated struct RadioContext: Sendable {
                     now: now
                 )
 
+                score += Self.languageCohesionBonus(
+                    last: lastLanguage,
+                    seed: seedLanguage,
+                    candidate: languageByID[song.id] ?? Self.languageFamily(title: song.title, artist: song.artist),
+                    steerMode: steerMode
+                )
+
                 if !bridgeArtist.isEmpty, Self.artistsOverlap(bridgeArtist, song.artist) {
                     score -= 45
                 }
@@ -709,7 +835,12 @@ nonisolated struct RadioContext: Sendable {
                         if isKnown && (result.count > 0 || seed == nil) { score += 12 }
                     case 2: if !isKnown { score += 28 }
                     case 4:
-                        if let lastPlay = behavior[song.id]?.lastPlayedAt,
+                        if let summary = behavior[song.id],
+                           PersonalizedRecommendationEngine.isProvenRevisitClassic(
+                               summary,
+                               isFavorite: favoriteIDs.contains(song.id)
+                           ),
+                           let lastPlay = summary.lastPlayedAt,
                            now.timeIntervalSince(lastPlay) > 21 * 86_400 { score += 18 }
                     default: break
                     }

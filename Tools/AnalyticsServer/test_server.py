@@ -512,6 +512,96 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         )
         self.assertEqual(code, 200)
 
+    def test_vault_user_slot_preserves_single_backup_across_different_routes_and_isolates_users(self) -> None:
+        hash_tailscale = "11112222333344445555666677778888"
+        hash_lan_reinstall = "9999aaaabbbbccccddddeeeeffff0000"
+        hash_domain_reinstall = "aaaabbbbccccdddd1111222233334444"
+        hash_other_user = "ffff0000111122223333444455556666"
+        slot_alice = "a11ce000000000000000000000000001"
+        slot_bob = "b0b00000000000000000000000000002"
+
+        # 1. Alice initially backs up using Tailscale route hash + userSlotKey
+        alice_payload = {
+            "accountHash": hash_tailscale,
+            "userSlotKey": slot_alice,
+            "vault": {
+                "schemaVersion": 1,
+                "listeningHistory": [
+                    {
+                        "id": "song-1",
+                        "title": "普通朋友",
+                        "artist": "陶喆",
+                        "album": "I'm OK",
+                        "duration": 250,
+                        "playCount": 12,
+                        "lastPlayedAt": "2026-12-19T12:00:00Z",
+                    }
+                ],
+            },
+        }
+        code, body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/vault/sync",
+            json.dumps(alice_payload).encode("utf-8"),
+        )
+        self.assertEqual(code, 200)
+        res1 = json.loads(body)
+        self.assertEqual(res1["manifest"]["accountHash"], hash_tailscale)
+        self.assertEqual(res1["manifest"]["counts"]["listeningHistory"], 1)
+
+        # 2. Alice wipes her phone and signs in from home LAN IP (brand-new accountHash, same userSlotKey)
+        code, m_body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "GET",
+            f"/api/v1/vault/manifest?accountHash={hash_lan_reinstall}&userSlotKey={slot_alice}",
+        )
+        self.assertEqual(code, 200)
+        manifest_lan = json.loads(m_body)
+        self.assertEqual(manifest_lan["status"], "ok")
+        self.assertEqual(manifest_lan["accountHash"], hash_tailscale)
+        self.assertEqual(manifest_lan["counts"]["listeningHistory"], 1)
+
+        # 3. Sync from wiped LAN reinstall must resolve to Alice's existing slot and signal clientNeedsPull=True
+        wiped_lan_sync = {
+            "accountHash": hash_lan_reinstall,
+            "userSlotKey": slot_alice,
+            "vault": {"schemaVersion": 1},
+        }
+        code, s_body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/vault/sync",
+            json.dumps(wiped_lan_sync).encode("utf-8"),
+        )
+        self.assertEqual(code, 200)
+        res_wiped = json.loads(s_body)
+        self.assertFalse(res_wiped["serverChanged"])
+        self.assertTrue(res_wiped["clientNeedsPull"])
+        self.assertEqual(res_wiped["manifest"]["accountHash"], hash_tailscale)
+
+        # 4. Download via public domain reinstall hash + same userSlotKey returns Alice's exact vault
+        code, dl_body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "GET",
+            f"/api/v1/vault/download?accountHash={hash_domain_reinstall}&userSlotKey={slot_alice}",
+        )
+        self.assertEqual(code, 200)
+        dl = json.loads(dl_body)
+        self.assertEqual(len(dl["listeningHistory"]), 1)
+        self.assertEqual(dl["listeningHistory"][0]["title"], "普通朋友")
+
+        # 5. Another user (Bob) on the same NAS stays strictly isolated and sees empty manifest
+        code, bob_body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "GET",
+            f"/api/v1/vault/manifest?accountHash={hash_other_user}&userSlotKey={slot_bob}",
+        )
+        self.assertEqual(code, 200)
+        bob_manifest = json.loads(bob_body)
+        self.assertEqual(bob_manifest["status"], "empty")
+        self.assertEqual(bob_manifest["counts"]["listeningHistory"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

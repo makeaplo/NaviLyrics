@@ -175,11 +175,55 @@ final class NavidromeSession {
             hasLocalServerConfigured: hasLocalServer
         )
         if let primaryURL {
-            primaryAccountIdentityOverride = LibraryIdentity.account(
-                serverURL: primaryURL.absoluteString,
-                username: settings.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            primaryAccountIdentityOverride = settings.canonicalAccountID(
+                forUsername: settings.username,
+                fallbackServerURL: primaryURL.absoluteString
             )
         }
+        return true
+    }
+
+    /// Re-probes routes after the user edits LAN or Remote addresses in Settings,
+    /// seamlessly swapping the transport `SubsonicClient` without changing account identity.
+    @discardableResult
+    func applyUpdatedRoutes(using settings: AppSettings) async -> Bool {
+        guard status == .connected,
+              !isDemoMode,
+              settings.hasSavedConnection else {
+            return false
+        }
+        NASRouteManager.shared.invalidateCachedCompanionRoute()
+        let chosen = await selectReachableServerURL(
+            primaryURLString: settings.serverURL,
+            localURLString: settings.localServerURL,
+            username: settings.username,
+            password: settings.password
+        )
+        guard let targetURL = ServerAddress.normalizedURL(from: chosen.connectURL) else {
+            return false
+        }
+        let hasLocalServer = !settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let primaryURL = ServerAddress.normalizedURL(from: settings.serverURL)
+        let cleanUser = settings.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalID = settings.canonicalAccountID(
+            forUsername: cleanUser,
+            fallbackServerURL: primaryURL?.absoluteString ?? targetURL.absoluteString
+        )
+        let replacement = SubsonicClient(
+            baseURL: targetURL,
+            username: cleanUser,
+            password: settings.password,
+            canonicalServerURL: primaryURL,
+            transport: transport
+        )
+        client = replacement
+        activeServerRouteLabel = chosen.routeLabel
+        isUsingRemoteRoute = Self.isRemoteServerURL(
+            targetURL,
+            routeLabel: chosen.routeLabel,
+            hasLocalServerConfigured: hasLocalServer
+        )
+        primaryAccountIdentityOverride = canonicalID
         return true
     }
 
@@ -322,15 +366,13 @@ final class NavidromeSession {
                 routeLabel: routeLabel,
                 hasLocalServerConfigured: hasLocalServer
             )
-            if let canonical = canonicalPrimaryServerURL,
-               let primaryNormalized = ServerAddress.normalizedURL(from: canonical) {
-                primaryAccountIdentityOverride = LibraryIdentity.account(
-                    serverURL: primaryNormalized.absoluteString,
-                    username: cleanUsername
-                )
-            } else {
-                primaryAccountIdentityOverride = nil
-            }
+            let canonicalSeedURL = canonicalPrimaryServerURL
+                .flatMap { ServerAddress.normalizedURL(from: $0)?.absoluteString }
+                ?? url.absoluteString
+            primaryAccountIdentityOverride = settings.canonicalAccountID(
+                forUsername: cleanUsername,
+                fallbackServerURL: canonicalSeedURL
+            )
             if savesCredentials {
                 settings.updateConnection(
                     serverURL: url.absoluteString,

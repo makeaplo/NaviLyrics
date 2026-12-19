@@ -241,12 +241,20 @@ final class AppSettings {
         }
     }
 
-    // MARK: 备用局域网服务器与隐藏诊断上报（连点 5 次版本号解锁）
+    // MARK: 网络通道与 NAS 伴侣服务（家庭内网 / 外网远程双线路）
 
     var localServerURL: String = "" {
         didSet {
             guard !isLoadingPlaybackPreferences else { return }
             defaults.set(localServerURL, forKey: "connection.localServerURL")
+            NASRouteManager.shared.invalidateCachedCompanionRoute()
+        }
+    }
+    var localAnalyticsEndpointURL: String = "" {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(localAnalyticsEndpointURL, forKey: "analytics.localEndpointURL")
+            NASRouteManager.shared.invalidateCachedCompanionRoute()
         }
     }
     var analyticsAutoReportEnabled: Bool = false {
@@ -259,6 +267,7 @@ final class AppSettings {
         didSet {
             guard !isLoadingPlaybackPreferences else { return }
             defaults.set(analyticsEndpointURL, forKey: "analytics.endpointURL")
+            NASRouteManager.shared.invalidateCachedCompanionRoute()
         }
     }
     var analyticsToken: String = "" {
@@ -402,6 +411,7 @@ final class AppSettings {
     private var isLoadingAIPreferences = false
     private var isLoadingPlaybackPreferences = false
     private static let securePasswordFlag = "connection.passwordSavedSecurely"
+    private static let canonicalAccountByUserKey = "account.canonicalByUser.v1"
 
     init(
         defaults: UserDefaults = .standard,
@@ -449,6 +459,45 @@ final class AppSettings {
             password = ""
             credentialStorageWarning = nil
         }
+        if !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            _ = canonicalAccountID(forUsername: username, fallbackServerURL: serverURL)
+        }
+    }
+
+    /// Returns a stable, route-independent canonical account identifier for `username`.
+    /// Editing or switching between LAN IP, Tailscale IP, or public domain NEVER changes
+    /// the returned account ID, keeping all local stores and NAS backups unified.
+    func canonicalAccountID(forUsername username: String, fallbackServerURL: String) -> String {
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty else { return "" }
+
+        var registry = defaults.dictionary(forKey: Self.canonicalAccountByUserKey) as? [String: String] ?? [:]
+        if let existing = registry[cleanUser], !existing.isEmpty {
+            return existing
+        }
+
+        let normalizedFallback = ServerAddress.normalizedURL(from: fallbackServerURL)?.absoluteString
+            ?? fallbackServerURL
+        let created = LibraryIdentity.account(serverURL: normalizedFallback, username: cleanUser)
+        registry[cleanUser] = created
+        defaults.set(registry, forKey: Self.canonicalAccountByUserKey)
+        return created
+    }
+
+    func updateServerRoutes(primaryURL: String, localURL: String) {
+        let cleanPrimary = primaryURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanLocal = localURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanPrimary.isEmpty {
+            if let normalized = ServerAddress.normalizedURL(from: cleanPrimary) {
+                self.serverURL = normalized.absoluteString
+            } else {
+                self.serverURL = cleanPrimary
+            }
+            defaults.set(self.serverURL, forKey: "serverURL")
+        }
+        self.localServerURL = cleanLocal
+        NASRouteManager.shared.invalidateCachedCompanionRoute()
     }
 
     var hasSavedConnection: Bool {
@@ -465,6 +514,8 @@ final class AppSettings {
         self.serverURL = serverURL
         self.username = username
         self.password = password
+        _ = canonicalAccountID(forUsername: username, fallbackServerURL: serverURL)
+        NASRouteManager.shared.invalidateCachedCompanionRoute()
         save()
     }
 
@@ -627,6 +678,7 @@ final class AppSettings {
             into: &skipCrossfadeForSameAlbum
         )
         localServerURL = defaults.string(forKey: "connection.localServerURL") ?? ""
+        localAnalyticsEndpointURL = defaults.string(forKey: "analytics.localEndpointURL") ?? ""
         loadBoolean(
             "analytics.autoReportEnabled",
             into: &analyticsAutoReportEnabled

@@ -73,7 +73,7 @@ nonisolated struct PersonalizedRecommendation: Hashable, Identifiable, Sendable 
 }
 
 nonisolated struct PersonalizedRecommendationEngine {
-    static let forYouVersion = "for-you-v2"
+    static let forYouVersion = "for-you-v3"
 
     @concurrent
     static func recommendInBackground(
@@ -116,6 +116,7 @@ nonisolated struct PersonalizedRecommendationEngine {
         recentAnchorSongs: [NowPlayingSong] = [],
         refreshSalt: UInt64 = 0,
         now: Date = Date(),
+        calendar: Calendar = .current,
         limit: Int = 8
     ) -> [PersonalizedRecommendation] {
         guard limit > 0 else { return [] }
@@ -153,7 +154,7 @@ nonisolated struct PersonalizedRecommendationEngine {
             let scored = uniqueSongs.compactMap { song -> ScoredSong? in
                 guard !excludedSongIDs.contains(song.id), song.id != radio.seed?.id else { return nil }
                 let summary = behaviorByID[song.id]
-                var total = score(
+                let basePreference = score(
                     for: song,
                     summary: summary,
                     favoriteIDs: favoriteIDs,
@@ -164,10 +165,11 @@ nonisolated struct PersonalizedRecommendationEngine {
                     timeOfDayProfile: timeOfDayProfile,
                     now: now
                 )
-                total += radio.intentBonus(for: song)
+                let total = basePreference + radio.intentBonus(for: song)
                 return ScoredSong(
                     song: song,
                     score: total,
+                    preferenceScore: basePreference,
                     reason: reason(
                         for: song,
                         summary: summary,
@@ -194,8 +196,20 @@ nonisolated struct PersonalizedRecommendationEngine {
             )
         }
 
-        // For You shelf: multi-signal fusion (completion quality + time-of-day + multi-anchor AudioMuse acoustics).
-        let currentSlot = timeOfDayProfile?.slot ?? ListeningTimeSlot.current(date: now)
+        // For You shelf: multi-signal fusion (completion quality + learned time-of-day + multi-anchor AudioMuse acoustics).
+        let currentSlot = timeOfDayProfile?.slot ?? ListeningTimeSlot.current(date: now, calendar: calendar)
+        let learnedSlotProfile: LearnedSlotAcousticProfile? = museSnapshot.flatMap { snapshot in
+            learnSlotAcousticProfile(
+                slot: currentSlot,
+                timeOfDayProfile: timeOfDayProfile,
+                behavior: behavior,
+                behaviorByID: behaviorByID,
+                favorites: favorites,
+                uniqueSongsByID: uniqueSongsByID,
+                snapshot: snapshot,
+                calendar: calendar
+            )
+        }
         let anchors: [ForYouAnchor] = museSnapshot.map { snapshot in
             selectForYouAnchors(
                 snapshot: snapshot,
@@ -246,7 +260,7 @@ nonisolated struct PersonalizedRecommendationEngine {
             var circadianFit: Double?
 
             if let snapshot = museSnapshot, let feature = snapshot.trustedFeature(for: song) {
-                circadianFit = circadianAcousticFit(feature: feature, slot: currentSlot)
+                circadianFit = slotAcousticFit(feature: feature, profile: learnedSlotProfile)
                 let candidateRecKey = RadioContext.recordingKey(song)
                 for anchor in anchors {
                     guard anchor.id != song.id, anchor.recordingKey != candidateRecKey else { continue }
@@ -308,7 +322,7 @@ nonisolated struct PersonalizedRecommendationEngine {
             let acousticBonus = item.rawSim != nil
                 ? (acousticNorm * 32.0 + item.anchorCoherence * 8.0)
                 : 0.0
-            let circadianScore = (item.circadianFit ?? 0.0) * (currentSlot == .lateNight ? 8.0 : 6.0)
+            let circadianScore = item.circadianFit.map { ($0 - 0.5) * 12.0 } ?? 0.0
             let jitter: Double = refreshSalt == 0
                 ? 0.0
                 : (stableUnitHash(item.song.id, salt: refreshSalt ^ 0x517CC1B727220A95) - 0.5) * 14.0
@@ -322,7 +336,7 @@ nonisolated struct PersonalizedRecommendationEngine {
             let isUnseen = item.summary?.hasPositiveSignal != true
             let isRevisitCandidate: Bool = {
                 if let summary = item.summary,
-                   summary.hasPositiveSignal,
+                   isProvenRevisitClassic(summary, isFavorite: favoriteIDs.contains(item.song.id)),
                    let lastPlayedAt = summary.lastPlayedAt,
                    now.timeIntervalSince(lastPlayedAt) >= 14 * 86_400 {
                     return true
@@ -573,7 +587,11 @@ nonisolated struct PersonalizedRecommendationEngine {
                     score -= 6.0
                 }
             }
-            score += revisitBonus(for: signal.lastPlayedAt, now: now)
+            score += revisitBonus(
+                for: signal,
+                isFavoriteArtist: !songArtistKey.isEmpty && favoriteArtists.contains(songArtistKey),
+                now: now
+            )
         }
         if let signal = albumSignals[albumKey(song.artist, song.album)] {
             score += min(Double(signal.playCount), 4)
@@ -605,8 +623,11 @@ nonisolated struct PersonalizedRecommendationEngine {
                 )
                 if daysSincePlay < 7 {
                     score -= 24
-                } else {
+                } else if isProvenRevisitClassic(summary, isFavorite: favoriteIDs.contains(song.id)) {
                     score += min(daysSincePlay, 28)
+                } else if summary.completionCount >= 1,
+                          (completionRatio(for: summary) ?? 0) >= 0.50 {
+                    score += min(daysSincePlay * 0.35, 8)
                 }
             } else if summary.hasPositiveSignal {
                 score += 10
@@ -703,16 +724,39 @@ nonisolated struct PersonalizedRecommendationEngine {
         return signals
     }
 
+    /// Only genuinely loved or repeatedly completed tracks earn full "revisit" nostalgia boosts,
+    /// preventing 1-and-done historical listens from crowding out fresh discoveries.
+    static func isProvenRevisitClassic(
+        _ summary: PlaybackBehaviorSummary,
+        isFavorite: Bool
+    ) -> Bool {
+        if isFavorite { return true }
+        guard summary.completionCount >= 2,
+              let ratio = completionRatio(for: summary) else {
+            return false
+        }
+        return ratio >= 0.70
+    }
+
     private static func revisitBonus(
-        for lastPlayedAt: Date?,
+        for signal: ArtistSignal,
+        isFavoriteArtist: Bool,
         now: Date
     ) -> Double {
-        guard let lastPlayedAt else { return 0 }
+        guard let lastPlayedAt = signal.lastPlayedAt else { return 0 }
         let daysSincePlay = max(
             now.timeIntervalSince(lastPlayedAt) / 86_400,
             0
         )
-        return daysSincePlay >= 7 ? min(daysSincePlay, 21) : -12
+        if daysSincePlay < 7 { return -12 }
+        let ratio = signal.playCount > 0 ? (signal.completionCount / signal.playCount) : 0
+        if isFavoriteArtist || (signal.completionCount >= 2 && ratio >= 0.55) {
+            return min(daysSincePlay, 21)
+        }
+        if signal.completionCount >= 1 {
+            return min(daysSincePlay * 0.25, 5)
+        }
+        return 0
     }
 
     // MARK: - Multi-Anchor Acoustic & Completion Helpers (For You v2)
@@ -855,46 +899,162 @@ nonisolated struct PersonalizedRecommendationEngine {
         return chosen
     }
 
-    private static func tempoEnergyCoherence(from anchor: MuseTrackFeature, to candidate: MuseTrackFeature) -> Double {
-        var sum = 0.0
-        var count = 0.0
-        if let aBpm = anchor.bpm, let cBpm = candidate.bpm, aBpm > 30, cBpm > 30 {
-            let ratio = abs(aBpm - cBpm) / max(aBpm, cBpm)
-            sum += max(0, 1.0 - ratio / 0.30)
-            count += 1
-        }
-        if let aE = anchor.energyPct, let cE = candidate.energyPct {
-            sum += max(0, 1.0 - abs(aE - cE) / 0.40)
-            count += 1
-        }
-        guard count > 0 else { return 0.5 }
-        return sum / count
+    private struct LearnedSlotAcousticProfile {
+        let targetEnergy: Double?
+        let targetBPM: Double?
+        let confidence: Double
     }
 
-    private static func circadianAcousticFit(
+    private static func tempoEnergyCoherence(from anchor: MuseTrackFeature, to candidate: MuseTrackFeature) -> Double {
+        var bpmScore: Double?
+        if let aBpm = anchor.bpm, let cBpm = candidate.bpm, aBpm > 30, cBpm > 30 {
+            let ratio = abs(aBpm - cBpm) / max(aBpm, cBpm)
+            bpmScore = max(0.30, 1.0 - max(0, ratio - 0.12) / 0.55)
+        }
+        var energyScore: Double?
+        if let aE = anchor.energyPct, let cE = candidate.energyPct {
+            energyScore = max(0, 1.0 - abs(aE - cE) / 0.45)
+        }
+        switch (bpmScore, energyScore) {
+        case let (b?, e?): return 0.30 * b + 0.70 * e
+        case let (b?, nil): return b
+        case let (nil, e?): return e
+        case (nil, nil): return 0.5
+        }
+    }
+
+    /// Learns the listener's real energy & tempo profile for `slot` from their own
+    /// session history and completed tracks instead of assuming a hardcoded circadian stereotype.
+    private static func learnSlotAcousticProfile(
+        slot: ListeningTimeSlot,
+        timeOfDayProfile: TimeOfDayAffinityProfile?,
+        behavior: [PlaybackBehaviorSummary],
+        behaviorByID: [String: PlaybackBehaviorSummary],
+        favorites: [SubsonicSong],
+        uniqueSongsByID: [String: SubsonicSong],
+        snapshot: MuseFeatureSnapshot,
+        calendar: Calendar
+    ) -> LearnedSlotAcousticProfile? {
+        var energySum = 0.0
+        var energyWeight = 0.0
+        var bpmSum = 0.0
+        var bpmWeight = 0.0
+        var sampleCount = 0
+        var usedSongIDs = Set<String>()
+
+        func absorb(_ feature: MuseTrackFeature, songID: String, weight: Double) {
+            guard weight > 0 else { return }
+            var contributed = false
+            if let e = feature.energyPct {
+                energySum += e * weight
+                energyWeight += weight
+                contributed = true
+            }
+            if let b = feature.bpm, b > 30, b < 240 {
+                bpmSum += b * weight
+                bpmWeight += weight
+                contributed = true
+            }
+            if contributed {
+                sampleCount += 1
+                usedSongIDs.insert(songID)
+            }
+        }
+
+        // 1. Highest fidelity: songs observed in this exact time slot via session logs.
+        if let profile = timeOfDayProfile, profile.slot == slot {
+            for (songID, affinity) in profile.songAffinities where affinity > 0 {
+                let feature: MuseTrackFeature? = {
+                    if let song = uniqueSongsByID[songID] {
+                        return snapshot.trustedFeature(for: song)
+                    }
+                    if let b = behaviorByID[songID] {
+                        return snapshot.trustedFeature(id: b.id, title: b.title, artist: b.artist)
+                    }
+                    return nil
+                }()
+                if let feature {
+                    absorb(feature, songID: songID, weight: affinity * 2.0)
+                }
+            }
+        }
+
+        // 2. Completed / engaged behavior items whose latest listen occurred in this slot
+        //    (also captures imported Apple Music history before 90-day session logs build up).
+        for summary in behavior where summary.hasPositiveSignal && !usedSongIDs.contains(summary.id) {
+            guard summary.completionCount >= 1 || summary.playWeight >= 1.0,
+                  let timestamp = summary.lastCompletedAt ?? summary.lastPlayedAt else {
+                continue
+            }
+            let hour = calendar.component(.hour, from: timestamp)
+            guard ListeningTimeSlot.slot(forHour: hour) == slot else { continue }
+            let feature: MuseTrackFeature? = {
+                if let song = uniqueSongsByID[summary.id] {
+                    return snapshot.trustedFeature(for: song)
+                }
+                return snapshot.trustedFeature(id: summary.id, title: summary.title, artist: summary.artist)
+            }()
+            if let feature {
+                let w = min(summary.completionWeight + 0.5 * summary.playWeight, 4.0)
+                absorb(feature, songID: summary.id, weight: w)
+            }
+        }
+
+        // 3. Fallback when song-level slot data is still sparse: infer from artists preferred in this slot.
+        if sampleCount < 2, let profile = timeOfDayProfile, profile.slot == slot, !profile.artistAffinities.isEmpty {
+            for summary in behavior where summary.hasPositiveSignal && !usedSongIDs.contains(summary.id) {
+                guard let aff = artistAffinity(for: summary.artist, in: profile), aff >= 0.40 else { continue }
+                let feature: MuseTrackFeature? = {
+                    if let song = uniqueSongsByID[summary.id] {
+                        return snapshot.trustedFeature(for: song)
+                    }
+                    return snapshot.trustedFeature(id: summary.id, title: summary.title, artist: summary.artist)
+                }()
+                if let feature {
+                    absorb(feature, songID: summary.id, weight: aff * 1.2)
+                }
+            }
+            if sampleCount < 2 {
+                for fav in favorites where !usedSongIDs.contains(fav.id) {
+                    guard let aff = artistAffinity(for: fav.artist, in: profile), aff >= 0.40,
+                          let feature = snapshot.trustedFeature(for: fav) else { continue }
+                    absorb(feature, songID: fav.id, weight: aff * 1.2)
+                }
+            }
+        }
+
+        guard sampleCount >= 2 else { return nil }
+        let targetEnergy = energyWeight > 0 ? energySum / energyWeight : nil
+        let targetBPM = bpmWeight > 0 ? bpmSum / bpmWeight : nil
+        let confidence = min(1.0, max(energyWeight, bpmWeight) / 6.0)
+        return LearnedSlotAcousticProfile(
+            targetEnergy: targetEnergy,
+            targetBPM: targetBPM,
+            confidence: confidence
+        )
+    }
+
+    private static func slotAcousticFit(
         feature: MuseTrackFeature,
-        slot: ListeningTimeSlot
+        profile: LearnedSlotAcousticProfile?
     ) -> Double? {
-        let targetEnergy: Double
-        let targetBPM: Double
-        switch slot {
-        case .lateNight: (targetEnergy, targetBPM) = (0.28, 88)
-        case .morning:   (targetEnergy, targetBPM) = (0.52, 108)
-        case .afternoon: (targetEnergy, targetBPM) = (0.62, 116)
-        case .evening:   (targetEnergy, targetBPM) = (0.45, 100)
+        guard let profile else { return nil }
+        var energyFit: Double?
+        if let energyPct = feature.energyPct, let targetEnergy = profile.targetEnergy {
+            energyFit = max(0, 1.0 - abs(energyPct - targetEnergy) / 0.55)
         }
-        var sum = 0.0
-        var count = 0.0
-        if let energyPct = feature.energyPct {
-            sum += max(0, 1.0 - abs(energyPct - targetEnergy) / 0.55)
-            count += 1
+        var bpmFit: Double?
+        if let bpm = feature.bpm, bpm > 30, bpm < 240, let targetBPM = profile.targetBPM {
+            bpmFit = max(0, 1.0 - abs(bpm - targetBPM) / 65.0)
         }
-        if let bpm = feature.bpm, bpm > 30, bpm < 240 {
-            sum += max(0, 1.0 - abs(bpm - targetBPM) / 50.0)
-            count += 1
+        let rawFit: Double
+        switch (energyFit, bpmFit) {
+        case let (e?, b?): rawFit = 0.65 * e + 0.35 * b
+        case let (e?, nil): rawFit = e
+        case let (nil, b?): rawFit = b
+        case (nil, nil): return nil
         }
-        guard count > 0 else { return nil }
-        return sum / count
+        return 0.5 + (rawFit - 0.5) * profile.confidence
     }
 
     private static func forYouReason(
@@ -992,7 +1152,20 @@ nonisolated struct PersonalizedRecommendationEngine {
 nonisolated struct ScoredSong {
     let song: SubsonicSong
     let score: Double
+    let preferenceScore: Double
     let reason: RecommendationReason
+
+    init(
+        song: SubsonicSong,
+        score: Double,
+        preferenceScore: Double? = nil,
+        reason: RecommendationReason
+    ) {
+        self.song = song
+        self.score = score
+        self.preferenceScore = preferenceScore ?? score
+        self.reason = reason
+    }
 }
 
 private nonisolated struct ArtistSignal {

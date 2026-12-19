@@ -545,20 +545,27 @@ final class MuseFeatureStore {
                 return false
             }
         }
-        guard let baseURL = AnalyticsReporter.resolvedBaseURL(
+        let candidates = NASRouteManager.shared.companionCandidates(
             settings: settings,
-            activeServerURL: activeServerURL
-        ) else {
+            activeNavidromeURL: activeServerURL
+        )
+        guard !candidates.isEmpty else {
             if force {
-                lastErrorMessage = "未找到可用的 NAS 分析服务地址，请先在隐藏上报页确认连接。"
+                lastErrorMessage = "未找到可用的 NAS 伴侣服务地址，请先在「账号与连接通道」确认连接。"
             }
             return false
         }
-        return await sync(
-            baseURL: baseURL,
-            token: settings.analyticsToken,
-            account: account
-        )
+        for candidate in candidates {
+            let ok = await sync(
+                baseURL: candidate.url,
+                token: settings.analyticsToken,
+                account: account
+            )
+            if ok {
+                return true
+            }
+        }
+        return false
     }
 
     @discardableResult

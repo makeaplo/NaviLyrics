@@ -112,19 +112,16 @@ final class AnalyticsReporter {
         }
     }
 
-    /// Resolves the NAS analytics base URL: prefers explicit `settings.analyticsEndpointURL`,
-    /// otherwise automatically derives `http://<host>:8787` from the active Navidrome server.
+    /// Resolves the highest-priority NAS companion base URL via `NASRouteManager`
+    /// (supports unified LAN ↔ Remote dual-route resolution).
     static func resolvedBaseURL(
         settings: AppSettings,
         activeServerURL: String? = nil
     ) -> URL? {
-        if let explicit = normalizedBaseURL(from: settings.analyticsEndpointURL) {
-            return explicit
-        }
-        let fallbackServer = (activeServerURL?.isEmpty == false ? activeServerURL : nil)
-            ?? settings.serverURL
-        let derived = suggestedEndpoint(from: fallbackServer)
-        return normalizedBaseURL(from: derived)
+        NASRouteManager.shared.primaryCompanionURL(
+            settings: settings,
+            activeNavidromeURL: activeServerURL
+        )
     }
 
     /// Silent background/lifecycle/error auto-upload (throttled unless `force` is true).
@@ -143,13 +140,14 @@ final class AnalyticsReporter {
         }
         if isDemoMode,
            !force,
-           settings.analyticsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+           settings.analyticsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           settings.localAnalyticsEndpointURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return .skipped("演示模式跳过自动上报")
         }
-        guard let baseURL = Self.resolvedBaseURL(
+        guard !NASRouteManager.shared.companionCandidates(
             settings: settings,
-            activeServerURL: activeServerURL
-        ) else {
+            activeNavidromeURL: activeServerURL
+        ).isEmpty else {
             let msg = "尚未配置有效的 NAS 上报地址"
             if force { lastErrorMessage = msg }
             return .failed(msg)
@@ -195,26 +193,17 @@ final class AnalyticsReporter {
         isUploading = true
         defer { isUploading = false }
 
-        let ingestURL = baseURL
-            .appendingPathComponent("api")
-            .appendingPathComponent("v1")
-            .appendingPathComponent("ingest")
-        var request = URLRequest(url: ingestURL)
-        request.httpMethod = "POST"
-        request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
-        let trimmedToken = settings.analyticsToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedToken.isEmpty {
-            request.setValue("Bearer \(trimmedToken)", forHTTPHeaderField: "Authorization")
-        }
-
         do {
-            request.httpBody = try AnalyticsEventStore.makeEncoder().encode(batch)
-            let (data, response) = try await transport.data(for: request)
-            guard let http = response as? HTTPURLResponse else {
-                let msg = "无效响应"
-                lastErrorMessage = msg
-                return .failed(msg)
-            }
+            let bodyData = try AnalyticsEventStore.makeEncoder().encode(batch)
+            let (data, http, _) = try await NASRouteManager.shared.executeCompanionRequest(
+                path: "api/v1/ingest",
+                method: "POST",
+                headers: ["Content-Type": "application/json; charset=utf-8"],
+                body: bodyData,
+                settings: settings,
+                activeNavidromeURL: activeServerURL,
+                transport: transport
+            )
             guard (200...299).contains(http.statusCode) else {
                 let msg = http.statusCode == 401
                     ? "上报令牌（Token）校验失败（HTTP 401）"

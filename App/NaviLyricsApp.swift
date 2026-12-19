@@ -163,6 +163,7 @@ struct NaviLyricsApp: App {
             return selection.songs.map { currentClient.makeNowPlayingSong(from: $0) }
         }
         NetworkPathMonitor.shared.onNetworkRouteChanged = { [weak session, weak player, weak settings, weak scrobbleSync, weak analyticsReporter] in
+            NASRouteManager.shared.invalidateCachedCompanionRoute()
             guard let session,
                   session.status == .connected,
                   let settings else { return }
