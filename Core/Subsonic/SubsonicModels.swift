@@ -23,6 +23,66 @@ nonisolated struct SubsonicArtist: Identifiable, Hashable, Sendable {
     let albumCount: Int
 }
 
+nonisolated struct SubsonicArtistInfo: Sendable, Equatable {
+    let biography: String?
+    let smallImageURL: URL?
+    let mediumImageURL: URL?
+    let largeImageURL: URL?
+
+    static let empty = SubsonicArtistInfo(
+        biography: nil,
+        smallImageURL: nil,
+        mediumImageURL: nil,
+        largeImageURL: nil
+    )
+
+    /// Returns the highest-resolution genuine artist portrait URL from Navidrome,
+    /// filtering out blank Last.fm default star placeholders so the UI can cleanly
+    /// fall back to an atmospheric album-art hero when no portrait is available.
+    var preferredPortraitURL: URL? {
+        for candidate in [largeImageURL, mediumImageURL, smallImageURL] {
+            if let url = candidate, Self.isUsablePortraitURL(url) {
+                return url
+            }
+        }
+        return nil
+    }
+
+    static func isUsablePortraitURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host, !host.isEmpty else {
+            return false
+        }
+        let lower = url.absoluteString.lowercased()
+        // Known Last.fm default placeholder star image hash
+        if lower.contains("2a96cbd8b46e442fc41c2b86b821562f") {
+            return false
+        }
+        return true
+    }
+
+    static func cleanedBiography(_ raw: String?) -> String? {
+        guard var text = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else {
+            return nil
+        }
+        // Strip Last.fm trailing HTML attribution link ("<a href=...>...</a>") and tags
+        text = text.replacingOccurrences(
+            of: #"<a\b[^>]*>.*?</a>"#,
+            with: "",
+            options: [.regularExpression, .caseInsensitive]
+        )
+        text = text.replacingOccurrences(
+            of: #"<[^>]+>"#,
+            with: "",
+            options: .regularExpression
+        )
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+}
+
 nonisolated struct SubsonicSong: Identifiable, Hashable, Sendable, Codable {
     let id: String
     let title: String
@@ -178,6 +238,7 @@ nonisolated struct SubsonicResponse: Decodable, Sendable {
     let album: AlbumDetail?
     let artists: Artists?
     let artist: ArtistDetail?
+    let artistInfo2: ArtistInfo2?
     let playlists: Playlists?
     let playlist: PlaylistDetail?
     let searchResult3: SearchResult3?
@@ -217,6 +278,13 @@ nonisolated struct AlbumDetail: Decodable, Sendable {
 
 nonisolated struct ArtistDetail: Decodable, Sendable {
     let album: [AlbumEntry]?
+}
+
+nonisolated struct ArtistInfo2: Decodable, Sendable {
+    let biography: String?
+    let smallImageUrl: String?
+    let mediumImageUrl: String?
+    let largeImageUrl: String?
 }
 
 nonisolated struct Artists: Decodable, Sendable {

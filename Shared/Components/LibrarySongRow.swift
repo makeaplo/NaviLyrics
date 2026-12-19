@@ -66,7 +66,8 @@ struct LibrarySongRow: View {
                     leadingContent
                     VStack(alignment: .leading, spacing: 3) {
                         Text(song.title)
-                            .foregroundStyle(.primary)
+                            .fontWeight(leadingSymbol != nil ? .semibold : .regular)
+                            .foregroundStyle(leadingSymbol != nil ? AnyShapeStyle(.tint) : AnyShapeStyle(.primary))
                             .lineLimit(2)
                         if showsMetadata, !resolvedMetadata.isEmpty {
                             Text(resolvedMetadata)

@@ -274,7 +274,7 @@ struct PlayerCoverFocusView: View {
                         HStack(spacing: 8) {
                             ProgressView()
                                 .controlSize(.mini)
-                            Text("DeepSeek 正在提取风格标签与赏析…")
+                            Text("正在生成歌曲标签与赏析…")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
@@ -284,7 +284,7 @@ struct PlayerCoverFocusView: View {
                             Image(systemName: "sparkles")
                                 .font(.caption)
                                 .foregroundStyle(NaviTheme.accent(for: colorScheme))
-                            Text(settings.aiConfiguration != nil ? "查看 DeepSeek AI 歌曲赏析" : "前往个人中心配置 DeepSeek 以解锁 AI 标签与赏析")
+                            Text(settings.aiConfiguration != nil ? "查看 AI 歌曲赏析" : "前往个人中心开启 AI 助手即可查看赏析")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)

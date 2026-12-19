@@ -42,6 +42,17 @@ struct NaviLyricsApp: App {
             let pausePrefetch = settings?.pauseFLACPrefetchOnCellular ?? true
             return (isCellular, quality, pausePrefetch)
         }
+        player.isRemoteRouteProvider = { [weak session] in
+            session?.isUsingRemoteRoute ?? false
+        }
+        player.onTransientNetworkFailure = { [weak session, weak settings] in
+            guard let session,
+                  session.status == .connected,
+                  !session.isDemoMode,
+                  let settings else { return nil }
+            _ = await session.preferFastestServerIfConfigured(using: settings)
+            return session.client
+        }
         player.crossfadePolicyProvider = { [weak settings] in
             (
                 settings?.crossfadeOption ?? .off,
@@ -128,17 +139,24 @@ struct NaviLyricsApp: App {
                 songs = (try? await catalog.songs(for: session.albums, using: client)) ?? []
             }
             guard !Task.isCancelled, session.activeLibraryIdentifier == account else { return [] }
+            let steerMode = player?.heartbeatSteerMode ?? .flow
             let selection = await RadioPlanner.chooseWithMetadata(
                 from: songs.isEmpty ? starred : songs, seed: seed, recent: recent, avoiding: excludedIDs,
-                behavior: behavior, favorites: starred, settings: settings, session: session, limit: 12
+                behavior: behavior, favorites: starred, settings: settings, session: session,
+                limit: 12, steerMode: steerMode
             )
             guard !Task.isCancelled, session.activeLibraryIdentifier == account,
                   let currentClient = session.client else { return [] }
             player?.activeRecommendationEngine = selection.engine
+            player?.updateHeartbeatSelectionMetadata(
+                reasonsBySongID: selection.reasonsBySongID,
+                averageBPM: selection.averageBPM
+            )
             if !session.isDemoMode {
                 AnalyticsEventStore.shared.trackUI(
                     "heartbeat_mode_replenish", screen: "player",
-                    properties: ["engine": selection.engine, "count": "\(selection.songs.count)",
+                    properties: ["engine": selection.engine, "steer": steerMode.rawValue,
+                                 "count": "\(selection.songs.count)",
                                  "seedSongID": seed.id, "candidateCount": "\(songs.isEmpty ? starred.count : songs.count)"]
                 )
             }
@@ -154,6 +172,8 @@ struct NaviLyricsApp: App {
                 if let client = session.client {
                     if switched {
                         player?.refreshQueueURLs(using: client)
+                    } else {
+                        player?.refreshTransitionPreload()
                     }
                     if let scrobbleSync {
                         await scrobbleSync.flushPending(
@@ -205,6 +225,8 @@ struct NaviLyricsApp: App {
                 .preferredColorScheme(settings.appearancePreference.preferredColorScheme)
                 .onChange(of: settings.crossfadeOption) { _, _ in player.refreshTransitionPreload() }
                 .onChange(of: settings.skipCrossfadeForSameAlbum) { _, _ in player.refreshTransitionPreload() }
+                .onChange(of: settings.cellularStreamingQuality) { _, _ in player.refreshTransitionPreload() }
+                .onChange(of: settings.pauseFLACPrefetchOnCellular) { _, _ in player.refreshTransitionPreload() }
                 .onChange(of: settings.aiRadioAnalysis) { _, _ in RadioTagStore.shared.cancel() }
                 .onChange(of: settings.aiConfiguration) { _, _ in RadioTagStore.shared.cancel() }
                 .onChange(of: session.activeLibraryIdentifier) { _, _ in

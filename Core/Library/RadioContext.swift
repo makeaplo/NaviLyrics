@@ -1,5 +1,43 @@
 import Foundation
 
+/// Zero-latency local acoustic steering presets for Heartbeat Mode (M4).
+/// Adjusts AudioMuse vector + tempo/energy + novelty weighting without any network round-trip.
+nonisolated enum HeartbeatSteerMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case flow
+    case chill
+    case energy
+    case fresh
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .flow: "顺着当前"
+        case .chill: "深夜舒缓"
+        case .energy: "能量律动"
+        case .fresh: "多点新面孔"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .flow: "顺着这首听"
+        case .chill: "轻柔慢节奏"
+        case .energy: "轻快有律动"
+        case .fresh: "换点新鲜感"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .flow: "sparkles"
+        case .chill: "moon.stars.fill"
+        case .energy: "bolt.fill"
+        case .fresh: "safari.fill"
+        }
+    }
+}
+
 /// A snapshot per request. The ranker never touches the network or mutates the queue.
 nonisolated struct RadioContext: Sendable {
     let seed: NowPlayingSong?
@@ -7,19 +45,190 @@ nonisolated struct RadioContext: Sendable {
     let avoidIDs: Set<String>
     let tags: [String: RadioTag]
     let museSnapshot: MuseFeatureSnapshot?
+    let steerMode: HeartbeatSteerMode
     let salt: UInt64
     static let version = "local-v2"
     static let acousticVersion = "local-v3"
 
     init(seed: NowPlayingSong?, recent: [NowPlayingSong], avoidIDs: Set<String>,
          tags: [String: RadioTag] = [:], museSnapshot: MuseFeatureSnapshot? = nil,
+         steerMode: HeartbeatSteerMode = .flow,
          salt: UInt64 = .random(in: .min ... .max)) {
         self.seed = seed
         self.recent = Array(recent.suffix(5))
         self.avoidIDs = avoidIDs
         self.tags = tags
         self.museSnapshot = museSnapshot
+        self.steerMode = steerMode
         self.salt = salt
+    }
+
+    /// Evaluates how well a track fits the `深夜舒缓` steering preset (0...1).
+    static func chillFit(bpm: Double?, energyPct: Double?, moods: [String]?) -> Double? {
+        var sum = 0.0
+        var weight = 0.0
+        if let bpm, (30...260).contains(bpm) {
+            let s: Double
+            if bpm <= 92 {
+                s = 1.0
+            } else if bpm <= 130 {
+                s = max(0.1, 1.0 - (bpm - 92.0) / 42.0)
+            } else {
+                s = 0.05
+            }
+            sum += s * 1.1
+            weight += 1.1
+        }
+        if let energyPct {
+            let clamped = min(max(energyPct, 0), 1)
+            let s = clamped <= 0.36 ? 1.0 : max(0.05, 1.0 - (clamped - 0.36) / 0.64)
+            sum += s * 1.3
+            weight += 1.3
+        }
+        if let moods, !moods.isEmpty {
+            let lowered = moods.map { $0.lowercased() }
+            let calmTerms = ["calm", "relax", "sad", "acoustic", "ambient", "chill", "mellow", "soft", "melancholic", "ballad", "quiet"]
+            let loudTerms = ["aggressive", "party", "energetic", "dance", "metal", "electronic"]
+            if lowered.contains(where: { m in calmTerms.contains(where: { m.contains($0) }) }) {
+                sum += 0.55
+                weight += 0.55
+            } else if lowered.contains(where: { m in loudTerms.contains(where: { m.contains($0) }) }) {
+                weight += 0.55
+            }
+        }
+        guard weight > 0 else { return nil }
+        return min(max(sum / weight, 0), 1)
+    }
+
+    /// Evaluates how well a track fits the `能量律动` steering preset (0...1).
+    static func energyFit(bpm: Double?, energyPct: Double?, moods: [String]?) -> Double? {
+        var sum = 0.0
+        var weight = 0.0
+        if let bpm, (30...260).contains(bpm) {
+            let s: Double
+            if bpm >= 118 {
+                s = 1.0
+            } else if bpm >= 84 {
+                s = 0.25 + 0.75 * ((bpm - 84.0) / 34.0)
+            } else {
+                s = 0.1
+            }
+            sum += s * 1.1
+            weight += 1.1
+        }
+        if let energyPct {
+            let clamped = min(max(energyPct, 0), 1)
+            let s = clamped >= 0.65 ? 1.0 : max(0.08, clamped / 0.65)
+            sum += s * 1.3
+            weight += 1.3
+        }
+        if let moods, !moods.isEmpty {
+            let lowered = moods.map { $0.lowercased() }
+            let hypeTerms = ["energetic", "happy", "party", "dance", "upbeat", "aggressive", "electronic", "rock", "groovy", "funk"]
+            let slowTerms = ["sad", "calm", "ambient", "sleep", "melancholic"]
+            if lowered.contains(where: { m in hypeTerms.contains(where: { m.contains($0) }) }) {
+                sum += 0.55
+                weight += 0.55
+            } else if lowered.contains(where: { m in slowTerms.contains(where: { m.contains($0) }) }) {
+                weight += 0.55
+            }
+        }
+        guard weight > 0 else { return nil }
+        return min(max(sum / weight, 0), 1)
+    }
+
+    static func steerBonus(
+        mode: HeartbeatSteerMode,
+        feature: MuseTrackFeature?,
+        songBPM: Int?,
+        summary: PlaybackBehaviorSummary?,
+        isFavorite: Bool,
+        now: Date
+    ) -> Double {
+        let effectiveBPM = feature?.bpm ?? songBPM.map(Double.init)
+        switch mode {
+        case .flow:
+            return 0
+        case .chill:
+            guard let fit = chillFit(bpm: effectiveBPM, energyPct: feature?.energyPct, moods: feature?.mood) else {
+                return 0
+            }
+            return (fit - 0.45) * 62.0
+        case .energy:
+            guard let fit = energyFit(bpm: effectiveBPM, energyPct: feature?.energyPct, moods: feature?.mood) else {
+                return 0
+            }
+            return (fit - 0.45) * 62.0
+        case .fresh:
+            let plays = summary?.playCount ?? 0
+            if plays == 0 && !isFavorite {
+                return 38.0
+            }
+            if plays <= 1 && !isFavorite {
+                return 20.0
+            }
+            if let lastPlayed = summary?.lastPlayedAt,
+               now.timeIntervalSince(lastPlayed) >= 30 * 86_400 {
+                return 22.0
+            }
+            if plays >= 5 {
+                return -16.0
+            }
+            return 0
+        }
+    }
+
+    /// Generates a concise, natural listener-friendly reason tag for an upcoming Heartbeat track.
+    static func acousticReasonBadge(
+        for song: SubsonicSong,
+        feature: MuseTrackFeature?,
+        similarity: Double?,
+        steerMode: HeartbeatSteerMode,
+        summary: PlaybackBehaviorSummary?,
+        isFavorite: Bool,
+        fallbackReason: RecommendationReason,
+        now: Date
+    ) -> String {
+        let bpmInt = (feature?.bpm ?? song.bpm.map(Double.init)).flatMap {
+            (30...260).contains($0) ? Int($0.rounded()) : nil
+        }
+        let plays = summary?.playCount ?? 0
+
+        switch steerMode {
+        case .chill:
+            if let bpmInt, bpmInt <= 96 {
+                return "轻柔舒缓"
+            }
+            if let e = feature?.energyPct, e <= 0.42 {
+                return "深夜放松"
+            }
+            return "柔和过渡"
+        case .energy:
+            if let bpmInt, bpmInt >= 112 {
+                return "轻快有律动"
+            }
+            if let e = feature?.energyPct, e >= 0.60 {
+                return "节奏感强"
+            }
+            return "律动衔接"
+        case .fresh:
+            if plays == 0 && !isFavorite {
+                return "还没听过"
+            }
+            if let lastPlayed = summary?.lastPlayedAt,
+               now.timeIntervalSince(lastPlayed) >= 21 * 86_400 {
+                return "很久没听"
+            }
+            return "少听精选"
+        case .flow:
+            if let sim = similarity, sim >= 0.50 {
+                return "听感很接近"
+            }
+            if bpmInt != nil {
+                return "节奏合拍"
+            }
+            return fallbackReason.shortTag
+        }
     }
 
     var effectiveVersion: String {
@@ -220,14 +429,26 @@ nonisolated struct RadioContext: Sendable {
                 }
                 let artistKey = Self.primaryArtistKey(song.artist)
                 if !artistKey.isEmpty, counts[artistKey, default: 0] >= 2 { score -= 200 }
+                score += Self.steerBonus(
+                    mode: steerMode,
+                    feature: nil,
+                    songBPM: song.bpm,
+                    summary: behavior[song.id],
+                    isFavorite: favoriteIDs.contains(song.id),
+                    now: now
+                )
                 let isKnown = favoriteIDs.contains(song.id) || behavior[song.id]?.hasPositiveSignal == true
-                switch result.count % 5 {
-                case 0: if isKnown { score += 24 }
-                case 2: if !isKnown { score += 100 }
-                case 4:
-                    if let lastPlay = behavior[song.id]?.lastPlayedAt,
-                       now.timeIntervalSince(lastPlay) > 21 * 86_400 { score += 55 }
-                default: break
+                if steerMode == .fresh {
+                    if !isKnown { score += 52 }
+                } else {
+                    switch result.count % 5 {
+                    case 0: if isKnown { score += 24 }
+                    case 2: if !isKnown { score += 100 }
+                    case 4:
+                        if let lastPlay = behavior[song.id]?.lastPlayedAt,
+                           now.timeIntervalSince(lastPlay) > 21 * 86_400 { score += 55 }
+                    default: break
+                    }
                 }
                 if score > bestScore { best = i; bestScore = score }
             }
@@ -275,6 +496,32 @@ nonisolated struct RadioContext: Sendable {
                 if let item = freshByID[id], poolIDs.insert(id).inserted {
                     pool.append(item)
                 }
+            }
+        }
+
+        // Whole-library acoustic steering recall so Chill / Energy / Fresh can surface
+        // strong matches from the entire NAS catalog, not just the top-180 preference slice.
+        if steerMode != .flow {
+            let extraScored: [(item: ScoredSong, boost: Double)] = fresh.compactMap { item in
+                guard !poolIDs.contains(item.song.id) else { return nil }
+                let f = muse.trustedFeature(for: item.song)
+                let boost = Self.steerBonus(
+                    mode: steerMode,
+                    feature: f,
+                    songBPM: item.song.bpm,
+                    summary: behavior[item.song.id],
+                    isFavorite: favoriteIDs.contains(item.song.id),
+                    now: now
+                )
+                guard boost > 8 else { return nil }
+                return (item, boost)
+            }
+            .sorted { lhs, rhs in
+                if lhs.boost != rhs.boost { return lhs.boost > rhs.boost }
+                return lhs.item.song.id < rhs.item.song.id
+            }
+            for entry in extraScored.prefix(80) where poolIDs.insert(entry.item.song.id).inserted {
+                pool.append(entry.item)
             }
         }
 
@@ -435,6 +682,15 @@ nonisolated struct RadioContext: Sendable {
                     timeOfDay: todByID[song.id] ?? 0.5
                 ) + tieBreaker(for: song.id)
 
+                score += Self.steerBonus(
+                    mode: steerMode,
+                    feature: cf,
+                    songBPM: song.bpm,
+                    summary: behavior[song.id],
+                    isFavorite: favoriteIDs.contains(song.id),
+                    now: now
+                )
+
                 if !bridgeArtist.isEmpty, Self.artistsOverlap(bridgeArtist, song.artist) {
                     score -= 45
                 }
@@ -444,15 +700,19 @@ nonisolated struct RadioContext: Sendable {
                 }
 
                 let isKnown = favoriteIDs.contains(song.id) || behavior[song.id]?.hasPositiveSignal == true
-                switch result.count % 5 {
-                case 0:
-                    // When starting fresh without a bridge seed, lead with a familiar track.
-                    if isKnown && (result.count > 0 || seed == nil) { score += 12 }
-                case 2: if !isKnown { score += 28 }
-                case 4:
-                    if let lastPlay = behavior[song.id]?.lastPlayedAt,
-                       now.timeIntervalSince(lastPlay) > 21 * 86_400 { score += 18 }
-                default: break
+                if steerMode == .fresh {
+                    if !isKnown { score += 24 }
+                } else {
+                    switch result.count % 5 {
+                    case 0:
+                        // When starting fresh without a bridge seed, lead with a familiar track.
+                        if isKnown && (result.count > 0 || seed == nil) { score += 12 }
+                    case 2: if !isKnown { score += 28 }
+                    case 4:
+                        if let lastPlay = behavior[song.id]?.lastPlayedAt,
+                           now.timeIntervalSince(lastPlay) > 21 * 86_400 { score += 18 }
+                    default: break
+                    }
                 }
 
                 if score > bestScore { best = i; bestScore = score }

@@ -79,7 +79,7 @@ struct SettingsView: View {
                     // Compact 3-metric personal music summary strip
                     HStack(spacing: 0) {
                         personalStatCell(
-                            value: "\(history.items.count)",
+                            value: "\(uniqueListenedTrackCount)",
                             label: "听过曲目"
                         )
                         Divider().frame(height: 24)
@@ -143,7 +143,7 @@ struct SettingsView: View {
                                     .foregroundStyle(.white)
                             }
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("DeepSeek 四层自动 AI 与记录")
+                                Text("AI 赏析与意境翻译")
                                     .font(.body)
                                     .foregroundStyle(.primary)
                                 Text(aiSummary)
@@ -210,7 +210,7 @@ struct SettingsView: View {
                         PersonalDataVaultSettingsView()
                     } label: {
                         SettingsCategoryRow(
-                            title: "数据安全与 NAS 云备份",
+                            title: "我的数据备份",
                             subtitle: vaultBackupSummary,
                             systemImage: "externaldrive.badge.checkmark",
                             iconColor: .teal
@@ -221,7 +221,7 @@ struct SettingsView: View {
                         StorageDiagnosticsSettingsView()
                     } label: {
                         SettingsCategoryRow(
-                            title: "存储、隐私与诊断",
+                            title: "存储与诊断",
                             subtitle: storageSummary,
                             systemImage: "internaldrive",
                             iconColor: .gray
@@ -363,6 +363,19 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private var uniqueListenedTrackCount: Int {
+        Self.uniqueListenedTrackCount(history: history, behavior: behavior)
+    }
+
+    static func uniqueListenedTrackCount(
+        history: ListeningHistoryStore,
+        behavior: PlaybackBehaviorStore
+    ) -> Int {
+        let historyIDs = Set(history.items.map(\.id))
+        let behaviorIDs = Set(behavior.items.filter(\.hasPositiveSignal).map(\.id))
+        return historyIDs.union(behaviorIDs).count
+    }
+
     private var userInitial: String {
         if session.isDemoMode { return "演" }
         let trimmed = settings.username.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -384,7 +397,7 @@ struct SettingsView: View {
 
     private var recommendationSummary: String {
         let snoozedCount = behavior.activeSnoozedEntries().count
-        let acoustic = settings.museAcousticRadioEnabled ? "声学心动已开" : "基础推荐"
+        let acoustic = settings.museAcousticRadioEnabled ? "智能推荐已开" : "基础推荐"
         if snoozedCount > 0 {
             return "\(acoustic) · 已屏蔽 \(snoozedCount) 首"
         }
@@ -392,7 +405,7 @@ struct SettingsView: View {
     }
 
     private var playbackSummary: String {
-        let quality = "Wi-Fi 无损 · \(settings.cellularStreamingQuality.shortSummary)"
+        let quality = "家里无损 · \(settings.cellularStreamingQuality.shortSummary)"
         if settings.crossfadeOption != .off {
             return "\(quality) · \(settings.crossfadeOption.shortSummary)"
         }
@@ -413,23 +426,23 @@ struct SettingsView: View {
             return "正在准备一键 AI 补全…"
         }
         guard settings.aiEnabled else { return "已关闭" }
-        guard settings.aiConfiguration != nil else { return "待填入 API Key" }
+        guard settings.aiConfiguration != nil else { return "待配置 AI 服务" }
         let total = cachedAIInsightsCount + cachedTranslationsCount
         if total > 0 {
-            return "\(settings.aiModel) · 已沉淀 \(cachedAIInsightsCount) 条赏析 · \(cachedTranslationsCount) 首译文"
+            return "已保存 \(cachedAIInsightsCount) 条赏析 · \(cachedTranslationsCount) 首译文"
         }
-        return "\(settings.aiModel) · 四层自动补全就绪"
+        return "自动赏析与意境翻译已就绪"
     }
 
     private var storageSummary: String {
-        let audioPart = flacCacheBytes > 0 ? "音频 \(Self.formatBytes(flacCacheBytes)) · " : ""
-        return "\(audioPart)歌词 \(cachedLyricsCount) 首 · 诊断与上报"
+        let audioPart = flacCacheBytes > 0 ? "音频缓存 \(Self.formatBytes(flacCacheBytes)) · " : ""
+        return "\(audioPart)歌词 \(cachedLyricsCount) 首"
     }
 
     private var vaultBackupSummary: String {
         let vault = PersonalDataVaultStore.shared
         if vault.isSyncing {
-            return "正在同步个人档案到 NAS…"
+            return "正在备份到家里 NAS…"
         }
         if vault.isRestoring {
             return "正在从 NAS 恢复个人数据…"
@@ -437,17 +450,17 @@ struct SettingsView: View {
         if let manifest = vault.remoteManifest, manifest.hasRemoteBackup, let counts = manifest.counts {
             let localTotal = cachedAIInsightsCount + cachedTranslationsCount
             if !settings.vaultAutoBackupEnabled && localTotal == 0 && counts.aiArchiveTotal > 0 {
-                return "发现 NAS 备份（\(counts.aiArchiveTotal) 条 AI 档案）· 点此一键恢复"
+                return "发现云端备份（\(counts.aiArchiveTotal) 条赏析与译文）· 点此恢复"
             }
             if settings.vaultAutoBackupEnabled {
-                return "自动同步已开 · NAS 已存 \(counts.aiArchiveTotal) 条 AI 档案"
+                return "自动备份已开 · 已存 \(counts.aiArchiveTotal) 条赏析与译文"
             }
-            return "NAS 已备份 \(counts.aiArchiveTotal) 条 AI 档案 · 手动模式"
+            return "NAS 已存 \(counts.aiArchiveTotal) 条赏析与译文"
         }
         if settings.vaultAutoBackupEnabled {
-            return "自动双向同步已开启 · 保护 AI 档案与听歌记录"
+            return "自动备份已开启 · 换机重装不丢失"
         }
-        return "将 AI 档案、自定义歌词与听歌记录备份到 NAS"
+        return "将 AI 赏析、歌词与听歌记录备份到家里 NAS"
     }
 
     private func handleVersionTap() {
@@ -607,7 +620,7 @@ private struct RecommendationSettingsView: View {
         let snoozedEntries = behavior.activeSnoozedEntries()
         return Form {
             Section {
-                Toggle("开启声学心动推荐", isOn: $settings.museAcousticRadioEnabled)
+                Toggle("开启智能听感推荐", isOn: $settings.museAcousticRadioEnabled)
                     .disabled(session.isDemoMode)
 
                 if !session.isDemoMode {
@@ -615,18 +628,18 @@ private struct RecommendationSettingsView: View {
                     let activeSnapshot = museStore.activeAccount == account ? museStore.snapshot : nil
                     if let activeSnapshot {
                         if let museMatchSummary {
-                            LabeledContent("曲库匹配", value: museMatchSummary)
+                            LabeledContent("已分析曲目", value: museMatchSummary)
                         } else {
-                            LabeledContent("本地声音数据", value: "已缓存 \(activeSnapshot.trackCount) 首")
+                            LabeledContent("已分析曲目", value: "\(activeSnapshot.trackCount) 首")
                         }
                         if let syncedAt = museStore.lastSyncedAt {
                             LabeledContent(
-                                "上次同步",
+                                "上次更新",
                                 value: syncedAt.formatted(date: .abbreviated, time: .shortened)
                             )
                         }
                     } else {
-                        LabeledContent("本地声音数据", value: "尚未同步")
+                        LabeledContent("曲库分析状态", value: "尚未同步")
                     }
 
                     Button {
@@ -641,7 +654,7 @@ private struct RecommendationSettingsView: View {
                         }
                     } label: {
                         HStack {
-                            Text("立即同步 NAS 特征包")
+                            Text("更新曲库分析")
                             Spacer()
                             if museStore.isSyncing {
                                 ProgressView().controlSize(.small)
@@ -651,7 +664,7 @@ private struct RecommendationSettingsView: View {
                     .disabled(museStore.isSyncing || account.isEmpty)
 
                     if activeSnapshot != nil {
-                        Button("清除本地特征缓存", role: .destructive) {
+                        Button("清除本地分析缓存", role: .destructive) {
                             museStore.clearCache(for: account)
                         }
                         .disabled(museStore.isSyncing)
@@ -669,9 +682,9 @@ private struct RecommendationSettingsView: View {
                     }
                 }
             } header: {
-                Text("AudioMuse 声学心动与首页推荐")
+                Text("智能听感推荐")
             } footer: {
-                Text("在 Wi-Fi 下通过 NAS 离线同步 200 维声音向量、BPM 与能量数据，同时驱动「心动模式」与首页「为你推荐」跨歌手发现。听歌切歌全程本地计算，零延迟。")
+                Text("分析曲库的节奏与情绪，让心动模式和首页推荐更懂你；切歌与筛选全程在手机本地完成，切换零等待。")
             }
 
             Section {
@@ -725,7 +738,6 @@ private struct RecommendationSettingsView: View {
                 snap.matchReport(for: librarySongs)
             }.value
             museMatchSummary = "\(report.matched) / \(librarySongs.count) 首"
-                + (report.conflicts > 0 ? "（隔离 \(report.conflicts)）" : "")
         }
         .onChange(of: settings.museAcousticRadioEnabled) { _, enabled in
             guard enabled, !session.isDemoMode else { return }
@@ -875,7 +887,7 @@ private struct ConnectionSettingsView: View {
             if !session.isDemoMode {
                 Section {
                     TextField(
-                        "局域网加速地址（如 http://192.168.1.10:4533）",
+                        "家里局域网地址（如 http://192.168.1.10:4533）",
                         text: $settings.localServerURL
                     )
                     .textInputAutocapitalization(.never)
@@ -948,9 +960,9 @@ private struct ConnectionSettingsView: View {
                             .foregroundStyle(.green)
                     }
                 } header: {
-                    Text("双通道自动切换（局域网优先）")
+                    Text("在家直连加速")
                 } footer: {
-                    Text("在家连接 Wi-Fi 时优先 1.5 秒内直连局域网 NAS；出门或在蜂窝网络下自动回退至主地址（如 Tailscale）。两条通道共享同一份歌词、收藏与听歌记录。")
+                    Text("在家连 Wi-Fi 时优先直连家里服务器，出门时自动切换回主地址；两条线路共享同一份歌词、收藏与听歌记录。")
                 }
             }
 
@@ -982,7 +994,7 @@ private struct PlaybackSettingsView: View {
         @Bindable var settings = settings
         return Form {
             Section {
-                Picker("切歌羽化过渡", selection: $settings.crossfadeOption) {
+                Picker("切歌渐入渐出", selection: $settings.crossfadeOption) {
                     ForEach(CrossfadeOption.allCases) { option in
                         Text(option.title).tag(option)
                     }
@@ -992,34 +1004,38 @@ private struct PlaybackSettingsView: View {
                     Toggle("同专辑连续曲目保持无缝", isOn: $settings.skipCrossfadeForSameAlbum)
                 }
             } header: {
-                Text("音乐羽化过渡 (Crossfade)")
+                Text("切歌渐入渐出")
             } footer: {
-                Text("采用等功率正余弦曲线平滑淡出上一首并淡入下一首，切歌无音量塌陷、手动切歌附带 0.2 秒微羽化消音爆。开启「同专辑连续曲目保持无缝」可保护概念专辑原版衔接。")
+                Text("上一首渐弱时，下一首自然接进来；开启「同专辑连续曲目保持无缝」可保持专辑原版衔接。")
             }
 
             Section {
-                LabeledContent("Wi-Fi 音质", value: "无损原格式")
+                if !session.isDemoMode, session.status == .connected {
+                    LabeledContent("当前网络", value: activeRouteDescription)
+                }
 
-                Picker("蜂窝网络 (5G) 音质", selection: $settings.cellularStreamingQuality) {
+                LabeledContent("家里 Wi-Fi", value: "原声无损")
+
+                Picker("外出听歌音质", selection: $settings.cellularStreamingQuality) {
                     ForEach(CellularStreamingQuality.allCases) { quality in
                         Text(quality.title).tag(quality)
                     }
                 }
 
                 if settings.cellularStreamingQuality == .originalLossless {
-                    Toggle("5G 下暂停后台 FLAC 预下载", isOn: $settings.pauseFLACPrefetchOnCellular)
+                    Toggle("外出时优先流畅", isOn: $settings.pauseFLACPrefetchOnCellular)
                 }
             } header: {
-                Text("音质与流量策略")
+                Text("音质与外出省流")
             } footer: {
-                Text("默认 Wi-Fi 与 5G 均播放服务器原格式无损；开启「5G 下暂停后台 FLAC 预下载」可省去后台重复缓冲流量（拖动进度条时再按需处理）。若需更省流量，可将 5G 切换为 AAC/MP3 转码。")
+                Text("在家连 Wi-Fi 享原声无损；出门用流量或外部 Wi-Fi 时，会自动应用外出音质并减少后台预加载，听歌更稳定也更省流量。")
             }
 
             Section {
-                Toggle("同步听歌记录到 Navidrome (Scrobble)", isOn: $settings.scrobbleEnabled)
+                Toggle("同步听歌记录到曲库", isOn: $settings.scrobbleEnabled)
 
                 if settings.scrobbleEnabled, !session.isDemoMode {
-                    LabeledContent("待补传队列", value: "\(scrobbleSync.pendingCount) 条")
+                    LabeledContent("待同步", value: "\(scrobbleSync.pendingCount) 条")
                     if scrobbleSync.pendingCount > 0, let client = session.client {
                         Button {
                             Task {
@@ -1033,7 +1049,7 @@ private struct PlaybackSettingsView: View {
                             }
                         } label: {
                             HStack {
-                                Text("立即补传待同步记录")
+                                Text("立即同步")
                                 Spacer()
                                 if isFlushingScrobbles {
                                     ProgressView().controlSize(.small)
@@ -1046,11 +1062,20 @@ private struct PlaybackSettingsView: View {
             } header: {
                 Text("播放记录同步")
             } footer: {
-                Text("开启后会通过 OpenSubsonic scrobble 接口将有效播放同步到 Navidrome，断网时自动排队并在恢复后补传。本机推荐计分与服务端同步保持独立。")
+                Text("开启后会将你的有效听歌记录同步回音乐服务器，离线时自动暂存，联网后自动同步。")
             }
         }
         .navigationTitle("播放与音质")
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var activeRouteDescription: String {
+        if !session.isUsingRemoteRoute {
+            return "家里 Wi-Fi · 无损直连"
+        }
+        return NetworkPathMonitor.shared.isCellular
+            ? "外出 · 蜂窝网络"
+            : "外出 · 外部 Wi-Fi"
     }
 }
 
@@ -1286,7 +1311,10 @@ private struct StorageDiagnosticsSettingsView: View {
             }
 
             Section {
-                LabeledContent("已记录歌曲", value: "\(history.items.count) 首")
+                LabeledContent(
+                    "已记录歌曲",
+                    value: "\(SettingsView.uniqueListenedTrackCount(history: history, behavior: behavior)) 首"
+                )
                 Button("清除本机播放记录", role: .destructive) {
                     showHistoryClearConfirmation = true
                 }
@@ -1335,7 +1363,7 @@ private struct StorageDiagnosticsSettingsView: View {
                 Text("遇到歌词错位、进度条异常或卡加载时，可直接导出脱敏诊断报告；也可在此查看并测试自托管 NAS 数据看板连接。")
             }
         }
-        .navigationTitle("存储、隐私与诊断")
+        .navigationTitle("存储与诊断")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { refreshCounts() }
         .sheet(isPresented: $showDiagnosticReport) {
@@ -1355,7 +1383,7 @@ private struct StorageDiagnosticsSettingsView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("会释放 \(SettingsView.formatBytes(flacCacheBytes)) 本地存储，不影响曲库原文件，下次播放时按需重新缓冲。")
+            Text("会释放 \(SettingsView.formatBytes(flacCacheBytes)) 手机缓存空间，不影响曲库原文件，下次听歌时会重新加载。")
         }
         .confirmationDialog(
             "清除本机歌词缓存？",
@@ -1636,13 +1664,13 @@ struct PersonalDataVaultSettingsView: View {
                 }
                 .padding(.vertical, 6)
             } footer: {
-                Text("本机 AI 档案、翻译歌词、自定义歌词与听歌账本现已全部移出临时缓存目录，持久保存在 Application Support 并随 iPhone 整机备份；开启 NAS 云备份后可进一步防御删 App、重签或换机丢失。")
+                Text("你的 AI 赏析、翻译歌词、自定义歌词与听歌记录均已安全保存在本机持久目录中；开启 NAS 备份后，删 App 或换手机也能一键找回。")
             }
 
             // 2. Auto Sync & Actions
             Section {
                 Toggle(
-                    "自动双向同步到 NAS",
+                    "自动备份到家里 NAS",
                     isOn: Binding(
                         get: { settings.vaultAutoBackupEnabled },
                         set: { enabled in
@@ -1659,7 +1687,7 @@ struct PersonalDataVaultSettingsView: View {
                     Task { await runSync(trigger: "manual_sync") }
                 } label: {
                     HStack {
-                        Label("立即同步并备份到 NAS", systemImage: "arrow.triangle.2.circlepath.circle.fill")
+                        Label("立即备份到 NAS", systemImage: "arrow.triangle.2.circlepath.circle.fill")
                             .foregroundStyle(.teal)
                         Spacer()
                         if vault.isSyncing {
@@ -1673,7 +1701,7 @@ struct PersonalDataVaultSettingsView: View {
                     showRestoreConfirmation = true
                 } label: {
                     HStack {
-                        Label("从 NAS 恢复全部个人数据", systemImage: "icloud.and.arrow.down")
+                        Label("从 NAS 恢复个人数据", systemImage: "icloud.and.arrow.down")
                             .foregroundStyle(NaviTheme.accent(for: colorScheme))
                         Spacer()
                         if vault.isRestoring {
@@ -1683,26 +1711,26 @@ struct PersonalDataVaultSettingsView: View {
                 }
                 .disabled(!canReachEndpoint || vault.isSyncing || vault.isRestoring)
             } header: {
-                Text("同步与灾备恢复")
+                Text("自动备份与恢复")
             } footer: {
-                Text("采用防误清空双向并集合并：即使在全新重装的空手机上同步，也绝不会覆盖清空 NAS 已有档案，而是自动将云端档案拉回本机；NAS 每次更新前还会自动保留最近 10 份历史快照。")
+                Text("把你的歌词、AI 赏析、翻译和听歌记录自动存一份到家里 NAS。即使重装后的空手机同步，也不会误清空已有档案，而是自动帮你找回。")
             }
 
             // 3. Status & NAS Details
             Section {
-                LabeledContent("NAS 备份服务", value: resolvedEndpointDisplay)
+                LabeledContent("备份地址", value: resolvedEndpointDisplay)
                 if let lastSynced = vault.lastSyncedAt {
-                    LabeledContent("上次同步") {
+                    LabeledContent("上次备份") {
                         Text(lastSynced, style: .relative)
                             .foregroundStyle(.secondary)
                     }
                 }
                 if let manifest = vault.remoteManifest, manifest.hasRemoteBackup {
                     if let compressed = manifest.compressedBytes, compressed > 0 {
-                        LabeledContent("云端备份体积", value: SettingsView.formatBytes(Int64(compressed)))
+                        LabeledContent("云端备份大小", value: SettingsView.formatBytes(Int64(compressed)))
                     }
                     if let snaps = manifest.snapshotCount {
-                        LabeledContent("NAS 历史快照", value: "\(snaps) 份（最多保留 10 份）")
+                        LabeledContent("历史版本", value: "\(snaps) 份（最多保留 10 份）")
                     }
                 }
                 if let status = vault.lastStatusMessage, !status.isEmpty {
@@ -1716,16 +1744,16 @@ struct PersonalDataVaultSettingsView: View {
                         .foregroundStyle(.orange)
                 }
 
-                Button("检查或修改 NAS 服务地址") {
+                Button("检查或修改备份地址") {
                     showEndpointSheet = true
                 }
             } header: {
-                Text("NAS 备份详情")
+                Text("备份详情")
             } footer: {
-                Text("隐私边界：Navidrome 密码与 DeepSeek API Key 仅存于本机系统钥匙串（Keychain），绝不会上传到 NAS 备份。")
+                Text("密码与 AI 密钥仅保存在本机安全区域，绝不会上传到 NAS。")
             }
         }
-        .navigationTitle("数据安全与 NAS 云备份")
+        .navigationTitle("我的数据备份")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             refreshLocalCounts()

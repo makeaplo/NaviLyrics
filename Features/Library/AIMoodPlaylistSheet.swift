@@ -76,7 +76,7 @@ struct AIMoodPlaylistSheet: View {
                             } else {
                                 Image(systemName: "sparkles")
                             }
-                            Text(isGenerating ? "DeepSeek 正在从你的曲库选曲…" : "生成 AI 氛围歌单")
+                            Text(isGenerating ? "正在从你的曲库选曲…" : "生成 AI 氛围歌单")
                                 .font(.subheadline.weight(.semibold))
                         }
                         .foregroundStyle(.white)
@@ -214,7 +214,7 @@ struct AIMoodPlaylistSheet: View {
 
     private func generatePlaylist() async {
         guard let config = settings.aiConfiguration else {
-            errorMessage = "请先在「设置 → AI 助手」填入 DeepSeek API Key。"
+            errorMessage = "请先在「个人中心 → AI 赏析与意境翻译」完成 AI 配置。"
             return
         }
         let prompt = customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)

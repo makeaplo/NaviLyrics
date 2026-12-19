@@ -655,7 +655,7 @@ struct PlayerView: View {
                             HStack(spacing: 6) {
                                 ProgressView()
                                     .controlSize(.mini)
-                                Text("DeepSeek 正在意境翻译…")
+                                Text("正在意境翻译…")
                                     .font(.caption2.weight(.medium))
                             }
                             .padding(.horizontal, 12)
@@ -1087,7 +1087,7 @@ struct PlayerView: View {
             return
         }
         guard let aiConfig = settings.aiConfiguration else {
-            store.presentNotice("尚未配置 DeepSeek API Key。请前往「个人中心 → AI 音乐助手」填入 API Key 后即可逐行意境翻译。")
+            store.presentNotice("尚未开启 AI 助手，请前往「个人中心 → AI 赏析与意境翻译」完成配置后即可逐行意境翻译。")
             return
         }
         let songID = song.id
@@ -1142,6 +1142,7 @@ private struct PlayerProgressSection: View {
     @State private var currentTime: TimeInterval = 0
     @State private var isScrubbing = false
     @State private var scrubTime: TimeInterval = 0
+    @State private var showQualityDetails = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -1153,26 +1154,47 @@ private struct PlayerProgressSection: View {
                     .fixedSize()
                 Spacer(minLength: 8)
                 if let badge = player.activeAudioQualityBadge {
-                    HStack(spacing: 4) {
-                        if badge.isLossless {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 9, weight: .bold))
+                    Button {
+                        if badge.detail != nil {
+                            showQualityDetails = true
                         }
-                        Text(badge.label)
-                            .font(.system(size: 10, weight: .semibold))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.85)
+                    } label: {
+                        HStack(spacing: 4) {
+                            if badge.isLossless {
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 9, weight: .bold))
+                            }
+                            Text(badge.label)
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(
+                                    colorScheme == .dark
+                                        ? Color.white.opacity(0.14)
+                                        : Color.primary.opacity(0.08)
+                                )
+                        )
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2.5)
-                    .background(
-                        Capsule(style: .continuous)
-                            .fill(
-                                colorScheme == .dark
-                                    ? Color.white.opacity(0.14)
-                                    : Color.primary.opacity(0.08)
-                            )
-                    )
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showQualityDetails, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(badge.isLossless ? "无损音质" : "在线音质")
+                                .font(.caption.weight(.bold))
+                            if let detail = badge.detail {
+                                Text(detail)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .presentationCompactAdaptation(.popover)
+                    }
                     .accessibilityLabel("音质：\(badge.label)")
                 }
                 Spacer(minLength: 8)
@@ -1300,11 +1322,14 @@ struct PlayerQueueView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(NavidromeSession.self) private var session
     @Environment(LibrarySongCatalogStore.self) private var catalog
+    @Environment(PlaybackBehaviorStore.self) private var behavior
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var showSaveQueue = false
     @State private var editMode: EditMode = .inactive
     @State private var playlistSongsToAdd: [SubsonicSong]?
+    @State private var snoozeBannerText: String?
+    @State private var snoozeBannerTask: Task<Void, Never>?
 
     private var currentIndex: Int? {
         guard let queueIndex = player.queueIndex,
@@ -1480,6 +1505,24 @@ struct PlayerQueueView: View {
                 }
             }
             .environment(\.editMode, $editMode)
+            .sensoryFeedback(.selection, trigger: player.heartbeatSteerMode)
+            .overlay(alignment: .bottom) {
+                if let snoozeBannerText {
+                    Text(snoozeBannerText)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.black.opacity(0.84))
+                        )
+                        .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
+                        .padding(.bottom, 18)
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.snappy(duration: 0.25), value: snoozeBannerText)
             .navigationTitle("播放队列")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -1638,6 +1681,69 @@ struct PlayerQueueView: View {
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
 
+            if player.isHeartbeatModeEnabled {
+                let steerColumns = [
+                    GridItem(.flexible(), spacing: 8),
+                    GridItem(.flexible(), spacing: 8),
+                ]
+                LazyVGrid(columns: steerColumns, spacing: 8) {
+                    ForEach(HeartbeatSteerMode.allCases) { mode in
+                        let isSelected = player.heartbeatSteerMode == mode
+                        Button {
+                            player.setHeartbeatSteerMode(mode)
+                            AnalyticsEventStore.shared.trackUI(
+                                "heartbeat_steer_mode",
+                                screen: "player_queue",
+                                properties: ["mode": mode.rawValue]
+                            )
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: mode.systemImage)
+                                        .font(.caption2.weight(.bold))
+                                    Text(mode.title)
+                                        .font(.caption.weight(.bold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(
+                                    isSelected
+                                        ? accent
+                                        : NaviTheme.primaryInk(for: colorScheme)
+                                )
+
+                                Text(mode.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(
+                                        isSelected
+                                            ? accent.opacity(colorScheme == .dark ? 0.20 : 0.13)
+                                            : NaviTheme.subtlePillSurface(for: colorScheme)
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .strokeBorder(
+                                        isSelected
+                                            ? accent.opacity(colorScheme == .dark ? 0.55 : 0.45)
+                                            : NaviTheme.hairlineBorder(for: colorScheme),
+                                        lineWidth: isSelected ? 1 : 0.5
+                                    )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(player.isHeartbeatReplenishing)
+                    }
+                }
+                .padding(.top, 2)
+            }
+
             if nextSong != nil || player.isHeartbeatModeEnabled {
                 HStack(spacing: 10) {
                     if let nextSong {
@@ -1705,55 +1811,87 @@ struct PlayerQueueView: View {
     private func queueRow(at index: Int) -> some View {
         let song = player.queue[index]
         let isCurrent = player.queueIndex == index
+        let isUpcoming = currentIndex.map { index > $0 } ?? false
         let showManualTag = player.isHeartbeatModeEnabled
             && !isCurrent
             && player.isManuallyQueued(at: index)
-        return Button {
-            player.playQueueItem(at: index)
-            dismiss()
-        } label: {
-            HStack(spacing: 10) {
-                if isCurrent {
-                    Image(systemName: "speaker.wave.2.fill")
-                        .foregroundStyle(accent)
-                        .frame(width: 24)
-                } else {
-                    Text("\(index + 1)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .frame(width: 24)
-                }
-
-                LibraryArtwork(url: song.artworkURL, size: 40)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(song.title)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
-                        .lineLimit(2)
-                    HStack(spacing: 6) {
-                        Text(song.artist)
-                            .font(.caption)
+        let acousticReason: String? = (player.isHeartbeatModeEnabled && isUpcoming && !showManualTag)
+            ? player.heartbeatReasonsBySongID[song.id]
+            : nil
+        return HStack(spacing: 10) {
+            Button {
+                player.playQueueItem(at: index)
+                dismiss()
+            } label: {
+                HStack(spacing: 10) {
+                    if isCurrent {
+                        Image(systemName: "speaker.wave.2.fill")
+                            .foregroundStyle(accent)
+                            .frame(width: 24)
+                    } else {
+                        Text("\(index + 1)")
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        if showManualTag {
-                            Text("插播")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(accent)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(accent.opacity(0.14), in: Capsule())
+                            .frame(width: 24)
+                    }
+
+                    LibraryArtwork(url: song.artworkURL, size: 40)
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(song.title)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+                            .lineLimit(2)
+                        HStack(spacing: 6) {
+                            Text(song.artist)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if showManualTag {
+                                Text("插播")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(accent)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(accent.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        if let acousticReason, !acousticReason.isEmpty {
+                            Text(acousticReason)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(
+                                    NaviTheme.subtlePillSurface(for: colorScheme),
+                                    in: Capsule()
+                                )
+                                .lineLimit(1)
+                                .padding(.top, 1)
                         }
                     }
+                    Spacer(minLength: 6)
+                    Text(timeString(song.duration))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
                 }
-                Spacer(minLength: 8)
-                Text(timeString(song.duration))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.tertiary)
+                .contentShape(.rect)
             }
-            .contentShape(.rect)
+            .buttonStyle(.plain)
+
+            if player.isHeartbeatModeEnabled, isUpcoming, !showManualTag, editMode == .inactive {
+                Button {
+                    snoozeQueueTrack(at: index)
+                } label: {
+                    Image(systemName: "minus.circle")
+                        .font(.system(size: 17))
+                        .foregroundStyle(.tertiary)
+                        .frame(width: 30, height: 30)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("暂时不想听 \(song.title)")
+            }
         }
-        .buttonStyle(.plain)
         .swipeActions(edge: .leading, allowsFullSwipe: false) {
             if session.client != nil {
                 Button {
@@ -1763,9 +1901,35 @@ struct PlayerQueueView: View {
                 }
                 .tint(.indigo)
             }
+            if isUpcoming {
+                Button {
+                    snoozeQueueTrack(at: index)
+                } label: {
+                    Label("30 天不推荐", systemImage: "hand.thumbsdown")
+                }
+                .tint(.orange)
+            }
         }
         .moveDisabled(isCurrent)
         .deleteDisabled(isCurrent)
+    }
+
+    private func snoozeQueueTrack(at index: Int) {
+        guard let removed = player.snoozeAndRemoveQueueItem(at: index, behavior: behavior) else {
+            return
+        }
+        AnalyticsEventStore.shared.trackUI(
+            "recommendation_feedback",
+            screen: "player_queue",
+            properties: ["songID": removed.id, "action": "snooze_30d"]
+        )
+        snoozeBannerTask?.cancel()
+        snoozeBannerText = "已屏蔽《\(removed.title)》30 天，不再自动推荐"
+        snoozeBannerTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2.2))
+            guard !Task.isCancelled else { return }
+            snoozeBannerText = nil
+        }
     }
 
     private func removeItems(from indices: [Int], at offsets: IndexSet) {
@@ -2045,7 +2209,7 @@ private struct PlayerMoreActionsSheet: View {
                         Button(action: onTranslateWithAI) {
                             Label(
                                 isTranslatingWithAI
-                                    ? "正在由 DeepSeek 翻译歌词…"
+                                    ? "正在意境翻译歌词…"
                                     : "AI 意境翻译成简体中文",
                                 systemImage: "character.bubble"
                             )

@@ -256,7 +256,7 @@ struct ListeningRecapView: View {
             if isLoadingAISummary {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("DeepSeek 正在整理你的听歌画像…")
+                    Text("正在整理你的听歌画像…")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -266,7 +266,7 @@ struct ListeningRecapView: View {
                     .foregroundStyle(NaviTheme.primaryInk(for: colorScheme).opacity(0.92))
                     .lineSpacing(4)
             } else if settings.aiConfiguration == nil {
-                Text("在「个人中心 → AI 助手」配置 DeepSeek API Key 后，这里会自动为你生成专属的周期听歌评语。")
+                Text("在「个人中心 → AI 赏析与意境翻译」完成配置后，这里会自动为你生成专属的周期听歌评语。")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

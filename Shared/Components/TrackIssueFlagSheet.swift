@@ -27,7 +27,7 @@ nonisolated enum TrackIssueCategory: String, CaseIterable, Identifiable, Sendabl
         case .lyrics: "内嵌假歌词或完全对不上"
         case .duplicate: "同首歌有重复或低音质副本"
         case .audio: "杂音、残缺、整轨未分或播不了"
-        case .deleteRequest: "移入隔离区清理出曲库"
+        case .deleteRequest: "加入待清理清单，稍后在电脑上处理"
         case .other: "自定义备注说明"
         }
     }
@@ -93,7 +93,8 @@ nonisolated struct FlaggableTrack: Identifiable, Hashable, Sendable {
 
     func buildEventProperties(
         category: TrackIssueCategory,
-        note: String
+        note: String,
+        snoozed: Bool = false
     ) -> [String: String] {
         var props: [String: String] = [
             "songID": id,
@@ -104,6 +105,9 @@ nonisolated struct FlaggableTrack: Identifiable, Hashable, Sendable {
             "issueLabel": category.title,
             "durationSeconds": String(format: "%.1f", max(duration, 0)),
         ]
+        if snoozed {
+            props["snoozed"] = "true"
+        }
         if let suffix, !suffix.isEmpty {
             props["suffix"] = suffix
         }
@@ -131,14 +135,22 @@ struct TrackIssueFlagSheet: View {
     @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
     @Environment(AnalyticsReporter.self) private var reporter
+    @Environment(PlaybackBehaviorStore.self) private var behavior
+    @Environment(PlayerStore.self) private var player
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedCategory: TrackIssueCategory = .metadata
     @State private var note = ""
+    @State private var snoozeFromRecommendations = false
+    @State private var userTouchedSnoozeToggle = false
     @State private var isSubmitting = false
     @State private var resultBanner: (ok: Bool, text: String)?
     @State private var successHaptic = 0
+
+    nonisolated static func defaultSnooze(for category: TrackIssueCategory) -> Bool {
+        category == .audio || category == .deleteRequest
+    }
 
     private let columns = [
         GridItem(.flexible(), spacing: 10),
@@ -175,6 +187,9 @@ struct TrackIssueFlagSheet: View {
                             let selected = selectedCategory == category
                             Button {
                                 selectedCategory = category
+                                if !userTouchedSnoozeToggle {
+                                    snoozeFromRecommendations = Self.defaultSnooze(for: category)
+                                }
                             } label: {
                                 HStack(spacing: 8) {
                                     Image(systemName: category.systemImage)
@@ -210,6 +225,22 @@ struct TrackIssueFlagSheet: View {
 
                     TextField("补充说明（可选，例如：第 1 分 20 秒有杂音 / 应改为某专辑）", text: $note, axis: .vertical)
                         .lineLimit(2...4)
+
+                    Toggle(isOn: Binding(
+                        get: { snoozeFromRecommendations },
+                        set: { newValue in
+                            snoozeFromRecommendations = newValue
+                            userTouchedSnoozeToggle = true
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("同时 30 天内不再自动推荐此曲")
+                                .font(.subheadline)
+                            Text("立即从心动与自动待播队列移除，避免反复播到问题音轨")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 } header: {
                     Text("选择异常类型")
                 } footer: {
@@ -288,7 +319,17 @@ struct TrackIssueFlagSheet: View {
         isSubmitting = true
         defer { isSubmitting = false }
 
-        let props = track.buildEventProperties(category: selectedCategory, note: note)
+        let shouldSnooze = snoozeFromRecommendations
+        if shouldSnooze {
+            behavior.setSnoozed(true, songID: track.id)
+            player.removeAutomaticUpcoming(songID: track.id)
+        }
+
+        let props = track.buildEventProperties(
+            category: selectedCategory,
+            note: note,
+            snoozed: shouldSnooze
+        )
         AnalyticsEventStore.shared.trackUI("track_issue_flag", screen: screen, properties: props)
         AnalyticsEventStore.shared.persistNow()
 
@@ -301,17 +342,18 @@ struct TrackIssueFlagSheet: View {
             force: true
         )
         successHaptic &+= 1
+        let snoozeSuffix = shouldSnooze ? "，并已屏蔽自动推荐 30 天" : ""
         switch result {
         case .success:
             if reporter.lastServerSupportsTrackIssues {
-                resultBanner = (true, "已记录并写入 NAS 待处理清单")
+                resultBanner = (true, "已记录并写入 NAS 待处理清单\(snoozeSuffix)")
                 try? await Task.sleep(for: .milliseconds(700))
                 dismiss()
             } else {
-                resultBanner = (false, "已上报到 NAS 日志，待处理清单需重启统计容器后生效")
+                resultBanner = (false, "已上报到 NAS 日志\(snoozeSuffix)，待处理清单需重启统计容器后生效")
             }
         case .failed, .skipped:
-            resultBanner = (false, "已保存在本机队列，网络恢复连上 NAS 后自动补传")
+            resultBanner = (false, "已暂存在本机\(snoozeSuffix)，连上家里 NAS 后会自动同步")
             try? await Task.sleep(for: .milliseconds(950))
             dismiss()
         }

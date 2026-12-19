@@ -2,6 +2,67 @@ import AVFAudio
 import CryptoKit
 import Foundation
 
+/// Enforces at most one concurrent FLAC download/conversion job at a time so rapid
+/// skipping or background prefetching never saturates home NAS upload bandwidth.
+private nonisolated final class SerialDownloadGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isLocked = false
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+
+    func acquire() async throws {
+        let acquiredImmediately: Bool = lock.withLock {
+            if !isLocked {
+                isLocked = true
+                return true
+            }
+            return false
+        }
+        if acquiredImmediately {
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                let outcome: Int = lock.withLock {
+                    if Task.isCancelled {
+                        return -1
+                    }
+                    if !isLocked {
+                        isLocked = true
+                        return 1
+                    }
+                    waiters.append((id: waiterID, continuation: continuation))
+                    return 0
+                }
+                if outcome == -1 {
+                    continuation.resume(throwing: CancellationError())
+                } else if outcome == 1 {
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            let cancelled: CheckedContinuation<Void, Error>? = lock.withLock {
+                guard let index = waiters.firstIndex(where: { $0.id == waiterID }) else {
+                    return nil
+                }
+                return waiters.remove(at: index).continuation
+            }
+            cancelled?.resume(throwing: CancellationError())
+        }
+    }
+
+    func release() {
+        let next: CheckedContinuation<Void, Error>? = lock.withLock {
+            if !waiters.isEmpty {
+                return waiters.removeFirst().continuation
+            }
+            isLocked = false
+            return nil
+        }
+        next?.resume()
+    }
+}
+
 /// Downloads streaming FLAC tracks on-device and repackages them into bit-for-bit
 /// lossless ALAC (`.m4a`) with an exact MP4 sample table (`stbl`), completely eliminating
 /// iOS `AVPlayer` HTTP raw-FLAC VBR byte-offset seek drift while keeping 100% lossless audio.
@@ -12,12 +73,27 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
     private let maxCachedFiles: Int
     private let lock = NSLock()
     private var inFlightTasks: [String: Task<URL?, Never>] = [:]
+    private let downloadGate = SerialDownloadGate()
+    private let downloadSession: URLSession
+    private let customDownloader: (@Sendable (URL) async throws -> URL)?
+
+    private static func makeDownloadSession() -> URLSession {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 75
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 1
+        return URLSession(configuration: config)
+    }
 
     init(
         rootDirectory: URL? = nil,
-        maxCachedFiles: Int = 5
+        maxCachedFiles: Int = 5,
+        downloader: (@Sendable (URL) async throws -> URL)? = nil
     ) {
         self.maxCachedFiles = max(maxCachedFiles, 1)
+        self.customDownloader = downloader
+        self.downloadSession = Self.makeDownloadSession()
         if let rootDirectory {
             self.rootDirectory = rootDirectory
         } else {
@@ -78,6 +154,27 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
     func cancelPreparation(for songID: String) {
         let task = lock.withLock { inFlightTasks.removeValue(forKey: songID) }
         task?.cancel()
+    }
+
+    /// Cancels all in-flight background FLAC downloads except the specified song IDs
+    /// (typically current + immediate next track) so fast skips immediately release bandwidth.
+    func cancelAllExcept(keeping keptSongIDs: Set<String>) {
+        let staleTasks = lock.withLock { () -> [Task<URL?, Never>] in
+            let staleKeys = inFlightTasks.keys.filter { !keptSongIDs.contains($0) }
+            var cancelled: [Task<URL?, Never>] = []
+            cancelled.reserveCapacity(staleKeys.count)
+            for key in staleKeys {
+                if let task = inFlightTasks.removeValue(forKey: key) {
+                    cancelled.append(task)
+                }
+            }
+            return cancelled
+        }
+        staleTasks.forEach { $0.cancel() }
+    }
+
+    var inFlightSongIDs: Set<String> {
+        lock.withLock { Set(inFlightTasks.keys) }
     }
 
     func cachedStats() -> (fileCount: Int, totalBytes: Int64) {
@@ -187,6 +284,27 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
         songID: String,
         streamURL: URL
     ) async -> URL? {
+        do {
+            try await downloadGate.acquire()
+        } catch {
+            return nil
+        }
+        let result = await performDownloadAndConvert(songID: songID, streamURL: streamURL)
+        downloadGate.release()
+        return result
+    }
+
+    private func performDownloadAndConvert(
+        songID: String,
+        streamURL: URL
+    ) async -> URL? {
+        if Task.isCancelled {
+            return nil
+        }
+        if let existing = cachedALACURL(for: songID) {
+            return existing
+        }
+
         let startTime = Date()
         let tempFLAC = FileManager.default.temporaryDirectory
             .appendingPathComponent("flac-\(UUID().uuidString).flac")
@@ -194,12 +312,16 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
 
         do {
             let downloadedURL: URL
-            if streamURL.isFileURL {
+            if let customDownloader {
+                let fetchedURL = try await customDownloader(streamURL)
+                try Task.checkCancellation()
+                downloadedURL = fetchedURL
+            } else if streamURL.isFileURL {
                 downloadedURL = streamURL
             } else {
                 var request = URLRequest(url: streamURL)
-                request.timeoutInterval = 45
-                let (tmpURL, response) = try await URLSession.shared.download(for: request)
+                request.timeoutInterval = 20
+                let (tmpURL, response) = try await downloadSession.download(for: request)
                 try Task.checkCancellation()
                 guard let http = response as? HTTPURLResponse,
                       (200..<300).contains(http.statusCode) else {
@@ -231,6 +353,9 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
         } catch is CancellationError {
             return nil
         } catch {
+            if Task.isCancelled || (error as? URLError)?.code == .cancelled {
+                return nil
+            }
             PlaybackDiagnosticsLog.shared.record(
                 category: "AudioCache",
                 event: "flacConvertFailed",

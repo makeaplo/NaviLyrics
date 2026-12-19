@@ -30,7 +30,7 @@ nonisolated enum CrossfadeOption: Int, CaseIterable, Identifiable, Sendable {
     var shortSummary: String {
         switch self {
         case .off: "关闭"
-        default: "\(rawValue)s 羽化"
+        default: "\(rawValue) 秒渐入渐出"
         }
     }
 }

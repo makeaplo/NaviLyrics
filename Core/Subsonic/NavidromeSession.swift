@@ -20,6 +20,7 @@ final class NavidromeSession {
     private(set) var isRefreshing = false
     private(set) var libraryErrorMessage: String?
     private(set) var activeServerRouteLabel: String = "主地址"
+    private(set) var isUsingRemoteRoute = false
     private var primaryAccountIdentityOverride: String?
 
     private(set) var loadedAlbumCount = 0
@@ -97,6 +98,7 @@ final class NavidromeSession {
         isDemoMode = true
         primaryAccountIdentityOverride = nil
         activeServerRouteLabel = "本地演示"
+        isUsingRemoteRoute = false
         libraryErrorMessage = nil
         status = .connected
     }
@@ -147,8 +149,14 @@ final class NavidromeSession {
         guard let targetURL = ServerAddress.normalizedURL(from: chosen.connectURL) else {
             return false
         }
+        let hasLocalServer = !settings.localServerURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if currentClient.baseURL.absoluteString == targetURL.absoluteString {
             activeServerRouteLabel = chosen.routeLabel
+            isUsingRemoteRoute = Self.isRemoteServerURL(
+                targetURL,
+                routeLabel: chosen.routeLabel,
+                hasLocalServerConfigured: hasLocalServer
+            )
             return false
         }
         let primaryURL = ServerAddress.normalizedURL(from: settings.serverURL)
@@ -161,6 +169,11 @@ final class NavidromeSession {
         )
         client = replacement
         activeServerRouteLabel = chosen.routeLabel
+        isUsingRemoteRoute = Self.isRemoteServerURL(
+            targetURL,
+            routeLabel: chosen.routeLabel,
+            hasLocalServerConfigured: hasLocalServer
+        )
         if let primaryURL {
             primaryAccountIdentityOverride = LibraryIdentity.account(
                 serverURL: primaryURL.absoluteString,
@@ -301,6 +314,14 @@ final class NavidromeSession {
             albums = firstPage
             loadedAlbumCount = firstPage.count
             activeServerRouteLabel = routeLabel
+            let hasLocalServer = !settings.localServerURL
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .isEmpty
+            isUsingRemoteRoute = Self.isRemoteServerURL(
+                url,
+                routeLabel: routeLabel,
+                hasLocalServerConfigured: hasLocalServer
+            )
             if let canonical = canonicalPrimaryServerURL,
                let primaryNormalized = ServerAddress.normalizedURL(from: canonical) {
                 primaryAccountIdentityOverride = LibraryIdentity.account(
@@ -451,6 +472,7 @@ final class NavidromeSession {
         isDemoMode = false
         primaryAccountIdentityOverride = nil
         activeServerRouteLabel = "主地址"
+        isUsingRemoteRoute = false
         libraryErrorMessage = nil
         status = .signedOut
     }
@@ -465,8 +487,49 @@ final class NavidromeSession {
         client = nil
         albums = []
         isDemoMode = false
+        isUsingRemoteRoute = false
         libraryErrorMessage = nil
         status = .failed(message)
+    }
+
+    /// Classifies whether the currently active server URL traverses a remote / WAN / VPN
+    /// route (such as Tailscale CGNAT `100.64.0.0/10` or a public domain) rather than home LAN.
+    nonisolated static func isRemoteServerURL(
+        _ url: URL,
+        routeLabel: String,
+        hasLocalServerConfigured: Bool
+    ) -> Bool {
+        if routeLabel == "本地演示" || routeLabel == "局域网加速" {
+            return false
+        }
+        if hasLocalServerConfigured {
+            return true
+        }
+        guard let host = url.host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        if host == "localhost" || host.hasSuffix(".local") || host == "::1" {
+            return false
+        }
+        let octets = host.split(separator: ".").compactMap { Int($0) }
+        if octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) {
+            let a = octets[0]
+            let b = octets[1]
+            // RFC 1918 & loopback & link-local LAN addresses
+            if a == 10 || a == 127 || (a == 192 && b == 168)
+                || (a == 172 && (16...31).contains(b))
+                || (a == 169 && b == 254) {
+                return false
+            }
+            // Tailscale / CGNAT (100.64.0.0/10) or any public IPv4 is a remote route.
+            return true
+        }
+        if host.hasPrefix("fe80:") || host.hasPrefix("fc") || host.hasPrefix("fd") {
+            return false
+        }
+        // Any public FQDN is treated as remote.
+        return true
     }
 
 }

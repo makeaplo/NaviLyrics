@@ -28,8 +28,8 @@ from typing import Any
 _ACCOUNT_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,128}$")
 _MAX_SNAPSHOTS = 10
 _MAX_SESSIONS = 4000
-_MAX_HISTORY = 100
-_MAX_BEHAVIOR = 500
+_MAX_HISTORY = 2000
+_MAX_BEHAVIOR = 3000
 
 
 def _utc_now_iso() -> str:

@@ -23,12 +23,17 @@ final class PlayerStore {
     private(set) var isHeartbeatModeEnabled = false
     private(set) var isHeartbeatReplenishing = false
     private(set) var heartbeatStatusMessage: String?
+    private(set) var heartbeatSteerMode: HeartbeatSteerMode = .flow
+    private(set) var heartbeatReasonsBySongID: [String: String] = [:]
+    private(set) var heartbeatAverageBPM: Int?
     private(set) var qualifiedPlayEvent: PlaybackHistoryEvent?
     @ObservationIgnored var onPlaybackEvent: ((PlaybackHistoryEvent) -> Void)?
     @ObservationIgnored var onNowPlayingStarted: ((NowPlayingSong) -> Void)?
     @ObservationIgnored var shouldPauseOnTrackEnd: (() -> Bool)?
     @ObservationIgnored var isEndOfTrackSleepTimerActive: (() -> Bool)?
     @ObservationIgnored var streamingPolicyProvider: (() -> (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool))?
+    @ObservationIgnored var isRemoteRouteProvider: (() -> Bool)?
+    @ObservationIgnored var onTransientNetworkFailure: (() async -> SubsonicClient?)?
     @ObservationIgnored var crossfadePolicyProvider: (() -> (option: CrossfadeOption, skipSameAlbum: Bool))?
     @ObservationIgnored var onListeningSessionFinished: ((ListeningSessionRecord) -> Void)?
     @ObservationIgnored var onPlaybackErrorReported: ((String) -> Void)?
@@ -38,27 +43,75 @@ final class PlayerStore {
     /// 当前播放进度（秒），由时间观察器持续更新，歌词视图 onChange 依赖
     private(set) var progress: TimeInterval = 0
     private(set) var activeStreamWasCellular = false
+    private(set) var activeStreamWasRemote = false
     private(set) var activeStreamQuality: CellularStreamingQuality = .originalLossless
 
-    /// Audio quality badge reflecting both track metadata and current Wi-Fi / 5G streaming policy.
+    /// Pro audiophile audio quality badge (e.g. "无损 · FLAC · 968 kbps", "Hi-Res · FLAC · 24-bit",
+    /// or "AAC · 320 kbps" when transcoded) with full sampling-rate & route details on tap.
     var activeAudioQualityBadge: AudioQualityBadge? {
         guard let song = currentSong else { return nil }
-        if activeStreamWasCellular, activeStreamQuality.isTranscoded {
+        let isConstrained = activeStreamWasCellular || activeStreamWasRemote
+        let routeDetail: String = {
+            if activeStreamWasCellular { return "蜂窝网络" }
+            if activeStreamWasRemote { return "外出网络" }
+            return "家里 Wi-Fi"
+        }()
+
+        if isConstrained, activeStreamQuality.isTranscoded {
             let params = activeStreamQuality.streamParameters
             let codec = params.format.uppercased()
             let bitrate = params.maxBitRate.map { "\($0) kbps" } ?? ""
-            let detail = bitrate.isEmpty ? codec : "\(codec) · \(bitrate)"
-            return AudioQualityBadge(label: "5G 转码 · \(detail)", isLossless: false)
+            let label = bitrate.isEmpty ? codec : "\(codec) · \(bitrate)"
+            let techDetail = [label, "外出转码", routeDetail]
+                .filter { !$0.isEmpty }
+                .joined(separator: " · ")
+            return AudioQualityBadge(label: label, isLossless: false, detail: techDetail)
         }
+
         guard let base = song.audioQualityBadge else { return nil }
-        if activeStreamWasCellular {
-            let suffix = song.suffix?.uppercased() ?? ""
-            if base.isLossless, !suffix.isEmpty {
-                return AudioQualityBadge(label: "5G 无损 · \(suffix)", isLossless: true)
-            }
-            return AudioQualityBadge(label: "5G · \(base.label)", isLossless: base.isLossless)
+        var detailParts: [String] = []
+        if let suffix = song.suffix?.uppercased(), !suffix.isEmpty {
+            detailParts.append(suffix)
         }
-        return base
+        if let bitRate = song.bitRate, bitRate > 0 {
+            detailParts.append("\(bitRate) kbps")
+        }
+        if let sr = song.samplingRate, sr > 0 {
+            let khz = Double(sr) / 1000.0
+            let srText = khz.truncatingRemainder(dividingBy: 1) == 0
+                ? "\(Int(khz)) kHz"
+                : String(format: "%.1f kHz", khz)
+            if let bd = song.bitDepth, bd > 0 {
+                detailParts.append("\(bd)-bit / \(srText)")
+            } else {
+                detailParts.append(srText)
+            }
+        }
+        detailParts.append(routeDetail)
+        let detailText = detailParts.joined(separator: " · ")
+
+        if base.isLossless,
+           let suffix = song.suffix?.uppercased(), !suffix.isEmpty,
+           (song.samplingRate ?? 0) > 48_000 || (song.bitDepth ?? 0) > 16 {
+            let hiResSpec: String = {
+                if let bd = song.bitDepth, bd > 0, let sr = song.samplingRate, sr > 0 {
+                    let khz = Double(sr) / 1000.0
+                    let srText = khz.truncatingRemainder(dividingBy: 1) == 0
+                        ? "\(Int(khz))kHz"
+                        : String(format: "%.1fkHz", khz)
+                    return "\(bd)-bit/\(srText)"
+                }
+                if let bitRate = song.bitRate, bitRate > 0 {
+                    return "\(bitRate) kbps"
+                }
+                return ""
+            }()
+            let hiResLabel = hiResSpec.isEmpty
+                ? "Hi-Res · \(suffix)"
+                : "Hi-Res · \(suffix) · \(hiResSpec)"
+            return AudioQualityBadge(label: hiResLabel, isLossless: true, detail: detailText)
+        }
+        return AudioQualityBadge(label: base.label, isLossless: base.isLossless, detail: detailText)
     }
 
     private func currentStreamingPolicy() -> (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool) {
@@ -68,9 +121,19 @@ final class PlayerStore {
         return (NetworkPathMonitor.shared.isCellular, .originalLossless, true)
     }
 
+    private var isRemoteRouteActive: Bool {
+        isRemoteRouteProvider?() ?? false
+    }
+
+    private func isConstrainedRoute(
+        policy: (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool)
+    ) -> Bool {
+        policy.isCellular || isRemoteRouteActive
+    }
+
     private func resolvedPlaybackURL(for song: NowPlayingSong, policy: (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool)) -> URL {
         guard song.streamURL.scheme != "navi-demo" else { return song.streamURL }
-        if policy.isCellular, policy.quality.isTranscoded {
+        if isConstrainedRoute(policy: policy), policy.quality.isTranscoded {
             let params = policy.quality.streamParameters
             return SubsonicClient.applyStreamingQuality(
                 to: song.streamURL,
@@ -83,10 +146,19 @@ final class PlayerStore {
 
     private func shouldPrefetchFLAC(for song: NowPlayingSong, policy: (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool)) -> Bool {
         guard Self.isStreamingFLAC(song) else { return false }
-        if policy.isCellular {
+        if isConstrainedRoute(policy: policy) {
             return !policy.quality.isTranscoded && !policy.pauseFLACPrefetchOnCellular
         }
         return true
+    }
+
+    /// Exposed for unit testing effective route-aware playback URL & FLAC prefetch decisions.
+    func effectivePlaybackURL(for song: NowPlayingSong) -> URL {
+        resolvedPlaybackURL(for: song, policy: currentStreamingPolicy())
+    }
+
+    func willPrefetchFLAC(for song: NowPlayingSong) -> Bool {
+        shouldPrefetchFLAC(for: song, policy: currentStreamingPolicy())
     }
 
     var canTogglePlayback: Bool {
@@ -184,6 +256,8 @@ final class PlayerStore {
     var activeRecommendationEngine: String = RadioContext.version
     @ObservationIgnored private(set) var playbackIntentRevision = 0
     private var failedItemGeneration: Int?
+    private var hasAutoRetriedCurrentTrack = false
+    private var networkRetryTask: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard) {
         persistence = PlaybackPersistenceStore(defaults: defaults)
@@ -392,6 +466,11 @@ final class PlayerStore {
             currentSong = queue[idx]
         }
         // Discard any AVPlayerItem prebuffered from the stale route and re-preload on the new route.
+        let policy = currentStreamingPolicy()
+        if isConstrainedRoute(policy: policy),
+           (policy.quality.isTranscoded || policy.pauseFLACPrefetchOnCellular) {
+            LosslessFLACCache.shared.cancelAllExcept(keeping: [])
+        }
         if let player, let preloaded = preloadedNextItem, player.currentItem !== preloaded {
             player.remove(preloaded)
         }
@@ -402,6 +481,7 @@ final class PlayerStore {
             event: "routeRefreshed",
             fields: [
                 "routeHost": client.baseURL.host ?? "unknown",
+                "route": isRemoteRouteActive ? "remote" : "lan",
                 "networkType": NetworkPathMonitor.shared.isCellular ? "cellular" : "wifi",
                 "queueCount": "\(queue.count)",
             ]
@@ -482,7 +562,8 @@ final class PlayerStore {
         fadeDuration: TimeInterval = 0,
         preparedPlayer: AVQueuePlayer? = nil,
         transitionID: String? = nil,
-        skipInitialHeartbeatCheck: Bool = false
+        skipInitialHeartbeatCheck: Bool = false,
+        preservingAutoRetryState: Bool = false
     ) {
         playbackIntentRevision &+= 1
         pendingHeartbeatAdvance = nil
@@ -490,6 +571,11 @@ final class PlayerStore {
         isRestoringPlayback = restoring
         playsAfterRestore = false
         restoreTimeoutTask?.cancel()
+        networkRetryTask?.cancel()
+        networkRetryTask = nil
+        if !preservingAutoRetryState {
+            hasAutoRetriedCurrentTrack = false
+        }
         flacSwapSeekTask?.cancel()
         flacSwapSeekTask = nil
         remoteSeekCoalesceTask?.cancel()
@@ -548,11 +634,19 @@ final class PlayerStore {
         }
 
         let policy = currentStreamingPolicy()
+        let isRemote = isRemoteRouteActive
+        let isConstrained = policy.isCellular || isRemote
         activeStreamWasCellular = policy.isCellular
-        activeStreamQuality = policy.isCellular ? policy.quality : .originalLossless
+        activeStreamWasRemote = isRemote
+        activeStreamQuality = isConstrained ? policy.quality : .originalLossless
+
+        // Cancel stale background FLAC downloads from skipped songs so upload bandwidth
+        // stays dedicated to the active stream (and immediate upcoming track on LAN).
+        let keptFLACIDs = Set([song.id, nextSong?.id].compactMap { $0 })
+        LosslessFLACCache.shared.cancelAllExcept(keeping: keptFLACIDs)
 
         let resolvedURL: URL
-        if !(policy.isCellular && policy.quality.isTranscoded),
+        if !(isConstrained && policy.quality.isTranscoded),
            Self.isStreamingFLAC(song),
            let cachedALAC = LosslessFLACCache.shared.cachedALACURL(for: song.id) {
             resolvedURL = cachedALAC
@@ -598,6 +692,8 @@ final class PlayerStore {
                 "autoplay": "\(autoplay)",
                 "restoring": "\(restoring)",
                 "localALAC": "\(isPlayingLocalALAC)",
+                "route": isRemote ? "remote" : "lan",
+                "transcoded": "\(isConstrained && policy.quality.isTranscoded)",
             ]
         )
         updateRemoteCommandAvailability()
@@ -857,12 +953,58 @@ final class PlayerStore {
         setHeartbeatMode(!isHeartbeatModeEnabled)
     }
 
+    /// Switches local AudioMuse acoustic steering preset and immediately refreshes
+    /// upcoming automatic recommendations while preserving explicit manual inserts.
+    func setHeartbeatSteerMode(_ mode: HeartbeatSteerMode) {
+        let changed = heartbeatSteerMode != mode
+        heartbeatSteerMode = mode
+        if !isHeartbeatModeEnabled {
+            setHeartbeatMode(true)
+        } else if changed {
+            refreshHeartbeatUpcoming()
+        }
+    }
+
+    func updateHeartbeatSelectionMetadata(
+        reasonsBySongID: [String: String],
+        averageBPM: Int?
+    ) {
+        for (songID, reason) in reasonsBySongID {
+            heartbeatReasonsBySongID[songID] = reason
+        }
+        let queuedIDs = Set(queue.map(\.id))
+        if !queuedIDs.isEmpty {
+            heartbeatReasonsBySongID = heartbeatReasonsBySongID.filter {
+                queuedIDs.contains($0.key) || reasonsBySongID[$0.key] != nil
+            }
+        }
+        heartbeatAverageBPM = averageBPM
+    }
+
+    /// One-tap "暂时不想听" from Queue: snoozes the track for 30 days, removes it
+    /// from the queue immediately, and triggers Heartbeat auto-replenish if needed.
+    @discardableResult
+    func snoozeAndRemoveQueueItem(
+        at index: Int,
+        behavior: PlaybackBehaviorStore
+    ) -> NowPlayingSong? {
+        guard queue.indices.contains(index), index != queueIndex else { return nil }
+        let song = queue[index]
+        behavior.setSnoozed(true, songID: song.id)
+        removeQueueItems(at: IndexSet(integer: index))
+        removeAutomaticUpcoming(songID: song.id)
+        heartbeatReasonsBySongID.removeValue(forKey: song.id)
+        return song
+    }
+
     private func cancelHeartbeatBatch() {
         heartbeatReplenishTask?.cancel()
         heartbeatReplenishTask = nil
         isHeartbeatReplenishing = false
         pendingHeartbeatAdvance = nil
         heartbeatRecentIDs.removeAll()
+        heartbeatReasonsBySongID.removeAll()
+        heartbeatAverageBPM = nil
         heartbeatStatusMessage = nil
     }
 
@@ -969,9 +1111,12 @@ final class PlayerStore {
             }
             self.enqueue(toEnqueue, afterCurrent: false, recommended: true)
             if replacingRecommendations {
+                let modePrefix = self.heartbeatSteerMode == .flow
+                    ? ""
+                    : "按「\(self.heartbeatSteerMode.title)」"
                 self.heartbeatStatusMessage = preservedManualCount > 0
-                    ? "已换 \(toEnqueue.count) 首新推荐，保留你插播的 \(preservedManualCount) 首"
-                    : "已为你挑选 \(toEnqueue.count) 首心动曲目"
+                    ? "已\(modePrefix)换 \(toEnqueue.count) 首新推荐，保留你插播的 \(preservedManualCount) 首"
+                    : "已\(modePrefix)为你挑选 \(toEnqueue.count) 首心动曲目"
             } else {
                 self.heartbeatStatusMessage = "心动模式已续播 \(toEnqueue.count) 首歌曲"
             }
@@ -1296,6 +1441,8 @@ final class PlayerStore {
         lastObservedProgress = estimatedProgress()
         audioSessionActivationTask?.cancel()
         audioSessionActivationTask = nil
+        networkRetryTask?.cancel()
+        networkRetryTask = nil
         demoProgressTask?.cancel()
         demoProgressTask = nil
         crossfadeDeck.cancelAll(restoreVolumeOn: player)
@@ -1317,11 +1464,27 @@ final class PlayerStore {
     }
 
     func retryPlayback() {
+        performRetry(
+            resumeAt: progress,
+            listened: accumulatedPlaybackTime,
+            qualified: hasQualifiedCurrentPlay,
+            preservingAutoRetryState: false
+        )
+    }
+
+    private func performRetry(
+        resumeAt target: TimeInterval,
+        listened: TimeInterval,
+        qualified: Bool,
+        preservingAutoRetryState: Bool
+    ) {
         guard let currentSong else { return }
-        let target = progress
-        let listened = accumulatedPlaybackTime
-        let qualified = hasQualifiedCurrentPlay
-        loadCurrentSong(currentSong, autoplay: false, restoring: true)
+        loadCurrentSong(
+            currentSong,
+            autoplay: false,
+            restoring: true,
+            preservingAutoRetryState: preservingAutoRetryState
+        )
         accumulatedPlaybackTime = listened
         hasQualifiedCurrentPlay = qualified
         progress = target
@@ -1348,6 +1511,9 @@ final class PlayerStore {
         pendingSeekTarget = nil
         shouldResumeAfterInterruption = false
         restoreTimeoutTask?.cancel()
+        networkRetryTask?.cancel()
+        networkRetryTask = nil
+        hasAutoRetriedCurrentTrack = false
         flacSwapSeekTask?.cancel()
         flacSwapSeekTask = nil
         remoteSeekCoalesceTask?.cancel()
@@ -1409,7 +1575,7 @@ final class PlayerStore {
         flacSwapSeekTask?.cancel()
         flacSwapSeekTask = nil
 
-        if !(activeStreamWasCellular && activeStreamQuality.isTranscoded),
+        if !((activeStreamWasCellular || activeStreamWasRemote) && activeStreamQuality.isTranscoded),
            Self.isStreamingFLAC(currentSong),
            !isPlayingLocalALAC {
             seekStreamingFLACViaLosslessCache(
@@ -1923,15 +2089,16 @@ final class PlayerStore {
             object: item,
             queue: .main
         ) { [weak self] notification in
-            let message = (notification.userInfo?[
+            let error = notification.userInfo?[
                 AVPlayerItemFailedToPlayToEndTimeErrorKey
-            ] as? Error)?.localizedDescription
+            ] as? Error
+            let message = error?.localizedDescription
             Task { @MainActor [weak self] in
                 guard let self,
                       self.playbackGeneration == generation else {
                     return
                 }
-                self.handlePlaybackFailure(message: message)
+                self.handlePlaybackFailure(message: message, error: error)
             }
         }
 
@@ -1940,7 +2107,8 @@ final class PlayerStore {
             options: [.initial, .new]
         ) { [weak self] item, _ in
             let status = item.status
-            let message = item.error?.localizedDescription
+            let error = item.error
+            let message = error?.localizedDescription
             let itemDuration = item.duration.seconds
             Task { @MainActor [weak self] in
                 guard let self,
@@ -1950,7 +2118,8 @@ final class PlayerStore {
                 self.handleItemStatus(
                     status,
                     duration: itemDuration,
-                    errorMessage: message
+                    errorMessage: message,
+                    error: error
                 )
             }
         }
@@ -2025,7 +2194,8 @@ final class PlayerStore {
               let item = standby.currentItem, item.status == .readyToPlay,
               let url = (item.asset as? AVURLAsset)?.url else { return nil }
         let policy = currentStreamingPolicy()
-        let cached = Self.isStreamingFLAC(song) && !(policy.isCellular && policy.quality.isTranscoded)
+        let isConstrained = isConstrainedRoute(policy: policy)
+        let cached = Self.isStreamingFLAC(song) && !(isConstrained && policy.quality.isTranscoded)
             ? LosslessFLACCache.shared.cachedALACURL(for: song.id) : nil
         guard url == (cached ?? resolvedPlaybackURL(for: song, policy: policy)) else { return nil }
         preparedFadePlayer = nil
@@ -2059,8 +2229,9 @@ final class PlayerStore {
         clearPreload()
         guard let desiredNext else { return }
         let policy = currentStreamingPolicy()
+        let isConstrained = isConstrainedRoute(policy: policy)
         let nextURL: URL
-        if !(policy.isCellular && policy.quality.isTranscoded),
+        if !(isConstrained && policy.quality.isTranscoded),
            Self.isStreamingFLAC(desiredNext),
            let cachedALAC = LosslessFLACCache.shared.cachedALACURL(for: desiredNext.id) {
             nextURL = cachedALAC
@@ -2126,8 +2297,14 @@ final class PlayerStore {
         currentTrackSeekCount = 0
         currentTrackPauseCount = 0
         let policy = currentStreamingPolicy()
+        let isRemote = isRemoteRouteActive
+        let isConstrained = policy.isCellular || isRemote
+        hasAutoRetriedCurrentTrack = false
         activeStreamWasCellular = policy.isCellular
-        activeStreamQuality = policy.isCellular ? policy.quality : .originalLossless
+        activeStreamWasRemote = isRemote
+        activeStreamQuality = isConstrained ? policy.quality : .originalLossless
+        let keptFLACIDs = Set([song.id, nextSong?.id].compactMap { $0 })
+        LosslessFLACCache.shared.cancelAllExcept(keeping: keptFLACIDs)
         isPlayingLocalALAC = (item.asset as? AVURLAsset)?.url.isFileURL == true
             && Self.isStreamingFLAC(song)
         if !isPlayingLocalALAC, shouldPrefetchFLAC(for: song, policy: policy) {
@@ -2176,10 +2353,12 @@ final class PlayerStore {
     private func handleItemStatus(
         _ status: AVPlayerItem.Status,
         duration itemDuration: TimeInterval,
-        errorMessage: String?
+        errorMessage: String?,
+        error: Error? = nil
     ) {
         switch status {
         case .readyToPlay:
+            hasAutoRetriedCurrentTrack = false
             PlaybackDiagnosticsLog.shared.record(
                 category: "AVPlayer",
                 event: "itemReadyToPlay",
@@ -2217,7 +2396,7 @@ final class PlayerStore {
             playbackErrorMessage = nil
             updateNowPlayingInfo(force: true)
         case .failed:
-            handlePlaybackFailure(message: errorMessage)
+            handlePlaybackFailure(message: errorMessage, error: error)
         case .unknown:
             break
         @unknown default:
@@ -2225,12 +2404,108 @@ final class PlayerStore {
         }
     }
 
-    private func handlePlaybackFailure(message: String?) {
+    /// Exposed for deterministic unit testing of 1-shot transient network recovery.
+    func simulatePlaybackFailureForTesting(error: Error? = nil, message: String? = nil) {
+        handlePlaybackFailure(message: message ?? error?.localizedDescription, error: error)
+    }
+
+    /// Detects transient network timeouts or disconnects (including wrapped AVFoundation
+    /// underlying NSErrors) eligible for a single automatic route re-probe & resume.
+    nonisolated static func isTransientNetworkError(error: Error?, message: String?) -> Bool {
+        let transientCodes: Set<Int> = [
+            NSURLErrorTimedOut,
+            NSURLErrorCannotFindHost,
+            NSURLErrorCannotConnectToHost,
+            NSURLErrorNetworkConnectionLost,
+            NSURLErrorDNSLookupFailed,
+            NSURLErrorNotConnectedToInternet,
+            NSURLErrorInternationalRoamingOff,
+            NSURLErrorDataNotAllowed,
+        ]
+        var cursor = error as NSError?
+        var depth = 0
+        while let current = cursor, depth < 5 {
+            if current.domain == NSURLErrorDomain, transientCodes.contains(current.code) {
+                return true
+            }
+            cursor = current.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        guard let lower = message?.lowercased(), !lower.isEmpty else {
+            return false
+        }
+        let needles = [
+            "timed out",
+            "请求超时",
+            "connection was lost",
+            "网络连接已中断",
+            "could not connect",
+            "无法连接",
+            "network connection",
+            "似乎已断开与互联网的连接",
+            "offline",
+        ]
+        return needles.contains { lower.contains($0) }
+    }
+
+    private func handlePlaybackFailure(message: String?, error: Error? = nil) {
         // KVO and AVPlayerItemFailedToPlayToEndTime can describe the same failure.
         guard failedItemGeneration != playbackGeneration else { return }
         failedItemGeneration = playbackGeneration
         pendingHeartbeatAdvance = nil
         playsAfterRestore = false
+
+        let canAutoRecover = !isDemoPlayback
+            && !hasAutoRetriedCurrentTrack
+            && currentSong != nil
+            && onTransientNetworkFailure != nil
+            && Self.isTransientNetworkError(error: error, message: message)
+        if canAutoRecover,
+           let song = currentSong,
+           let recoverHandler = onTransientNetworkFailure {
+            hasAutoRetriedCurrentTrack = true
+            let resumeTarget = max(pendingRestoreProgress ?? 0, progress)
+            let listened = accumulatedPlaybackTime
+            let qualified = hasQualifiedCurrentPlay
+            let expectedIntent = playbackIntentRevision
+            isBuffering = true
+            playbackErrorMessage = nil
+            restoreTimeoutTask?.cancel()
+            PlaybackDiagnosticsLog.shared.record(
+                category: "Player",
+                event: "networkAutoRetryStart",
+                fields: [
+                    "songID": song.id,
+                    "message": message ?? "unknown",
+                    "progress": PlaybackDiagnosticsLog.fmtSeconds(resumeTarget),
+                    "route": activeStreamWasRemote ? "remote" : "lan",
+                    "networkType": NetworkPathMonitor.shared.isCellular ? "cellular" : "wifi",
+                    "streamHost": song.streamURL.host ?? "unknown",
+                ]
+            )
+            networkRetryTask?.cancel()
+            networkRetryTask = Task { @MainActor [weak self] in
+                let refreshedClient = await recoverHandler()
+                guard let self,
+                      !Task.isCancelled,
+                      self.playbackIntentRevision == expectedIntent,
+                      self.currentSong?.id == song.id else {
+                    return
+                }
+                self.networkRetryTask = nil
+                if let refreshedClient {
+                    self.refreshQueueURLs(using: refreshedClient)
+                }
+                self.performRetry(
+                    resumeAt: resumeTarget,
+                    listened: listened,
+                    qualified: qualified,
+                    preservingAutoRetryState: true
+                )
+            }
+            return
+        }
+
         PlaybackDiagnosticsLog.shared.record(
             category: "Player",
             event: "playbackFailure",
@@ -2238,6 +2513,7 @@ final class PlayerStore {
                 "songID": currentSong?.id ?? "nil",
                 "message": message ?? "unknown",
                 "progress": PlaybackDiagnosticsLog.fmtSeconds(progress),
+                "route": activeStreamWasRemote ? "remote" : "lan",
                 "networkType": NetworkPathMonitor.shared.isCellular ? "cellular" : "wifi",
                 "streamHost": currentSong?.streamURL.host ?? "unknown",
             ]

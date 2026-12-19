@@ -309,7 +309,7 @@ final class PersonalDataVaultStore {
             history: history,
             behavior: behavior
         )
-        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.8.1"
+        let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0"
         let envelope = VaultSyncEnvelope(
             accountHash: hash,
             deviceModel: "iPhone",

@@ -6,6 +6,13 @@ import MediaPlayer
 nonisolated struct AudioQualityBadge: Equatable, Hashable, Sendable {
     let label: String
     let isLossless: Bool
+    let detail: String?
+
+    init(label: String, isLossless: Bool, detail: String? = nil) {
+        self.label = label
+        self.isLossless = isLossless
+        self.detail = detail
+    }
 }
 
 nonisolated struct NowPlayingSong: Identifiable, Hashable, Sendable {

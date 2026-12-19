@@ -173,6 +173,35 @@ struct SubsonicClient: Sendable {
         } ?? []
     }
 
+    /// 获取艺人扩展资料与原生写真图（OpenSubsonic / Navidrome `getArtistInfo2`）。
+    func artistInfo(id: String) async throws -> SubsonicArtistInfo {
+        if demoState != nil { return .empty }
+        let resp: SubsonicResponse = try await request(
+            "getArtistInfo2",
+            params: [
+                "id": id,
+                "count": "0",
+            ]
+        )
+        guard let info = resp.artistInfo2 else { return .empty }
+        func resolvedURL(_ raw: String?) -> URL? {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            if let absolute = URL(string: trimmed), absolute.scheme != nil {
+                return absolute
+            }
+            return URL(string: trimmed, relativeTo: baseURL)?.absoluteURL
+        }
+        return SubsonicArtistInfo(
+            biography: SubsonicArtistInfo.cleanedBiography(info.biography),
+            smallImageURL: resolvedURL(info.smallImageUrl),
+            mediumImageURL: resolvedURL(info.mediumImageUrl),
+            largeImageURL: resolvedURL(info.largeImageUrl)
+        )
+    }
+
     /// 播放列表目录。
     func playlists() async throws -> [SubsonicPlaylist] {
         if let demoState { return demoState.playlists }

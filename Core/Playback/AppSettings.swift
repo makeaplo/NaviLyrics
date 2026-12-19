@@ -708,19 +708,19 @@ nonisolated enum CellularStreamingQuality: String, CaseIterable, Identifiable, S
 
     var title: String {
         switch self {
-        case .originalLossless: "无损原格式（默认）"
-        case .aac320: "AAC 320 kbps"
-        case .aac192: "AAC 192 kbps"
-        case .mp3_320: "MP3 320 kbps"
+        case .originalLossless: "原声无损（默认）"
+        case .aac320: "高清省流（AAC 320k）"
+        case .aac192: "标准省流（AAC 192k）"
+        case .mp3_320: "通用高清（MP3 320k）"
         }
     }
 
     var shortSummary: String {
         switch self {
-        case .originalLossless: "5G 无损"
-        case .aac320: "5G AAC 320k"
-        case .aac192: "5G AAC 192k"
-        case .mp3_320: "5G MP3 320k"
+        case .originalLossless: "外出无损"
+        case .aac320: "外出高清"
+        case .aac192: "外出标准"
+        case .mp3_320: "外出高清"
         }
     }
 

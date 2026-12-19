@@ -71,7 +71,7 @@ struct PlaybackHistoryEvent: Identifiable {
 @MainActor
 @Observable
 final class ListeningHistoryStore {
-    static let maximumStoredItems = 100
+    static let maximumStoredItems = 2_000
 
     private struct PersistedHistory: Codable {
         var entriesByServer: [String: [ListeningHistoryItem]] = [:]

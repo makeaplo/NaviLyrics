@@ -25,7 +25,7 @@ struct AIMusicInsightSheet: View {
                     if isLoading {
                         VStack(spacing: 12) {
                             ProgressView()
-                            Text("正在由 DeepSeek 撰写客观与主观赏析…")
+                            Text("正在生成音乐赏析…")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
                         }
@@ -195,7 +195,7 @@ struct AIMusicInsightSheet: View {
         }
 
         guard let configuration = settings.aiConfiguration else {
-            errorMessage = "尚未配置 DeepSeek API Key。请前往「个人中心 → AI 音乐助手」填入 API Key 后即可生成赏析。"
+            errorMessage = "尚未开启 AI 助手，请前往「个人中心 → AI 赏析与意境翻译」完成配置后即可生成赏析。"
             return
         }
 
@@ -422,7 +422,7 @@ struct AIMusicInsightPreviewCard: View {
                             .foregroundStyle(.primary)
                         Text(
                             isLoading
-                                ? "正在由 DeepSeek 自动生成…"
+                                ? "正在生成赏析…"
                                 : (isAIConfigured ? emptyPrompt : unconfiguredPrompt)
                         )
                             .font(.caption)

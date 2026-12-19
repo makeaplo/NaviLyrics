@@ -32,7 +32,7 @@ struct AIAssistantHubView: View {
         return Form {
             // 1. Master Switch & Service Status Card
             Section {
-                Toggle("启用 DeepSeek AI 能力", isOn: $settings.aiEnabled)
+                Toggle("启用 AI 助手", isOn: $settings.aiEnabled)
 
                 if settings.aiEnabled {
                     NavigationLink {
@@ -45,13 +45,13 @@ struct AIAssistantHubView: View {
                                 .frame(width: 28)
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("API 与模型配置")
+                                Text("服务与模型配置")
                                     .font(.body)
                                     .foregroundStyle(.primary)
                                 Text(
                                     settings.aiConfiguration != nil
-                                        ? "已就绪 · \(settings.aiModel)"
-                                        : "待填入 DeepSeek API Key"
+                                        ? "已就绪"
+                                        : "待填入 API Key"
                                 )
                                 .font(.caption)
                                 .foregroundStyle(settings.aiConfiguration != nil ? Color.secondary : Color.orange)
@@ -60,7 +60,7 @@ struct AIAssistantHubView: View {
                     }
                 }
             } footer: {
-                Text("API Key 仅保存在本机系统 Keychain，所有生成结果均永久缓存在本机，同一条内容绝不重复消耗额度。")
+                Text("密钥仅保存在本机安全区域，生成过的赏析和意境翻译都会永久缓存在本机，不会重复消耗额度。")
             }
 
             if settings.aiEnabled {

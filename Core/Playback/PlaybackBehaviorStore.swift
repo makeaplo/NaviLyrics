@@ -62,7 +62,7 @@ nonisolated struct PlaybackBehaviorSummary: Codable, Hashable, Identifiable, Sen
 @MainActor
 @Observable
 final class PlaybackBehaviorStore {
-    static let maximumStoredItems = 500
+    static let maximumStoredItems = 3_000
 
     private struct PersistedBehavior: Codable {
         var entriesByServer: [String: [PlaybackBehaviorSummary]] = [:]
