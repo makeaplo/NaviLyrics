@@ -124,7 +124,8 @@ final class NavidromeSession {
             settings: settings,
             savesCredentials: false,
             canonicalPrimaryServerURL: settings.serverURL,
-            routeLabel: chosen.routeLabel
+            routeLabel: chosen.routeLabel,
+            preservesCheckingStatus: true
         )
     }
 
@@ -287,7 +288,8 @@ final class NavidromeSession {
         settings: AppSettings,
         savesCredentials: Bool = true,
         canonicalPrimaryServerURL: String? = nil,
-        routeLabel: String = "主地址"
+        routeLabel: String = "主地址",
+        preservesCheckingStatus: Bool = false
     ) async -> Bool {
         let cleanServerURL = serverURL.trimmingCharacters(
             in: .whitespacesAndNewlines
@@ -313,7 +315,9 @@ final class NavidromeSession {
 
         invalidateLoad()
         let revision = loadRevision
-        status = .connecting
+        if !preservesCheckingStatus {
+            status = .connecting
+        }
         libraryErrorMessage = nil
         client = nil
         albums = []

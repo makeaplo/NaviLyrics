@@ -61,11 +61,7 @@ struct RootView: View {
                 authenticatedContent
                     .id(session.activeLibraryIdentifier)
             } else if session.status == .checking {
-                VStack(spacing: 16) {
-                    ProgressView()
-                    Text("正在检查音乐库连接…")
-                        .foregroundStyle(.secondary)
-                }
+                SessionLaunchSurface()
             } else {
                 LoginView()
             }
@@ -597,6 +593,51 @@ struct RootView: View {
 
     private var statusAnimation: Animation? {
         reduceMotion ? nil : .easeInOut(duration: 0.22)
+    }
+}
+
+/// Seamless, zero-delay launch transition matching `LaunchBackground` (`UILaunchScreen`).
+/// Keeps the canvas completely clean for fast Wi-Fi launches (< 350ms), and gently fades in
+/// a restrained brand emblem + status note only if network handshake takes longer.
+private struct SessionLaunchSurface: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var showDelayedIndicator = false
+
+    var body: some View {
+        ZStack {
+            NaviTheme.canvasBackground(for: colorScheme)
+                .ignoresSafeArea()
+
+            VStack(spacing: 18) {
+                Image("BrandIcon")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 58, height: 58)
+                    .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                    .shadow(
+                        color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.12),
+                        radius: 14,
+                        y: 6
+                    )
+
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在连接音乐库…")
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .opacity(showDelayedIndicator ? 1 : 0)
+            .scaleEffect(showDelayedIndicator ? 1 : 0.96)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.26), value: showDelayedIndicator)
+        }
+        .task {
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            showDelayedIndicator = true
+        }
     }
 }
 

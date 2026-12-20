@@ -340,6 +340,106 @@ final class NASRouteAndIdentityTests: XCTestCase {
         XCTAssertEqual(profile?.slot, .lateNight)
         XCTAssertGreaterThan(profile?.songAffinities["night-song"] ?? 0, 0.5)
     }
+
+    @MainActor
+    func testSessionRestoreKeepsCheckingStatusWithoutFlashingLoginView() async throws {
+        let suite = "RestoreNoFlash.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppSettings(
+            defaults: defaults,
+            credentialStore: InMemoryCredentialStore(),
+            aiKeyStore: InMemoryCredentialStore(),
+            analyticsTokenStore: InMemoryCredentialStore()
+        )
+        settings.updateConnection(
+            serverURL: "https://music.example.com",
+            username: "makeapp",
+            password: "secret"
+        )
+
+        let transport = SlowInspectableTransport()
+        let session = NavidromeSession(transport: transport)
+        XCTAssertEqual(session.status, .checking)
+
+        let restoreTask = Task {
+            await session.restore(using: settings)
+        }
+        await transport.waitUntilPingStarted()
+        // While restore is mid-handshake, status MUST stay .checking (never .connecting)
+        // so RootView never flashes LoginView before entering Home.
+        XCTAssertEqual(session.status, .checking)
+        XCTAssertFalse(session.isConnecting)
+
+        transport.release()
+        await restoreTask.value
+        XCTAssertEqual(session.status, .connected)
+
+        // Meanwhile, an explicit manual sign-in still exposes .connecting for LoginView's button spinner.
+        let manualTransport = SlowInspectableTransport()
+        let manualSession = NavidromeSession(transport: manualTransport)
+        let signInTask = Task {
+            await manualSession.signIn(
+                serverURL: "https://music.example.com",
+                username: "makeapp",
+                password: "secret",
+                settings: settings,
+                savesCredentials: false
+            )
+        }
+        await manualTransport.waitUntilPingStarted()
+        XCTAssertEqual(manualSession.status, .connecting)
+        XCTAssertTrue(manualSession.isConnecting)
+        manualTransport.release()
+        let ok = await signInTask.value
+        XCTAssertTrue(ok)
+        XCTAssertEqual(manualSession.status, .connected)
+    }
+}
+
+@MainActor
+private final class SlowInspectableTransport: SubsonicTransport {
+    private var pingStarted = false
+    private var released = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitUntilPingStarted() async {
+        if pingStarted { return }
+        await withCheckedContinuation { cont in
+            startWaiters.append(cont)
+        }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for w in waiters { w.resume() }
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = try XCTUnwrap(request.url)
+        if url.path.hasSuffix("ping.view") {
+            pingStarted = true
+            let waiters = startWaiters
+            startWaiters.removeAll()
+            for w in waiters { w.resume() }
+
+            if !released {
+                await withCheckedContinuation { cont in
+                    releaseWaiters.append(cont)
+                }
+            }
+        }
+        let inner: [String: Any] = url.path.hasSuffix("getAlbumList2.view")
+            ? ["status": "ok", "albumList2": ["album": []]]
+            : ["status": "ok"]
+        let body = try JSONSerialization.data(withJSONObject: ["subsonic-response": inner])
+        let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (body, http)
+    }
 }
 
 private final class StubRouteEditTransport: SubsonicTransport, @unchecked Sendable {
