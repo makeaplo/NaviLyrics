@@ -1,9 +1,10 @@
 import SwiftUI
 
-/// Decluttered, always-fresh Home tab ("现在想听什么？"):
-/// Continue Playing, Quick Shuffle ("随便听听"), Personalized Recommendations,
-/// Heavy Rotation ("最近常听"), Rediscover ("久违好歌"), and Recent Plays.
-/// Zero technical clutter (no LAN/Tailscale badges, no background sync progress bars).
+/// Borderless Apple Music-inspired editorial Home tab:
+/// 1. Heartbeat Radio Hero + lightweight utility pills (Weekly Recap, AI Mood Playlist)
+/// 2. "为你推荐" (For You — circadian subtitle, 3-row × 2-page snapping quick picks + Refresh)
+/// 3. "最常循环" (Recency-weighted Heavy Rotation, playCount >= 2, large artwork carousel)
+/// 4. "最近播放" (Strict chronological recent plays with unmistakable relative timestamps)
 struct HomeView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
@@ -35,36 +36,52 @@ struct HomeView: View {
     @State private var isStartingShuffle = false
     @State private var quickShuffleError: String?
     @State private var headerFeatherProgress: Double = 0
+    @State private var viewportWidth: CGFloat = 393
+
+    private var accent: Color {
+        NaviTheme.accent(for: colorScheme)
+    }
+
+    private var primaryInk: Color {
+        NaviTheme.primaryInk(for: colorScheme)
+    }
+
+    private var forYouPageWidth: CGFloat {
+        min(max(268, viewportWidth - 54), 380)
+    }
 
     var body: some View {
         Group {
             if let client = session.client {
-                List {
-                    if let error = session.libraryErrorMessage {
-                        Section {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 28) {
+                        if let error = session.libraryErrorMessage {
                             LibraryRefreshNotice(message: error) {
                                 Task { await session.refreshLibrary() }
                             }
+                            .padding(.horizontal, 20)
                         }
+
+                        heroSection(client: client)
+
+                        forYouSection(client: client)
+
+                        heavyRotationSection(client: client)
+
+                        recentPlaysSection(client: client)
                     }
-
-                    quickListenSection(client: client)
-
-                    if !visibleRecommendations.isEmpty || isLoadingRecommendations || recommendationErrorMessage != nil {
-                        recommendationsSection(client: client)
-                    }
-
-                    heavyRotationSection(client: client)
-
-                    rediscoverSection(client: client)
-
-                    recentPlaysSection(client: client)
+                    .padding(.top, 8)
                 }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
+                .scrollIndicators(.hidden)
                 .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
-                .contentMargins(.top, 4, for: .scrollContent)
-                .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
+                .contentMargins(.bottom, bottomBarClearance + 24, for: .scrollContent)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { newWidth in
+                    if newWidth > 0, abs(viewportWidth - newWidth) > 0.5 {
+                        viewportWidth = newWidth
+                    }
+                }
                 .trackTopHeaderFeather($headerFeatherProgress)
                 .safeAreaInset(edge: .top, spacing: 0) {
                     homeHeaderBar
@@ -85,6 +102,8 @@ struct HomeView: View {
                 }
             } else {
                 ProgressView("正在连接音乐库…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
             }
         }
         .toolbar(.hidden, for: .navigationBar)
@@ -124,13 +143,13 @@ struct HomeView: View {
         }
     }
 
-    // MARK: - Header & Sections
+    // MARK: - Top Greeting Header
 
     private var homeHeaderBar: some View {
         HStack(alignment: .center, spacing: 10) {
             Text(NaviTheme.greeting())
                 .font(.system(size: 30, weight: .bold))
-                .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+                .foregroundStyle(primaryInk)
             Spacer()
             // Reserve trailing space for the fixed RootView PersonalCenterButton
             Color.clear.frame(width: 34, height: 34)
@@ -140,92 +159,84 @@ struct HomeView: View {
         .padding(.bottom, 4)
     }
 
-    private func quickListenSection(client: SubsonicClient) -> some View {
+    // MARK: - Block 1: Heartbeat Hero + Lightweight Utility Pills
+
+    private func heroSection(client: SubsonicClient) -> some View {
         let recap = weeklyRecapPreview
-        let accent = NaviTheme.accent(for: colorScheme)
-        return Section {
-            VStack(spacing: 10) {
-                HeartbeatHeroCard(
-                    isActive: player.isHeartbeatModeEnabled && !player.queue.isEmpty,
-                    isStarting: isStartingShuffle,
-                    isDisabled: isStartingShuffle || session.albums.isEmpty
-                ) {
-                    if player.isHeartbeatModeEnabled, !player.queue.isEmpty {
-                        AnalyticsEventStore.shared.trackUI("open_heartbeat_queue", screen: "home")
-                        showQueueSheet = true
-                    } else {
-                        Task { await startHeartbeatMode(using: client) }
-                    }
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        showAIMoodPlaylist = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(accent)
-                            Text("AI 氛围歌单")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(
-                            NaviTheme.cardSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.6)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(session.albums.isEmpty)
-
-                    Button {
-                        AnalyticsEventStore.shared.trackUI("open_recap", screen: "home")
-                        showRecap = true
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chart.bar.fill")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(accent)
-                            if recap.totalSessions > 0 {
-                                Text("回顾 · \(recap.compactListeningTime)")
-                                    .font(.subheadline.weight(.semibold).monospacedDigit())
-                                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.82)
-                            } else {
-                                Text("本周回顾")
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
-                                    .lineLimit(1)
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(
-                            NaviTheme.cardSurface(for: colorScheme),
-                            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.6)
-                        )
-                        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
+        return VStack(spacing: 10) {
+            HeartbeatHeroCard(
+                isActive: player.isHeartbeatModeEnabled && !player.queue.isEmpty,
+                isStarting: isStartingShuffle,
+                isDisabled: isStartingShuffle || session.albums.isEmpty
+            ) {
+                if player.isHeartbeatModeEnabled, !player.queue.isEmpty {
+                    AnalyticsEventStore.shared.trackUI("open_heartbeat_queue", screen: "home")
+                    showQueueSheet = true
+                } else {
+                    Task { await startHeartbeatMode(using: client) }
                 }
             }
-            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-            .listRowBackground(Color.clear)
+
+            HStack(spacing: 10) {
+                Button {
+                    AnalyticsEventStore.shared.trackUI("open_recap", screen: "home")
+                    showRecap = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chart.bar.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(accent)
+                        if recap.totalSessions > 0 {
+                            Text("本周 · \(recap.compactListeningTime)")
+                                .font(.footnote.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(primaryInk)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.84)
+                        } else {
+                            Text("本周回顾")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(primaryInk)
+                                .lineLimit(1)
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(
+                        NaviTheme.subtlePillSurface(for: colorScheme),
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showAIMoodPlaylist = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(accent)
+                        Text("AI 氛围歌单")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(primaryInk)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(
+                        NaviTheme.subtlePillSurface(for: colorScheme),
+                        in: RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .disabled(session.albums.isEmpty)
+                .opacity(session.albums.isEmpty ? 0.5 : 1)
+            }
         }
+        .padding(.horizontal, 20)
     }
 
     private var weeklyRecapPreview: ListeningRecapReport {
@@ -236,109 +247,280 @@ struct HomeView: View {
         )
     }
 
+    // MARK: - Block 2: For You ("为你推荐")
+
     @ViewBuilder
-    private func recommendationsSection(client: SubsonicClient) -> some View {
+    private func forYouSection(client: SubsonicClient) -> some View {
         let displayedPicks = Array(visibleRecommendations.prefix(6))
-        Section {
-            if isLoadingRecommendations && displayedPicks.isEmpty {
-                HStack {
-                    Spacer()
-                    ProgressView("正在生成本机推荐…")
-                    Spacer()
-                }
-                .listRowBackground(Color.clear)
-            } else if let recommendationErrorMessage, displayedPicks.isEmpty {
-                HStack(spacing: 10) {
-                    Label(recommendationErrorMessage, systemImage: "wifi.exclamationmark")
-                        .font(.footnote)
-                    Spacer()
-                    Button("重试") { recommendationReloadRevision &+= 1 }
-                        .font(.footnote.weight(.semibold))
-                }
-            } else if !displayedPicks.isEmpty {
-                ForEach(Array(displayedPicks.enumerated()), id: \.element.id) { index, recommendation in
+        if !displayedPicks.isEmpty || isLoadingRecommendations || recommendationErrorMessage != nil {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("为你推荐")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(primaryInk)
+
+                    Text("· \(ListeningTimeSlot.current().homeRecommendationsTitle)")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
                     Button {
-                        let snapshot = visibleRecommendations
-                        guard let selected = snapshot.firstIndex(where: { $0.id == recommendation.id }) else { return }
-                        trackRecommendation("recommendation_click", songID: recommendation.id, index: selected)
-                        let queue = snapshot.map {
-                            client.makeNowPlayingSong(from: $0.song)
-                        }
-                        player.load(
-                            queue: queue,
-                            startingAt: selected,
-                            source: .homeRecommend
-                        )
-                        playerPresentation.wrappedValue = true
+                        recommendationRefreshSalt &+= 1
+                        recommendationReloadRevision &+= 1
                     } label: {
-                        HStack(spacing: 12) {
-                            LibraryArtwork(
-                                url: client.coverURL(coverArt: recommendation.song.coverArt, size: 200),
-                                size: 46
-                            )
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(recommendation.song.title)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
-                                    .lineLimit(1)
-                                Text(recommendation.song.artist.isEmpty ? "未知音乐人" : recommendation.song.artist)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer(minLength: 8)
-                            Text(recommendation.reason.shortTag)
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.trianglehead.2.clockwise")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text("换一组")
+                                .font(.subheadline.weight(.medium))
                         }
-                        .padding(.vertical, 2)
-                        .contentShape(.rect)
+                        .foregroundStyle(accent)
                     }
                     .buttonStyle(.plain)
-                    .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
-                    .onAppear {
-                        if visibleImpressions.insert(recommendation.id).inserted {
-                            trackRecommendation("recommendation_impression", songID: recommendation.id, index: index)
-                        }
+                    .disabled(isLoadingRecommendations)
+                    .opacity(isLoadingRecommendations ? 0.45 : 1)
+                }
+                .padding(.horizontal, 20)
+
+                if isLoadingRecommendations && displayedPicks.isEmpty {
+                    HStack {
+                        Spacer()
+                        ProgressView("正在挑选此刻合拍的歌…")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        Spacer()
                     }
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button {
-                            player.enqueue([client.makeNowPlayingSong(from: recommendation.song)], afterCurrent: true)
-                        } label: {
-                            Label("下一首", systemImage: "text.line.first.and.arrowtriangle.forward")
-                        }
-                        .tint(.orange)
+                    .frame(height: 112)
+                } else if let recommendationErrorMessage, displayedPicks.isEmpty {
+                    HStack(spacing: 10) {
+                        Image(systemName: "wifi.exclamationmark")
+                            .foregroundStyle(.orange)
+                        Text(recommendationErrorMessage)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 8)
+                        Button("重试") { recommendationReloadRevision &+= 1 }
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(accent)
                     }
-                    .contextMenu {
-                        Button {
-                            player.enqueue([client.makeNowPlayingSong(from: recommendation.song)], afterCurrent: true)
-                        } label: { Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward") }
-                        Button {
-                            playlistSongsToAdd = [recommendation.song]
-                        } label: { Label("加入歌单", systemImage: "text.badge.plus") }
-                        Divider()
-                        Button {
-                            behavior.setSnoozed(true, songID: recommendation.id)
-                            player.removeAutomaticUpcoming(songID: recommendation.id)
-                            trackRecommendation("recommendation_snooze", songID: recommendation.id, index: index)
-                        } label: { Label("30 天内不推荐这首歌", systemImage: "moon.zzz") }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(
+                        NaviTheme.subtlePillSurface(for: colorScheme),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .padding(.horizontal, 20)
+                } else {
+                    let pages = recommendationPages(from: displayedPicks)
+                    if pages.count == 1, let singlePage = pages.first {
+                        VStack(spacing: 0) {
+                            ForEach(Array(singlePage.enumerated()), id: \.element.id) { rowIndex, rec in
+                                recommendationRow(rec, index: rowIndex, client: client)
+                                if rowIndex < singlePage.count - 1 {
+                                    rowDivider(leadingInset: 62)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: 14) {
+                                ForEach(Array(pages.enumerated()), id: \.offset) { pageIndex, page in
+                                    VStack(spacing: 0) {
+                                        ForEach(Array(page.enumerated()), id: \.element.id) { rowIndex, rec in
+                                            let globalIndex = pageIndex * 3 + rowIndex
+                                            recommendationRow(rec, index: globalIndex, client: client)
+                                            if rowIndex < page.count - 1 {
+                                                rowDivider(leadingInset: 62)
+                                            }
+                                        }
+                                    }
+                                    .frame(width: forYouPageWidth, alignment: .leading)
+                                }
+                            }
+                            .padding(.horizontal, 20)
+                            .scrollTargetLayout()
+                        }
+                        .scrollTargetBehavior(.viewAligned)
                     }
                 }
             }
-        } header: {
-            HStack {
-                Text(ListeningTimeSlot.current().homeRecommendationsTitle)
-                Spacer()
-                Button("换一组") {
-                    recommendationRefreshSalt &+= 1
-                    recommendationReloadRevision &+= 1
+        } else if !session.albums.isEmpty {
+            // Cold-start fallback for brand-new installs with zero history/favorites yet
+            let discoveryAlbums = Array(session.albums.prefix(12).suffix(6))
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .firstTextBaseline) {
+                    Text("为你推荐")
+                        .font(.system(size: 20, weight: .bold))
+                        .foregroundStyle(primaryInk)
+                    Text("· 先挑一张听听")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
                 }
-                .font(.caption.weight(.semibold))
-                .disabled(isLoadingRecommendations)
+                .padding(.horizontal, 20)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(alignment: .top, spacing: 14) {
+                        ForEach(discoveryAlbums) { album in
+                            NavigationLink(value: album) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    LibraryArtwork(
+                                        url: client.coverURL(coverArt: album.coverArt, size: 320),
+                                        size: 136
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 136 * 0.13)
+                                            .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
+                                    )
+                                    .shadow(
+                                        color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
+                                        radius: 10,
+                                        y: 5
+                                    )
+
+                                    Text(album.title)
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(primaryInk)
+                                        .lineLimit(1)
+
+                                    Text(album.artist.isEmpty ? "未知音乐人" : album.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                .frame(width: 136, alignment: .leading)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 4)
+                }
+                .scrollClipDisabled()
             }
         }
     }
+
+    private func recommendationPages(
+        from picks: [PersonalizedRecommendation]
+    ) -> [[PersonalizedRecommendation]] {
+        stride(from: 0, to: picks.count, by: 3).map { start in
+            Array(picks[start..<min(start + 3, picks.count)])
+        }
+    }
+
+    private func recommendationRow(
+        _ recommendation: PersonalizedRecommendation,
+        index: Int,
+        client: SubsonicClient
+    ) -> some View {
+        let artistName = recommendation.song.artist.isEmpty ? "未知音乐人" : recommendation.song.artist
+        let reasonTag = recommendation.reason.shortTag
+
+        return HStack(spacing: 4) {
+            Button {
+                let snapshot = visibleRecommendations
+                guard let selected = snapshot.firstIndex(where: { $0.id == recommendation.id }) else { return }
+                trackRecommendation("recommendation_click", songID: recommendation.id, index: selected)
+                let queue = snapshot.map { client.makeNowPlayingSong(from: $0.song) }
+                player.load(
+                    queue: queue,
+                    startingAt: selected,
+                    source: .homeRecommend
+                )
+                playerPresentation.wrappedValue = true
+            } label: {
+                HStack(spacing: 12) {
+                    LibraryArtwork(
+                        url: client.coverURL(coverArt: recommendation.song.coverArt, size: 200),
+                        size: 50
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 50 * 0.13)
+                            .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
+                    )
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(recommendation.song.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(primaryInk)
+                            .lineLimit(1)
+
+                        HStack(spacing: 4) {
+                            Text(artistName)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if !reasonTag.isEmpty {
+                                Text("·")
+                                    .foregroundStyle(.tertiary)
+                                Text(reasonTag)
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
+                            }
+                        }
+                        .font(.caption)
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                recommendationMenuItems(recommendation, index: index, client: client)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.75))
+                    .frame(width: 30, height: 36)
+                    .contentShape(.rect)
+            }
+            .accessibilityLabel("更多操作")
+        }
+        .onAppear {
+            if visibleImpressions.insert(recommendation.id).inserted {
+                trackRecommendation("recommendation_impression", songID: recommendation.id, index: index)
+            }
+        }
+        .contextMenu {
+            recommendationMenuItems(recommendation, index: index, client: client)
+        }
+    }
+
+    @ViewBuilder
+    private func recommendationMenuItems(
+        _ recommendation: PersonalizedRecommendation,
+        index: Int,
+        client: SubsonicClient
+    ) -> some View {
+        Button {
+            player.enqueue([client.makeNowPlayingSong(from: recommendation.song)], afterCurrent: true)
+        } label: {
+            Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
+        Button {
+            playlistSongsToAdd = [recommendation.song]
+        } label: {
+            Label("加入歌单", systemImage: "text.badge.plus")
+        }
+        Divider()
+        Button {
+            behavior.setSnoozed(true, songID: recommendation.id)
+            player.removeAutomaticUpcoming(songID: recommendation.id)
+            trackRecommendation("recommendation_snooze", songID: recommendation.id, index: index)
+        } label: {
+            Label("30 天内不推荐这首歌", systemImage: "moon.zzz")
+        }
+    }
+
+    // MARK: - Block 3: Heavy Rotation ("最常循环")
 
     @ViewBuilder
     private func heavyRotationSection(client: SubsonicClient) -> some View {
@@ -348,247 +530,209 @@ struct HomeView: View {
             limit: 8
         )
         if !heavy.isEmpty {
-            Section {
+            VStack(alignment: .leading, spacing: 12) {
+                editorialSectionHeader(
+                    title: "最常循环",
+                    route: .history(.mostPlayed)
+                )
+
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 12) {
+                    LazyHStack(alignment: .top, spacing: 14) {
                         ForEach(heavy) { item in
                             HomeSquareTrackCard(
                                 title: item.title,
                                 subtitle: item.artist.isEmpty ? "未知音乐人" : item.artist,
-                                detail: "本机播放 \(item.playCount) 次",
-                                artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 300),
-                                size: 116
+                                detail: "循环 \(item.playCount) 次",
+                                artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 320),
+                                size: 136
                             ) {
                                 playHistoryItems(heavy, startingAt: item, using: client, source: .homeHeavyRotation)
                             }
+                            .contextMenu {
+                                historyMenuItems(item, client: client, screen: "home_heavy")
+                            }
                         }
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 20)
                     .padding(.vertical, 4)
                 }
                 .scrollClipDisabled()
-                .listRowInsets(EdgeInsets())
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
-            } header: {
-                HStack {
-                    Text("最近常听")
-                    Spacer()
-                    NavigationLink(value: LibraryRoute.history(.mostPlayed)) {
-                        Text("查看全部")
-                            .font(.caption.weight(.semibold))
-                    }
-                }
             }
         }
     }
 
-    @ViewBuilder
-    private func rediscoverSection(client: SubsonicClient) -> some View {
-        let result = HomeDiscoveryEngine.rediscoverTracks(
-            history: history.items,
-            favorites: favorites.songs,
-            excluding: player.currentSong?.id,
-            limit: 4
-        )
-        if !result.items.isEmpty {
-            Section {
-                ForEach(result.items) { item in
-                    Button {
-                        playRediscover(item, from: result.items, using: client)
-                    } label: {
-                        HStack(spacing: 12) {
-                            LibraryArtwork(
-                                url: client.coverURL(coverArt: item.artworkIdentifier, size: 180),
-                                size: 46
-                            )
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(
-                                    [item.artist, item.album]
-                                        .filter { !$0.isEmpty }
-                                        .joined(separator: " · ")
-                                )
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            }
-                            Spacer(minLength: 8)
-                            if let days = item.daysSinceLastPlay {
-                                Text("\(days) 天前")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button {
-                            playlistSongsToAdd = [
-                                SubsonicSong(
-                                    id: item.id,
-                                    title: item.title,
-                                    artist: item.artist,
-                                    album: item.album,
-                                    duration: item.duration,
-                                    suffix: item.suffix,
-                                    bitRate: item.bitRate,
-                                    coverArt: item.artworkIdentifier,
-                                    isStarred: favorites.isFavorite(songID: item.id)
-                                )
-                            ]
-                            AnalyticsEventStore.shared.trackUI("swipe_add_to_playlist", screen: "home_rediscover")
-                        } label: {
-                            Label("加入歌单", systemImage: "text.badge.plus")
-                        }
-                        .tint(.indigo)
-
-                        Button {
-                            let song = NowPlayingSong(
-                                id: item.id,
-                                title: item.title,
-                                artist: item.artist,
-                                album: item.album,
-                                duration: item.duration,
-                                streamURL: client.streamURL(songID: item.id),
-                                artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 900),
-                                artworkIdentifier: item.artworkIdentifier,
-                                suffix: item.suffix,
-                                bitRate: item.bitRate
-                            )
-                            player.enqueue([song], afterCurrent: true)
-                            AnalyticsEventStore.shared.trackUI("swipe_play_next", screen: "home_rediscover")
-                        } label: {
-                            Label("下一首", systemImage: "text.insert")
-                        }
-                        .tint(.orange)
-                    }
-                    .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
-                }
-            } header: {
-                HStack {
-                    Text(result.kind.title)
-                    Spacer()
-                    Text(result.kind.subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-        } else if !session.albums.isEmpty {
-            // Fresh install fallback: showcase 4 varied albums from the library as "曲库发现"
-            let discoveryAlbums = Array(session.albums.prefix(12).suffix(4))
-            Section {
-                ForEach(discoveryAlbums) { album in
-                    NavigationLink(value: album) {
-                        AlbumRow(
-                            album: album,
-                            artworkURL: client.coverURL(coverArt: album.coverArt, size: 180),
-                            client: client
-                        )
-                    }
-                    .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
-                }
-            } header: {
-                HStack {
-                    Text("曲库发现")
-                    Spacer()
-                    Text("探索你的音乐库")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                }
-            }
-        }
-    }
+    // MARK: - Block 4: Recently Played ("最近播放")
 
     @ViewBuilder
     private func recentPlaysSection(client: SubsonicClient) -> some View {
         let recent = history.recentItems(limit: 4)
         if !recent.isEmpty {
-            Section {
-                ForEach(recent) { item in
-                    Button {
-                        playHistoryItems(recent, startingAt: item, using: client)
-                    } label: {
-                        HStack(spacing: 12) {
-                            LibraryArtwork(
-                                url: client.coverURL(coverArt: item.artworkIdentifier, size: 180),
-                                size: 46
-                            )
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title)
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Text(
-                                    [item.artist, item.album]
-                                        .filter { !$0.isEmpty }
-                                        .joined(separator: " · ")
-                                )
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            }
-                            Spacer(minLength: 8)
-                        }
-                        .contentShape(.rect)
-                    }
-                    .buttonStyle(.plain)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button {
-                            playlistSongsToAdd = [
-                                SubsonicSong(
-                                    id: item.id,
-                                    title: item.title,
-                                    artist: item.artist,
-                                    album: item.album,
-                                    duration: item.duration,
-                                    suffix: item.suffix,
-                                    bitRate: item.bitRate,
-                                    coverArt: item.artworkIdentifier,
-                                    isStarred: favorites.isFavorite(songID: item.id)
-                                )
-                            ]
-                            AnalyticsEventStore.shared.trackUI("swipe_add_to_playlist", screen: "home_recent")
-                        } label: {
-                            Label("加入歌单", systemImage: "text.badge.plus")
-                        }
-                        .tint(.indigo)
+            VStack(alignment: .leading, spacing: 8) {
+                editorialSectionHeader(
+                    title: "最近播放",
+                    route: .history(.recent)
+                )
 
-                        Button {
-                            let song = NowPlayingSong(
-                                id: item.id,
-                                title: item.title,
-                                artist: item.artist,
-                                album: item.album,
-                                duration: item.duration,
-                                streamURL: client.streamURL(songID: item.id),
-                                artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 900),
-                                artworkIdentifier: item.artworkIdentifier,
-                                suffix: item.suffix,
-                                bitRate: item.bitRate
-                            )
-                            player.enqueue([song], afterCurrent: true)
-                            AnalyticsEventStore.shared.trackUI("swipe_play_next", screen: "home_recent")
-                        } label: {
-                            Label("下一首", systemImage: "text.insert")
+                VStack(spacing: 0) {
+                    ForEach(Array(recent.enumerated()), id: \.element.id) { index, item in
+                        recentPlayRow(item, in: recent, client: client)
+                        if index < recent.count - 1 {
+                            rowDivider(leadingInset: 60)
                         }
-                        .tint(.orange)
-                    }
-                    .listRowBackground(NaviTheme.cardSurface(for: colorScheme))
-                }
-            } header: {
-                HStack {
-                    Text("最近播放")
-                    Spacer()
-                    NavigationLink(value: LibraryRoute.history(.recent)) {
-                        Text("查看全部")
-                            .font(.caption.weight(.semibold))
                     }
                 }
+                .padding(.horizontal, 20)
             }
         }
+    }
+
+    private func recentPlayRow(
+        _ item: ListeningHistoryItem,
+        in list: [ListeningHistoryItem],
+        client: SubsonicClient
+    ) -> some View {
+        let isCurrent = player.currentSong?.id == item.id
+        let subtitle = [item.artist, item.album]
+            .filter { !$0.isEmpty }
+            .joined(separator: " · ")
+
+        return HStack(spacing: 4) {
+            Button {
+                playHistoryItems(list, startingAt: item, using: client, source: .homeRecent)
+            } label: {
+                HStack(spacing: 12) {
+                    LibraryArtwork(
+                        url: client.coverURL(coverArt: item.artworkIdentifier, size: 180),
+                        size: 48
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 48 * 0.13)
+                            .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
+                    )
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isCurrent ? accent : primaryInk)
+                            .lineLimit(1)
+
+                        Text(subtitle.isEmpty ? "未知音乐人" : subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if isCurrent {
+                        HStack(spacing: 3) {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 10, weight: .bold))
+                            Text("正在播放")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .foregroundStyle(accent)
+                    } else {
+                        Text(HomeDiscoveryEngine.relativePlayedLabel(from: item.lastPlayedAt))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.vertical, 8)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                historyMenuItems(item, client: client, screen: "home_recent")
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.75))
+                    .frame(width: 30, height: 36)
+                    .contentShape(.rect)
+            }
+            .accessibilityLabel("更多操作")
+        }
+        .contextMenu {
+            historyMenuItems(item, client: client, screen: "home_recent")
+        }
+    }
+
+    @ViewBuilder
+    private func historyMenuItems(
+        _ item: ListeningHistoryItem,
+        client: SubsonicClient,
+        screen: String
+    ) -> some View {
+        Button {
+            let song = NowPlayingSong(
+                id: item.id,
+                title: item.title,
+                artist: item.artist,
+                album: item.album,
+                duration: item.duration,
+                streamURL: client.streamURL(songID: item.id),
+                artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 900),
+                artworkIdentifier: item.artworkIdentifier,
+                suffix: item.suffix,
+                bitRate: item.bitRate
+            )
+            player.enqueue([song], afterCurrent: true)
+            AnalyticsEventStore.shared.trackUI("menu_play_next", screen: screen)
+        } label: {
+            Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
+
+        Button {
+            playlistSongsToAdd = [
+                SubsonicSong(
+                    id: item.id,
+                    title: item.title,
+                    artist: item.artist,
+                    album: item.album,
+                    duration: item.duration,
+                    suffix: item.suffix,
+                    bitRate: item.bitRate,
+                    coverArt: item.artworkIdentifier,
+                    isStarred: favorites.isFavorite(songID: item.id)
+                )
+            ]
+            AnalyticsEventStore.shared.trackUI("menu_add_to_playlist", screen: screen)
+        } label: {
+            Label("加入歌单", systemImage: "text.badge.plus")
+        }
+    }
+
+    // MARK: - Editorial Section Chrome
+
+    private func editorialSectionHeader(title: String, route: LibraryRoute) -> some View {
+        HStack(alignment: .firstTextBaseline) {
+            Text(title)
+                .font(.system(size: 20, weight: .bold))
+                .foregroundStyle(primaryInk)
+
+            Spacer()
+
+            NavigationLink(value: route) {
+                HStack(spacing: 3) {
+                    Text("查看全部")
+                        .font(.subheadline.weight(.medium))
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.bold))
+                }
+                .foregroundStyle(accent)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 20)
+    }
+
+    private func rowDivider(leadingInset: CGFloat) -> some View {
+        Rectangle()
+            .fill(NaviTheme.hairlineBorder(for: colorScheme))
+            .frame(height: 0.5)
+            .padding(.leading, leadingInset)
     }
 
     // MARK: - Actions & Loading
@@ -613,7 +757,6 @@ struct HomeView: View {
         }
         let fastStart = !candidates.isEmpty
         if candidates.isEmpty {
-            // A single playable album is enough. Later replenishment can use the full catalog.
             for album in session.albums.shuffled().prefix(5) {
                 guard stillRequested(expectedIntent: startIntent) else { return }
                 if let songs = try? await client.songs(inAlbum: album.id), !songs.isEmpty {
@@ -674,30 +817,6 @@ struct HomeView: View {
             )
         }
         player.load(queue: queue, startingAt: index, source: source)
-        playerPresentation.wrappedValue = true
-    }
-
-    private func playRediscover(
-        _ item: RediscoverTrackItem,
-        from items: [RediscoverTrackItem],
-        using client: SubsonicClient
-    ) {
-        guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
-        let queue = items.map { entry in
-            NowPlayingSong(
-                id: entry.id,
-                title: entry.title,
-                artist: entry.artist,
-                album: entry.album,
-                duration: entry.duration,
-                streamURL: client.streamURL(songID: entry.id),
-                artworkURL: client.coverURL(coverArt: entry.artworkIdentifier, size: 900),
-                artworkIdentifier: entry.artworkIdentifier,
-                suffix: entry.suffix,
-                bitRate: entry.bitRate
-            )
-        }
-        player.load(queue: queue, startingAt: index, source: .homeRediscover)
         playerPresentation.wrappedValue = true
     }
 
@@ -795,8 +914,6 @@ struct HomeView: View {
             return
         }
 
-        // Seed immediately with the last persisted snapshot for this account so
-        // cold launches or Muse/catalog refreshes never trap Home on a spinner.
         if !force,
            visibleRecommendations.isEmpty,
            let stale = recommendationCache.fallbackCachedRecommendations() {
@@ -878,16 +995,27 @@ private struct HomeSquareTrackCard: View {
     let size: CGFloat
     let onTap: () -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
+
     var body: some View {
         Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 LibraryArtwork(url: artworkURL, size: size)
-                    .shadow(color: .black.opacity(0.18), radius: 8, y: 4)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: size * 0.13)
+                            .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
+                    )
+                    .shadow(
+                        color: Color.black.opacity(colorScheme == .dark ? 0.36 : 0.14),
+                        radius: 10,
+                        y: 5
+                    )
 
                 Text(title)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
                     .lineLimit(1)
+                    .padding(.top, 2)
 
                 Text(subtitle)
                     .font(.caption)
@@ -895,7 +1023,7 @@ private struct HomeSquareTrackCard: View {
                     .lineLimit(1)
 
                 Text(detail)
-                    .font(.caption2)
+                    .font(.caption2.weight(.medium).monospacedDigit())
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }

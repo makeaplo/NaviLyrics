@@ -397,7 +397,8 @@ struct ForYouView: View {
                                 coverArt: item.artworkIdentifier,
                                 size: 180
                             ),
-                            showsPlayCount: kind == .mostPlayed
+                            kind: kind,
+                            isCurrent: player.currentSong?.id == item.id
                         )
                     }
                     .buttonStyle(.plain)
@@ -467,7 +468,7 @@ enum ListeningHistoryListKind: Hashable {
         case .recent:
             "最近播放"
         case .mostPlayed:
-            "本机常听"
+            "最常循环"
         }
     }
 
@@ -476,7 +477,7 @@ enum ListeningHistoryListKind: Hashable {
         case .recent:
             "播放几首歌后，这里会显示最近播放。"
         case .mostPlayed:
-            "累计播放后，这里会显示本机常听歌曲。"
+            "反复听过几首歌后，这里会显示你最常循环的曲目。"
         }
     }
 }
@@ -488,6 +489,7 @@ struct SmartSongListView: View {
     @Environment(PlayerStore.self) private var player
     @Environment(\.playerPresentation) private var playerPresentation
     @Environment(\.bottomBarClearance) private var bottomBarClearance
+    @Environment(\.colorScheme) private var colorScheme
 
     private var items: [ListeningHistoryItem] {
         switch kind {
@@ -496,7 +498,8 @@ struct SmartSongListView: View {
                 limit: ListeningHistoryStore.maximumStoredItems
             )
         case .mostPlayed:
-            history.mostPlayedItems(
+            HomeDiscoveryEngine.heavyRotationItems(
+                from: history.items,
                 limit: ListeningHistoryStore.maximumStoredItems
             )
         }
@@ -510,9 +513,10 @@ struct SmartSongListView: View {
                 } description: {
                     Text(kind.emptyMessage)
                 }
+                .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
             } else {
-                Section("\(items.count) 首歌曲") {
+                Section {
                     ForEach(items) { item in
                         Button {
                             play(item)
@@ -523,15 +527,25 @@ struct SmartSongListView: View {
                                     coverArt: item.artworkIdentifier,
                                     size: 180
                                 ),
-                                showsPlayCount: kind == .mostPlayed
+                                kind: kind,
+                                isCurrent: player.currentSong?.id == item.id
                             )
                         }
                         .buttonStyle(.plain)
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 7, leading: 20, bottom: 7, trailing: 20))
                     }
+                } header: {
+                    Text("\(items.count) 首歌曲")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .textCase(nil)
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
         .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .navigationTitle(kind.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -570,23 +584,44 @@ struct SmartSongListView: View {
 private struct ListeningHistoryRow: View {
     let item: ListeningHistoryItem
     let artworkURL: URL?
-    let showsPlayCount: Bool
+    let kind: ListeningHistoryListKind
+    let isCurrent: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let accent = NaviTheme.accent(for: colorScheme)
         HStack(spacing: 12) {
             LibraryArtwork(url: artworkURL, size: 48)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 48 * 0.13)
+                        .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
+                )
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.title)
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isCurrent ? accent : NaviTheme.primaryInk(for: colorScheme))
+                    .lineLimit(1)
                 Text(secondaryText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer(minLength: 8)
-            if showsPlayCount {
-                Text("\(item.playCount) 次")
+            if isCurrent && kind == .recent {
+                HStack(spacing: 3) {
+                    Image(systemName: "waveform")
+                        .font(.system(size: 10, weight: .bold))
+                    Text("正在播放")
+                        .font(.caption2.weight(.semibold))
+                }
+                .foregroundStyle(accent)
+            } else if kind == .mostPlayed {
+                Text("循环 \(item.playCount) 次")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            } else {
+                Text(HomeDiscoveryEngine.relativePlayedLabel(from: item.lastPlayedAt))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.tertiary)
             }

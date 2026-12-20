@@ -35,18 +35,27 @@ nonisolated enum RediscoverSectionKind: Equatable, Sendable {
     }
 }
 
-/// Pure local discovery helpers powering the decluttered `HomeView`
-/// ("最近常听" Heavy Rotation & "久违好歌" Rediscover with graceful fallback).
+/// Pure local discovery helpers powering the editorial `HomeView`
+/// ("最常循环" Recency-Weighted Heavy Rotation, "最近播放" relative timestamps,
+/// and legacy "久违好歌" Rediscover helpers).
 nonisolated enum HomeDiscoveryEngine {
     static func heavyRotationItems(
         from history: [ListeningHistoryItem],
         excluding currentSongID: String? = nil,
-        limit: Int = 8
+        limit: Int = 8,
+        minimumPlayCount: Int = 2,
+        now: Date = Date()
     ) -> [ListeningHistoryItem] {
         guard limit > 0 else { return [] }
+        let threshold = max(1, minimumPlayCount)
         return history
-            .filter { $0.id != currentSongID }
+            .filter { $0.id != currentSongID && $0.playCount >= threshold }
             .sorted { lhs, rhs in
+                let lhsScore = heavyRotationScore(for: lhs, now: now)
+                let rhsScore = heavyRotationScore(for: rhs, now: now)
+                if abs(lhsScore - rhsScore) > 0.0001 {
+                    return lhsScore > rhsScore
+                }
                 if lhs.playCount != rhs.playCount {
                     return lhs.playCount > rhs.playCount
                 }
@@ -57,6 +66,58 @@ nonisolated enum HomeDiscoveryEngine {
             }
             .prefix(limit)
             .map { $0 }
+    }
+
+    private static func heavyRotationScore(
+        for item: ListeningHistoryItem,
+        now: Date
+    ) -> Double {
+        let days = max(0, now.timeIntervalSince(item.lastPlayedAt) / 86_400)
+        let recencyMultiplier: Double
+        if days <= 14 {
+            recencyMultiplier = 1.25
+        } else if days <= 30 {
+            recencyMultiplier = 1.10
+        } else if days <= 90 {
+            recencyMultiplier = 1.00
+        } else {
+            recencyMultiplier = 0.85
+        }
+        return Double(item.playCount) * recencyMultiplier
+    }
+
+    /// Concise, unmistakable Chinese relative timestamp for "最近播放" rows
+    /// so users immediately distinguish chronological recency from "最常循环".
+    static func relativePlayedLabel(
+        from date: Date,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let elapsed = now.timeIntervalSince(date)
+        if elapsed < 120 {
+            return "刚刚"
+        }
+        if elapsed < 3_600 {
+            let minutes = max(2, Int(elapsed / 60))
+            return "\(minutes) 分钟前"
+        }
+        if elapsed < 6 * 3_600 || calendar.isDate(date, inSameDayAs: now) {
+            let hours = max(1, Int(elapsed / 3_600))
+            return "\(hours) 小时前"
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "昨天"
+        }
+        let startOfDate = calendar.startOfDay(for: date)
+        let startOfNow = calendar.startOfDay(for: now)
+        let dayDiff = calendar.dateComponents([.day], from: startOfDate, to: startOfNow).day ?? 0
+        if dayDiff > 1 && dayDiff <= 14 {
+            return "\(dayDiff) 天前"
+        }
+        let month = calendar.component(.month, from: date)
+        let day = calendar.component(.day, from: date)
+        return "\(month)月\(day)日"
     }
 
     static func rediscoverTracks(

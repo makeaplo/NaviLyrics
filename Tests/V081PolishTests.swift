@@ -376,6 +376,72 @@ final class V081PolishTests: XCTestCase {
         XCTAssertEqual(fallback?.map(\.id), ["s1"])
     }
 
+    // MARK: - 7. Editorial Home Heavy Rotation & Relative Timestamps
+
+    @MainActor
+    func testHeavyRotationExcludesSinglePlaysAndPrioritizesRecentLoops() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let daysAgo: (Double) -> Date = { now.addingTimeInterval(-$0 * 86_400) }
+
+        let history = [
+            ListeningHistoryItem(id: "once", title: "One Off", artist: "A", album: "Alb", duration: 200, artworkIdentifier: nil, lastPlayedAt: daysAgo(0), playCount: 1),
+            ListeningHistoryItem(id: "stale", title: "Stale Classic", artist: "B", album: "Alb", duration: 200, artworkIdentifier: nil, lastPlayedAt: daysAgo(120), playCount: 9),
+            ListeningHistoryItem(id: "recentLoop", title: "Fresh Obsession", artist: "C", album: "Alb", duration: 200, artworkIdentifier: nil, lastPlayedAt: daysAgo(3), playCount: 8),
+            ListeningHistoryItem(id: "allTime", title: "True Anthem", artist: "D", album: "Alb", duration: 200, artworkIdentifier: nil, lastPlayedAt: daysAgo(40), playCount: 20),
+        ]
+
+        let heavy = HomeDiscoveryEngine.heavyRotationItems(
+            from: history,
+            limit: 8,
+            now: now
+        )
+        // One-off play is excluded; recent 8-play loop (8*1.25=10.0) outranks 120d-old 9-play track (9*0.85=7.65),
+        // while a 20-play anthem (20*1.0=20.0) stays at the top.
+        XCTAssertEqual(heavy.map(\.id), ["allTime", "recentLoop", "stale"])
+    }
+
+    func testRelativePlayedLabelCoversChronologicalBuckets() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 8 * 3600))
+        let now = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 15, minute: 0))
+        )
+
+        XCTAssertEqual(
+            HomeDiscoveryEngine.relativePlayedLabel(from: now.addingTimeInterval(-45), now: now, calendar: calendar),
+            "刚刚"
+        )
+        XCTAssertEqual(
+            HomeDiscoveryEngine.relativePlayedLabel(from: now.addingTimeInterval(-15 * 60), now: now, calendar: calendar),
+            "15 分钟前"
+        )
+        XCTAssertEqual(
+            HomeDiscoveryEngine.relativePlayedLabel(from: now.addingTimeInterval(-3 * 3600), now: now, calendar: calendar),
+            "3 小时前"
+        )
+        let yesterday = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 21, minute: 0))
+        )
+        XCTAssertEqual(
+            HomeDiscoveryEngine.relativePlayedLabel(from: yesterday, now: now, calendar: calendar),
+            "昨天"
+        )
+        let fiveDaysAgo = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 12, day: 15, hour: 10, minute: 0))
+        )
+        XCTAssertEqual(
+            HomeDiscoveryEngine.relativePlayedLabel(from: fiveDaysAgo, now: now, calendar: calendar),
+            "5 天前"
+        )
+        let older = try XCTUnwrap(
+            calendar.date(from: DateComponents(year: 2026, month: 11, day: 28, hour: 10, minute: 0))
+        )
+        XCTAssertEqual(
+            HomeDiscoveryEngine.relativePlayedLabel(from: older, now: now, calendar: calendar),
+            "11月28日"
+        )
+    }
+
     // MARK: - Helpers
 
     private func makeSong(
