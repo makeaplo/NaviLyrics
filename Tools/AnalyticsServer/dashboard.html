@@ -370,6 +370,77 @@
     }
     .issue-actions input { flex: 1; min-width: 180px; }
 
+    .shadow-card {
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--card-2);
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .shadow-diff-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    @media (max-width: 760px) {
+      .shadow-diff-grid { grid-template-columns: 1fr; }
+    }
+    .shadow-diff-col {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .shadow-diff-col-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .shadow-track-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 5px 0;
+      border-top: 1px dashed var(--border);
+      font-size: 13px;
+    }
+    .shadow-track-row:first-of-type { border-top: 0; padding-top: 2px; }
+    .shadow-track-main { min-width: 0; }
+    .shadow-track-title { font-weight: 600; }
+    .shadow-track-meta { font-size: 11.5px; color: var(--muted); }
+    .shadow-metrics-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--muted);
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--card);
+      border: 1px solid var(--border);
+    }
+    .shadow-metrics-strip strong { color: var(--text); }
+    .shadow-details summary {
+      cursor: pointer;
+      font-size: 12px;
+      color: var(--muted);
+      user-select: none;
+    }
+    .shadow-details summary:hover { color: var(--accent); }
+    .btn-verdict-active {
+      outline: 2px solid var(--accent);
+      font-weight: 700;
+    }
+
     .empty {
       text-align: center;
       padding: 28px 12px;
@@ -451,6 +522,9 @@
       <nav class="tabs" role="tablist">
         <button type="button" class="tab-btn active" data-tab="portrait">听歌画像</button>
         <button type="button" class="tab-btn" data-tab="recommendations">推荐效果对照</button>
+        <button type="button" class="tab-btn" data-tab="shadow">
+          影子模式评测 <span id="shadow-badge" class="badge b-amber hidden">0</span>
+        </button>
         <button type="button" class="tab-btn" data-tab="health">播放健康与排障</button>
         <button type="button" class="tab-btn" data-tab="issues">
           曲库异常销项台 <span id="issues-badge" class="badge b-red hidden">0</span>
@@ -568,6 +642,41 @@
           </div>
         </div>
         <div id="feedback-list" class="table-wrap"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2.5: SHADOW MODE EVALUATION -->
+    <section id="tab-shadow" class="tab-panel hidden">
+      <div class="card" style="margin-bottom:14px;">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">特斯拉式影子模式 · 零干扰算法对照台</h2>
+            <div class="card-sub">每次心动模式补队后，手机后台用完全相同的曲库、最近听歌与随机种子默默跑一遍候选策略，绝不改变你实际听到的队列；攒够样本后可在这里统一批改打分。</div>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+            <select id="shadow-exp-select" aria-label="按实验筛选">
+              <option value="all">全部影子实验</option>
+            </select>
+            <div class="seg" id="shadow-filter" role="group" aria-label="影子轮次筛选">
+              <button type="button" data-shadow-filter="diff" class="active">仅有差异</button>
+              <button type="button" data-shadow-filter="pending">待评价</button>
+              <button type="button" data-shadow-filter="all">全部轮次</button>
+              <button type="button" data-shadow-filter="reviewed">已评价</button>
+            </div>
+          </div>
+        </div>
+        <div id="shadow-kpi-strip" class="grid-kpi" style="margin-bottom:0;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">逐轮替换明细与统一验收打分</h2>
+            <div class="card-sub">只高亮「现网原版移出 → 影子候选换入」的差异曲目，并自动核对事后真实完播/跳过（影子避坑 / 预言命中）</div>
+          </div>
+          <span id="shadow-count-label" class="card-sub"></span>
+        </div>
+        <div id="shadow-rounds-list" style="display:flex;flex-direction:column;gap:12px;"></div>
       </div>
     </section>
 
@@ -699,7 +808,7 @@
       playlist: '歌单播放',
       home_recommend: '首页推荐',
       home_rediscover: '久违好歌',
-      home_heavy_rotation: '最近常听',
+      home_heavy_rotation: '最常循环',
       home_recent: '最近播放',
       home_shuffle: '首页随机',
       favorites: '收藏列表',
@@ -720,11 +829,27 @@
       undo: '恢复推荐'
     };
 
+    const STEER_LABELS = {
+      flow: '顺着当前',
+      chill: '深夜舒缓',
+      energy: '能量律动',
+      fresh: '多点新面孔'
+    };
+
+    const VERDICT_LABELS = {
+      shadow_better: '👍 影子换得更好',
+      tie: '➖ 差不多',
+      prod_better: '👎 原版更合胃口',
+      pending: '待评价'
+    };
+
     let state = {
       days: 'all',
       build: 'all',
       tab: 'portrait',
       issueFilter: 'open',
+      shadowFilter: 'diff',
+      shadowExperiment: 'all',
       token: sessionStorage.getItem('nl_analytics_token') || '',
       data: null
     };
@@ -848,6 +973,7 @@
       renderKPIs(d.overview);
       renderPortrait(d.portrait);
       renderRecommendations(d.recommendations);
+      renderShadow(d.shadow);
       renderHealth(d.health);
       renderIssues(d.issues);
       renderMuseStatus(d.muse);
@@ -1285,6 +1411,247 @@
       });
     }
 
+    function renderShadow(shadow) {
+      const badge = document.getElementById('shadow-badge');
+      const expSel = document.getElementById('shadow-exp-select');
+      const kpiWrap = document.getElementById('shadow-kpi-strip');
+      const listWrap = document.getElementById('shadow-rounds-list');
+      const countLbl = document.getElementById('shadow-count-label');
+
+      if (!shadow || !shadow.summary) {
+        badge.classList.add('hidden');
+        kpiWrap.innerHTML = '';
+        listWrap.innerHTML = '<div class="empty">当前 NAS 服务尚未收集到影子模式对照记录。升级到 Build 29 后正常听心动模式，后台会自动静默积累对照样本。</div>';
+        return;
+      }
+
+      const exps = shadow.experiments || [];
+      const prevExp = state.shadowExperiment;
+      expSel.innerHTML = ['<option value="all">全部影子实验</option>'].concat(
+        exps.map(e => `<option value="${esc(e.experimentID)}">${esc(e.experimentName)} (${e.count} 轮)</option>`)
+      ).join('');
+      expSel.value = exps.some(e => e.experimentID === prevExp) ? prevExp : 'all';
+      state.shadowExperiment = expSel.value;
+
+      const allRounds = (shadow.rounds || []).filter(r =>
+        state.shadowExperiment === 'all' ? true : r.experimentID === state.shadowExperiment
+      );
+      const pendingDiffCount = allRounds.filter(r => r.verdict === 'pending' && r.replacedCount > 0).length;
+      if (pendingDiffCount > 0) {
+        badge.textContent = `${pendingDiffCount} 待评`;
+        badge.classList.remove('hidden');
+      } else {
+        badge.classList.add('hidden');
+      }
+
+      const s = shadow.summary;
+      const cf = s.counterfactual || {};
+      const v = s.verdicts || {};
+      const fmtDelta = (a, b, unit = '', digits = 2) => {
+        if (a == null || b == null) return '—';
+        const diff = b - a;
+        const sign = diff > 0 ? '+' : '';
+        return `${a.toFixed(digits)} → ${b.toFixed(digits)}${unit} (${sign}${diff.toFixed(digits)})`;
+      };
+      const simDelta = (s.prodAvgAcousticSim != null && s.shadowAvgAcousticSim != null)
+        ? `${s.prodAvgAcousticSim.toFixed(3)} → ${s.shadowAvgAcousticSim.toFixed(3)}`
+        : '—';
+      const bpmDelta = (s.prodAvgBPMJump != null && s.shadowAvgBPMJump != null)
+        ? `BPM 跨度 ${s.prodAvgBPMJump.toFixed(1)} → ${s.shadowAvgBPMJump.toFixed(1)}`
+        : '尚无足够节拍样本';
+
+      const kpis = [
+        {
+          label: '累计影子对照',
+          val: `${s.totalRounds} 轮`,
+          sub: `有差异 ${s.diffRounds} 轮 · 平均耗时 ${s.avgElapsedMs ?? '—'} ms`
+        },
+        {
+          label: '平均每轮替换',
+          val: s.avgReplacedCount != null ? `${s.avgReplacedCount} 首` : '—',
+          sub: `平均重合率 ${pct(s.avgOverlapRate)}`
+        },
+        {
+          label: '单轮歌手丰富度',
+          val: s.prodAvgUniqueArtists != null && s.shadowAvgUniqueArtists != null
+            ? `${s.prodAvgUniqueArtists} → ${s.shadowAvgUniqueArtists}`
+            : '—',
+          sub: `头号歌手占比 ${pct(s.prodAvgTopArtistShare)} → ${pct(s.shadowAvgTopArtistShare)}`
+        },
+        {
+          label: '声学顺滑度对照',
+          val: simDelta,
+          sub: bpmDelta
+        },
+        {
+          label: '自动反事实战绩',
+          val: `避坑 ${cf.shadowDodges || 0} · 预言 ${cf.shadowProphecies || 0}`,
+          sub: `原版移出曲实际完播 ${cf.prodCompletedRemoved || 0} 首`
+        },
+        {
+          label: '你的统一验收评分',
+          val: v.noRegressionRate != null ? `无损满意 ${pct(v.noRegressionRate)}` : `${s.reviewedRounds || 0} 已评`,
+          sub: `👍 ${v.shadowBetter || 0} · ➖ ${v.tie || 0} · 👎 ${v.prodBetter || 0} · 待评 ${v.pending || 0}`
+        }
+      ];
+      kpiWrap.innerHTML = kpis.map(c => `
+        <div class="card" style="background:var(--card-2);">
+          <div class="kpi-label">${esc(c.label)}</div>
+          <div class="kpi-val" style="font-size:18px;">${esc(c.val)}</div>
+          <div class="kpi-sub">${esc(c.sub)}</div>
+        </div>
+      `).join('');
+
+      const filtered = allRounds.filter(r => {
+        if (state.shadowFilter === 'diff') return r.replacedCount > 0;
+        if (state.shadowFilter === 'pending') return r.verdict === 'pending';
+        if (state.shadowFilter === 'reviewed') return r.verdict !== 'pending';
+        return true;
+      });
+      countLbl.textContent = `显示 ${filtered.length} / ${allRounds.length} 轮`;
+
+      if (!filtered.length) {
+        listWrap.innerHTML = allRounds.length === 0
+          ? '<div class="empty">还没有影子模式记录。在手机上正常开着心动模式听几轮后，这里会自动出现每一轮的原版 vs 影子版对比。</div>'
+          : '<div class="empty">当前筛选条件下没有记录，可切换到「全部轮次」查看 ✓</div>';
+        return;
+      }
+
+      const outcomeBadge = (outcome) => {
+        if (outcome === 'skipped') return '<span class="badge b-red">✕ 你切掉了 · 影子避坑</span>';
+        if (outcome === 'completed') return '<span class="badge b-green">✓ 实际完播</span>';
+        if (outcome === 'prophecy_hit') return '<span class="badge b-green">✨ 后续主动完播</span>';
+        return '';
+      };
+
+      const verdictBadge = (verdict) => {
+        if (verdict === 'shadow_better') return '<span class="badge b-green">👍 影子换得更好</span>';
+        if (verdict === 'tie') return '<span class="badge b-muted">➖ 差不多</span>';
+        if (verdict === 'prod_better') return '<span class="badge b-red">👎 原版更合胃口</span>';
+        return '<span class="badge b-amber">待评价</span>';
+      };
+
+      const renderTrack = (t) => `
+        <div class="shadow-track-row">
+          <div class="shadow-track-main">
+            <div class="shadow-track-title">${esc(t.title || '未知歌曲')}</div>
+            <div class="shadow-track-meta">
+              ${esc(t.artist || '未知歌手')}
+              ${t.bpm ? ` · ${t.bpm} BPM` : ''}
+              ${t.acousticSimilarity != null ? ` · 声学 ${Number(t.acousticSimilarity).toFixed(2)}` : ''}
+              ${t.reason ? ` · ${esc(t.reason)}` : ''}
+            </div>
+          </div>
+          <div style="flex-shrink:0;">${outcomeBadge(t.postOutcome)}</div>
+        </div>
+      `;
+
+      listWrap.innerHTML = filtered.map(r => {
+        const pm = r.prodMetrics || {};
+        const sm = r.shadowMetrics || {};
+        const trigLabel = r.trigger === 'heartbeat_start' ? '启动心动' : '自动补队';
+        const steerLabel = STEER_LABELS[r.steerMode] || r.steerMode || '顺着当前';
+        const seedLine = r.seedTitle ? `种子：《${r.seedTitle}》${r.seedArtist ? ' - ' + r.seedArtist : ''}` : '无固定种子（首轮启动）';
+        const diffBody = r.replacedCount === 0
+          ? `<div class="card-sub" style="padding:6px 2px;">本轮两版排出的 ${r.prodTracks.length} 首歌完全一致（短听阶段或老熟人未达降温阈值，零打扰 ✓）。</div>`
+          : `
+            <div class="shadow-diff-grid">
+              <div class="shadow-diff-col">
+                <div class="shadow-diff-col-title">
+                  <span>现网原版选了 · 影子移出</span>
+                  <span class="badge b-muted">${r.removedTracks.length} 首</span>
+                </div>
+                ${r.removedTracks.map(renderTrack).join('')}
+              </div>
+              <div class="shadow-diff-col">
+                <div class="shadow-diff-col-title">
+                  <span>影子候选换入（${esc(r.experimentName)}）</span>
+                  <span class="badge b-amber">${r.addedTracks.length} 首</span>
+                </div>
+                ${r.addedTracks.map(renderTrack).join('')}
+              </div>
+            </div>
+          `;
+
+        const fullCompareRows = Array.from({ length: Math.max((r.prodTracks || []).length, (r.shadowTracks || []).length) }, (_, idx) => {
+          const p = (r.prodTracks || [])[idx];
+          const sTrack = (r.shadowTracks || [])[idx];
+          const same = p && sTrack && p.songID === sTrack.songID;
+          return `
+            <tr style="${same ? 'opacity:0.65;' : ''}">
+              <td class="mono">${idx + 1}</td>
+              <td>${p ? `${esc(p.title)} <span class="card-sub">— ${esc(p.artist)}</span>` : '—'}</td>
+              <td>${sTrack ? `${esc(sTrack.title)} <span class="card-sub">— ${esc(sTrack.artist)}</span>` : '—'}</td>
+            </tr>
+          `;
+        }).join('');
+
+        return `
+          <div class="shadow-card" data-shadow-id="${esc(r.id)}">
+            <div class="issue-top">
+              <div>
+                <strong>${esc(r.experimentName)}</strong>
+                <span class="card-sub"> · ${esc(fmtTime(r.createdAt))} · ${esc(trigLabel)} · ${esc(steerLabel)} · #${esc(r.buildNumber)}</span>
+              </div>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <span class="badge b-muted">保留 ${r.overlapCount}/${(r.prodTracks || []).length} · 换 ${r.replacedCount} 首</span>
+                ${verdictBadge(r.verdict)}
+              </div>
+            </div>
+            <div class="card-sub">
+              ${esc(seedLine)} · 参考本次连听近 <strong>${r.sessionWindowSize}</strong> 首 · 候选池 ${r.candidateCount} 首 · 影子耗时 ${r.elapsedMs} ms
+            </div>
+            <div class="shadow-metrics-strip">
+              <span>歌手数：<strong>${pm.uniqueArtistCount ?? '—'} → ${sm.uniqueArtistCount ?? '—'} 位</strong></span>
+              <span>头号歌手占比：<strong>${pct(pm.topArtistShare)} → ${pct(sm.topArtistShare)}</strong></span>
+              <span>声学顺滑：<strong>${pm.avgAcousticSimilarity != null ? pm.avgAcousticSimilarity.toFixed(3) : '—'} → ${sm.avgAcousticSimilarity != null ? sm.avgAcousticSimilarity.toFixed(3) : '—'}</strong></span>
+              <span>节奏跨度：<strong>${pm.avgBPMJump != null ? pm.avgBPMJump.toFixed(1) : '—'} → ${sm.avgBPMJump != null ? sm.avgBPMJump.toFixed(1) : '—'} BPM</strong></span>
+            </div>
+            ${diffBody}
+            <details class="shadow-details">
+              <summary>展开完整 ${(r.prodTracks || []).length} 首原版 vs 影子版全量队列</summary>
+              <div class="table-wrap" style="margin-top:8px;">
+                <table>
+                  <thead><tr><th>#</th><th>现网原版（实际播放）</th><th>影子候选（后台预测）</th></tr></thead>
+                  <tbody>${fullCompareRows}</tbody>
+                </table>
+              </div>
+            </details>
+            <div class="issue-actions">
+              <input type="text" class="shadow-note-input" value="${esc(r.verdictNote || '')}" placeholder="可选备注（例如：换进的歌手更舒服 / 这首太跳戏）" />
+              <button type="button" class="btn btn-sm btn-success ${r.verdict === 'shadow_better' ? 'btn-verdict-active' : ''}" data-verdict="shadow_better">👍 换得更好</button>
+              <button type="button" class="btn btn-sm ${r.verdict === 'tie' ? 'btn-verdict-active' : ''}" data-verdict="tie">➖ 差不多</button>
+              <button type="button" class="btn btn-sm btn-warn ${r.verdict === 'prod_better' ? 'btn-verdict-active' : ''}" data-verdict="prod_better">👎 不如原版</button>
+              ${r.verdict !== 'pending' ? `<button type="button" class="btn btn-sm" data-verdict="pending">重置</button>` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      listWrap.querySelectorAll('[data-verdict]').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const card = btn.closest('.shadow-card');
+          const id = card.dataset.shadowId;
+          const note = card.querySelector('.shadow-note-input').value.trim();
+          const verdict = btn.dataset.verdict;
+          btn.disabled = true;
+          try {
+            const res = await fetch('/api/v1/shadow/verdict', {
+              method: 'POST',
+              headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+              body: JSON.stringify({ id, verdict, note })
+            });
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            toast('已保存影子评分：' + (VERDICT_LABELS[verdict] || verdict));
+            await loadDashboard();
+          } catch (err) {
+            toast('评分保存失败：' + (err.message || err));
+            btn.disabled = false;
+          }
+        });
+      });
+    }
+
     // Event bindings
     document.querySelectorAll('.tab-btn').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -1313,6 +1680,30 @@
         document.querySelectorAll('#issue-filter button').forEach(b => b.classList.toggle('active', b === btn));
         if (state.data) renderIssues(state.data.issues);
       });
+    });
+
+    document.querySelectorAll('#shadow-filter button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        state.shadowFilter = btn.dataset.shadowFilter;
+        document.querySelectorAll('#shadow-filter button').forEach(b => b.classList.toggle('active', b === btn));
+        if (state.data) renderShadow(state.data.shadow);
+      });
+    });
+
+    document.getElementById('shadow-exp-select').addEventListener('change', async e => {
+      state.shadowExperiment = e.target.value;
+      try {
+        const params = new URLSearchParams({
+          days: state.days,
+          build: state.build,
+          experiment: state.shadowExperiment
+        });
+        const res = await fetch('/api/v1/shadow?' + params.toString(), { headers: authHeaders() });
+        if (res.ok && state.data) {
+          state.data.shadow = await res.json();
+        }
+      } catch (_) {}
+      if (state.data) renderShadow(state.data.shadow);
     });
 
     document.getElementById('session-search').addEventListener('input', renderSessionTable);

@@ -47,14 +47,70 @@ nonisolated enum TrackLanguageFamily: Equatable, Hashable, Sendable {
     case unknown
 }
 
+/// Immutable candidate scoring knobs used to run zero-impact Tesla-style shadow experiments
+/// alongside production `local-v3` without ever mutating playback queues.
+nonisolated struct RadioShadowPolicy: Equatable, Hashable, Sendable {
+    let experimentID: String
+    let displayName: String
+    /// Number of recent session tracks inspected for cross-round artist fatigue (0 = disabled).
+    let artistCooldownWindow: Int
+    /// Minimum prior appearances inside `artistCooldownWindow` before gentle penalty applies.
+    let artistCooldownThreshold: Int
+    /// Points subtracted per appearance at or above `artistCooldownThreshold`.
+    let artistCooldownStepPenalty: Double
+    /// Additional gentle nudge if a cooling artist is considered for a 2nd slot in the same round.
+    let artistCooldownSecondSlotPenalty: Double
+    /// Hard cap on cross-round penalty so beloved artists are never banned.
+    let artistCooldownMaxPenalty: Double
+
+    /// Production baseline — zero cooldown penalty, bit-for-bit identical to shipping `local-v3`.
+    static let production = RadioShadowPolicy(
+        experimentID: "production",
+        displayName: "现网正式版 (local-v3)",
+        artistCooldownWindow: 0,
+        artistCooldownThreshold: Int.max,
+        artistCooldownStepPenalty: 0,
+        artistCooldownSecondSlotPenalty: 0,
+        artistCooldownMaxPenalty: 0
+    )
+
+    /// Experiment #1: Gentle cross-round artist cooldown during multi-hour sessions.
+    static let artistCooldownV1 = RadioShadowPolicy(
+        experimentID: "artist_cooldown_v1",
+        displayName: "长听跨轮歌手降温 v1",
+        artistCooldownWindow: 24,
+        artistCooldownThreshold: 2,
+        artistCooldownStepPenalty: 6.0,
+        artistCooldownSecondSlotPenalty: 10.0,
+        artistCooldownMaxPenalty: 18.0
+    )
+
+    var isEnabled: Bool {
+        artistCooldownWindow > 0 && (artistCooldownStepPenalty > 0 || artistCooldownSecondSlotPenalty > 0)
+    }
+
+    func penalty(priorSessionCount: Int, currentRoundCount: Int) -> Double {
+        guard isEnabled, priorSessionCount >= artistCooldownThreshold else { return 0 }
+        let excess = priorSessionCount - artistCooldownThreshold + 1
+        var total = min(artistCooldownMaxPenalty, Double(excess) * artistCooldownStepPenalty)
+        if currentRoundCount >= 1 {
+            total += artistCooldownSecondSlotPenalty
+        }
+        return total
+    }
+}
+
 /// A snapshot per request. The ranker never touches the network or mutates the queue.
 nonisolated struct RadioContext: Sendable {
     let seed: NowPlayingSong?
     let recent: [NowPlayingSong]
+    /// Deeper rolling window of recent session tracks (up to 24) used exclusively by shadow/candidate policies.
+    let sessionHistory: [NowPlayingSong]
     let avoidIDs: Set<String>
     let tags: [String: RadioTag]
     let museSnapshot: MuseFeatureSnapshot?
     let steerMode: HeartbeatSteerMode
+    let shadowPolicy: RadioShadowPolicy
     let salt: UInt64
     static let version = "local-v2"
     static let acousticVersion = "local-v3"
@@ -62,13 +118,16 @@ nonisolated struct RadioContext: Sendable {
     init(seed: NowPlayingSong?, recent: [NowPlayingSong], avoidIDs: Set<String>,
          tags: [String: RadioTag] = [:], museSnapshot: MuseFeatureSnapshot? = nil,
          steerMode: HeartbeatSteerMode = .flow,
+         shadowPolicy: RadioShadowPolicy = .production,
          salt: UInt64 = .random(in: .min ... .max)) {
         self.seed = seed
         self.recent = Array(recent.suffix(5))
+        self.sessionHistory = Array(recent.suffix(24))
         self.avoidIDs = avoidIDs
         self.tags = tags
         self.museSnapshot = museSnapshot
         self.steerMode = steerMode
+        self.shadowPolicy = shadowPolicy
         self.salt = salt
     }
 
@@ -716,6 +775,24 @@ nonisolated struct RadioContext: Sendable {
             }
         }
 
+        var sessionArtistCounts = [String: Int]()
+        if shadowPolicy.isEnabled {
+            var seenIDs = Set<String>()
+            for track in sessionHistory.suffix(shadowPolicy.artistCooldownWindow) {
+                seenIDs.insert(track.id)
+                let key = Self.primaryArtistKey(track.artist)
+                if !key.isEmpty {
+                    sessionArtistCounts[key, default: 0] += 1
+                }
+            }
+            if let seed, !seenIDs.contains(seed.id) {
+                let key = Self.primaryArtistKey(seed.artist)
+                if !key.isEmpty {
+                    sessionArtistCounts[key, default: 0] += 1
+                }
+            }
+        }
+
         var result = [PersonalizedRecommendation]()
         var counts = [String: Int]()
 
@@ -821,8 +898,16 @@ nonisolated struct RadioContext: Sendable {
                     score -= 45
                 }
                 let artistKey = Self.primaryArtistKey(song.artist)
-                if !artistKey.isEmpty, counts[artistKey, default: 0] >= 2 {
+                let roundArtistCount = counts[artistKey, default: 0]
+                if !artistKey.isEmpty, roundArtistCount >= 2 {
                     score -= 120
+                }
+                if shadowPolicy.isEnabled, !artistKey.isEmpty {
+                    let priorCount = sessionArtistCounts[artistKey, default: 0]
+                    score -= shadowPolicy.penalty(
+                        priorSessionCount: priorCount,
+                        currentRoundCount: roundArtistCount
+                    )
                 }
 
                 let isKnown = favoriteIDs.contains(song.id) || behavior[song.id]?.hasPositiveSignal == true
@@ -855,5 +940,165 @@ nonisolated struct RadioContext: Sendable {
             result.append(PersonalizedRecommendation(song: selected.song, reason: selected.reason, score: bestScore))
         }
         return result
+    }
+}
+
+/// Pure comparison & metric builder for Tesla-style background shadow recommendation runs.
+nonisolated enum RadioShadowEvaluator {
+    static func buildRecord(
+        policy: RadioShadowPolicy,
+        prodEngine: String,
+        steerMode: HeartbeatSteerMode,
+        trigger: String,
+        seed: NowPlayingSong?,
+        sessionWindowSize: Int,
+        candidateCount: Int,
+        prodSongs: [SubsonicSong],
+        shadowSongs: [SubsonicSong],
+        prodReasons: [String: String],
+        shadowReasons: [String: String],
+        museSnapshot: MuseFeatureSnapshot?,
+        elapsedMs: Double,
+        now: Date = Date()
+    ) -> ShadowEvaluationRecord {
+        let seedFeature = seed.flatMap { museSnapshot?.trustedFeature(for: $0) }
+        let prodSummaries = summarize(
+            songs: prodSongs,
+            reasons: prodReasons,
+            seedFeature: seedFeature,
+            museSnapshot: museSnapshot
+        )
+        let shadowSummaries = summarize(
+            songs: shadowSongs,
+            reasons: shadowReasons,
+            seedFeature: seedFeature,
+            museSnapshot: museSnapshot
+        )
+        let prodIDs = Set(prodSongs.map(\.id))
+        let overlap = shadowSongs.filter { prodIDs.contains($0.id) }.count
+        let replaced = max(0, prodSongs.count - overlap)
+
+        return ShadowEvaluationRecord(
+            id: UUID().uuidString,
+            createdAt: now,
+            experimentID: policy.experimentID,
+            experimentName: policy.displayName,
+            prodEngine: prodEngine,
+            shadowEngine: "\(prodEngine)-shadow:\(policy.experimentID)",
+            steerMode: steerMode.rawValue,
+            trigger: trigger,
+            seedSongID: seed?.id,
+            seedTitle: seed?.title,
+            seedArtist: seed?.artist,
+            sessionWindowSize: sessionWindowSize,
+            candidateCount: candidateCount,
+            overlapCount: overlap,
+            replacedCount: replaced,
+            prodMetrics: computeMetrics(songs: prodSongs, summaries: prodSummaries, museSnapshot: museSnapshot),
+            shadowMetrics: computeMetrics(songs: shadowSongs, summaries: shadowSummaries, museSnapshot: museSnapshot),
+            prodTracks: prodSummaries,
+            shadowTracks: shadowSummaries,
+            elapsedMs: (elapsedMs * 10).rounded() / 10
+        )
+    }
+
+    private static func summarize(
+        songs: [SubsonicSong],
+        reasons: [String: String],
+        seedFeature: MuseTrackFeature?,
+        museSnapshot: MuseFeatureSnapshot?
+    ) -> [ShadowTrackSummary] {
+        var prevFeature = seedFeature
+        return songs.map { song in
+            let feat = museSnapshot?.trustedFeature(for: song)
+            let bpmValue = feat?.bpm.map { Int($0.rounded()) } ?? song.bpm
+            let sim: Double? = {
+                guard let feat, let museSnapshot else { return nil }
+                if let ref = seedFeature ?? prevFeature {
+                    return museSnapshot.cosineSimilarity(from: ref, to: feat).map {
+                        ($0 * 1000).rounded() / 1000
+                    }
+                }
+                return nil
+            }()
+            if let feat { prevFeature = feat }
+            return ShadowTrackSummary(
+                songID: song.id,
+                title: song.title,
+                artist: song.artist,
+                album: song.album,
+                bpm: bpmValue,
+                acousticSimilarity: sim,
+                reason: reasons[song.id]
+            )
+        }
+    }
+
+    private static func computeMetrics(
+        songs: [SubsonicSong],
+        summaries: [ShadowTrackSummary],
+        museSnapshot: MuseFeatureSnapshot?
+    ) -> ShadowRoundMetrics {
+        var artistCounts = [String: Int]()
+        var displayNameByKey = [String: String]()
+        for song in songs {
+            let key = RadioContext.primaryArtistKey(song.artist)
+            let normalizedKey = key.isEmpty ? "unknown" : key
+            artistCounts[normalizedKey, default: 0] += 1
+            if displayNameByKey[normalizedKey] == nil {
+                displayNameByKey[normalizedKey] = song.artist.isEmpty ? "未知歌手" : song.artist
+            }
+        }
+        let topEntry = artistCounts.max { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return lhs.key > rhs.key
+        }
+        let topCount = topEntry?.value ?? 0
+        let topShare = songs.isEmpty ? 0 : (Double(topCount) / Double(songs.count) * 1000).rounded() / 1000
+
+        var pairSims = [Double]()
+        var bpmJumps = [Double]()
+        var adjacentSameArtist = 0
+        for idx in 1..<songs.count {
+            let prev = songs[idx - 1]
+            let curr = songs[idx]
+            if RadioContext.artistsOverlap(prev.artist, curr.artist) {
+                adjacentSameArtist += 1
+            }
+            if let museSnapshot,
+               let f1 = museSnapshot.trustedFeature(for: prev),
+               let f2 = museSnapshot.trustedFeature(for: curr),
+               let sim = museSnapshot.cosineSimilarity(from: f1, to: f2) {
+                pairSims.append(sim)
+            }
+            if let b1 = summaries[idx - 1].bpm, let b2 = summaries[idx].bpm,
+               (30...260).contains(b1), (30...260).contains(b2) {
+                bpmJumps.append(Double(abs(b2 - b1)))
+            }
+        }
+
+        let avgSim: Double? = {
+            let directSims = summaries.compactMap(\.acousticSimilarity)
+            let pool = pairSims.isEmpty ? directSims : pairSims
+            guard !pool.isEmpty else { return nil }
+            let mean = pool.reduce(0, +) / Double(pool.count)
+            return (mean * 1000).rounded() / 1000
+        }()
+        let avgBPMJump: Double? = {
+            guard !bpmJumps.isEmpty else { return nil }
+            let mean = bpmJumps.reduce(0, +) / Double(bpmJumps.count)
+            return (mean * 10).rounded() / 10
+        }()
+
+        return ShadowRoundMetrics(
+            trackCount: songs.count,
+            uniqueArtistCount: artistCounts.count,
+            topArtistName: topEntry.flatMap { displayNameByKey[$0.key] },
+            topArtistCount: topCount,
+            topArtistShare: topShare,
+            avgAcousticSimilarity: avgSim,
+            avgBPMJump: avgBPMJump,
+            adjacentSameArtistCount: adjacentSameArtist
+        )
     }
 }

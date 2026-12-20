@@ -2553,7 +2553,7 @@ final class PlayerStore {
         hasQualifiedCurrentPlay = true
         if let song = currentSong {
             recentQualifiedSongs.append(song)
-            if recentQualifiedSongs.count > 12 { recentQualifiedSongs.removeFirst() }
+            if recentQualifiedSongs.count > 24 { recentQualifiedSongs.removeFirst() }
         }
         emitPlaybackEvent(.qualified)
     }
@@ -2714,7 +2714,7 @@ final class PlayerStore {
             album: song.album,
             durationSeconds: duration > 0 ? duration : song.duration,
             playedSeconds: accumulatedPlaybackTime,
-            sourceContext: currentSourceContext,
+            sourceContext: currentEntryWasRecommended ? .heartbeatMode : currentSourceContext,
             wasSkipped: wasSkipped,
             wasCompleted: wasCompleted,
             networkType: activeStreamWasCellular ? "cellular" : "wifi",

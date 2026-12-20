@@ -191,6 +191,50 @@ nonisolated struct AnalyticsDeviceInfo: Codable, Sendable, Equatable {
     let deviceModel: String
 }
 
+nonisolated struct ShadowTrackSummary: Codable, Sendable, Equatable {
+    let songID: String
+    let title: String
+    let artist: String
+    let album: String
+    let bpm: Int?
+    let acousticSimilarity: Double?
+    let reason: String?
+}
+
+nonisolated struct ShadowRoundMetrics: Codable, Sendable, Equatable {
+    let trackCount: Int
+    let uniqueArtistCount: Int
+    let topArtistName: String?
+    let topArtistCount: Int
+    let topArtistShare: Double
+    let avgAcousticSimilarity: Double?
+    let avgBPMJump: Double?
+    let adjacentSameArtistCount: Int
+}
+
+nonisolated struct ShadowEvaluationRecord: Codable, Sendable, Identifiable, Equatable {
+    let id: String
+    let createdAt: Date
+    let experimentID: String
+    let experimentName: String
+    let prodEngine: String
+    let shadowEngine: String
+    let steerMode: String
+    let trigger: String
+    let seedSongID: String?
+    let seedTitle: String?
+    let seedArtist: String?
+    let sessionWindowSize: Int
+    let candidateCount: Int
+    let overlapCount: Int
+    let replacedCount: Int
+    let prodMetrics: ShadowRoundMetrics
+    let shadowMetrics: ShadowRoundMetrics
+    let prodTracks: [ShadowTrackSummary]
+    let shadowTracks: [ShadowTrackSummary]
+    let elapsedMs: Double
+}
+
 nonisolated struct AnalyticsUploadBatch: Codable, Sendable {
     let schemaVersion: Int
     let batchID: String
@@ -200,6 +244,29 @@ nonisolated struct AnalyticsUploadBatch: Codable, Sendable {
     let listeningSessions: [ListeningSessionRecord]
     let diagnosticLogs: [PlaybackDiagnosticsLog.Entry]
     let trigger: String
+    let shadowEvaluations: [ShadowEvaluationRecord]?
+
+    init(
+        schemaVersion: Int,
+        batchID: String,
+        sentAt: Date,
+        device: AnalyticsDeviceInfo,
+        uiEvents: [UIInteractionEvent],
+        listeningSessions: [ListeningSessionRecord],
+        diagnosticLogs: [PlaybackDiagnosticsLog.Entry],
+        trigger: String,
+        shadowEvaluations: [ShadowEvaluationRecord]? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.batchID = batchID
+        self.sentAt = sentAt
+        self.device = device
+        self.uiEvents = uiEvents
+        self.listeningSessions = listeningSessions
+        self.diagnosticLogs = diagnosticLogs
+        self.trigger = trigger
+        self.shadowEvaluations = shadowEvaluations
+    }
 }
 
 nonisolated struct AnalyticsIngestResponse: Codable, Sendable {
@@ -207,6 +274,7 @@ nonisolated struct AnalyticsIngestResponse: Codable, Sendable {
         let uiEvents: Int
         let listeningSessions: Int
         let diagnosticLogs: Int
+        let shadowEvaluations: Int?
     }
 
     let status: String

@@ -10,6 +10,7 @@ archives (/data/logs/YYYY-MM-DD.jsonl) for easy inspection or AI analysis.
 from __future__ import annotations
 
 import atexit
+from collections import defaultdict
 import datetime as dt
 import gzip
 import io
@@ -40,9 +41,18 @@ INGEST_TOKEN = os.environ.get("NAVILYRICS_INGEST_TOKEN", "").strip()
 MAX_BODY_BYTES = int(os.environ.get("NAVILYRICS_MAX_BODY_BYTES", str(2 * 1024 * 1024)))
 MAX_MUSE_IMPORT_BYTES = int(os.environ.get("NAVILYRICS_MAX_MUSE_IMPORT_BYTES", str(128 * 1024 * 1024)))
 MAX_VAULT_BYTES = int(os.environ.get("NAVILYRICS_MAX_VAULT_BYTES", str(32 * 1024 * 1024)))
-SERVER_VERSION = "0.8.0"
-SCHEMA_MIGRATION = 3
-CAPABILITIES = ["track_issues", "diag_dedupe", "session_v07", "dashboard_v1", "muse_pack_v1", "vault_backup_v1", "vault_user_slots_v2"]
+SERVER_VERSION = "0.9.0"
+SCHEMA_MIGRATION = 4
+CAPABILITIES = [
+    "track_issues",
+    "diag_dedupe",
+    "session_v07",
+    "dashboard_v1",
+    "muse_pack_v1",
+    "vault_backup_v1",
+    "vault_user_slots_v2",
+    "shadow_eval_v1",
+]
 DASHBOARD_HTML_PATH = Path(__file__).resolve().with_name("dashboard.html")
 
 _MUSE_STORE_LOCK = threading.Lock()
@@ -213,11 +223,40 @@ def init_storage() -> sqlite3.Connection:
             note TEXT
         );
 
+        CREATE TABLE IF NOT EXISTS shadow_evaluations (
+            id TEXT PRIMARY KEY,
+            batch_id TEXT NOT NULL,
+            device_id TEXT,
+            created_at TEXT NOT NULL,
+            experiment_id TEXT NOT NULL,
+            experiment_name TEXT NOT NULL,
+            prod_engine TEXT NOT NULL,
+            shadow_engine TEXT NOT NULL,
+            steer_mode TEXT NOT NULL,
+            trigger_source TEXT NOT NULL,
+            seed_song_id TEXT,
+            seed_title TEXT,
+            seed_artist TEXT,
+            session_window_size INTEGER NOT NULL DEFAULT 0,
+            candidate_count INTEGER NOT NULL DEFAULT 0,
+            overlap_count INTEGER NOT NULL DEFAULT 0,
+            replaced_count INTEGER NOT NULL DEFAULT 0,
+            prod_metrics_json TEXT NOT NULL,
+            shadow_metrics_json TEXT NOT NULL,
+            prod_tracks_json TEXT NOT NULL,
+            shadow_tracks_json TEXT NOT NULL,
+            elapsed_ms REAL NOT NULL DEFAULT 0,
+            verdict TEXT NOT NULL DEFAULT 'pending',
+            verdict_note TEXT,
+            verdict_at TEXT
+        );
+
         CREATE INDEX IF NOT EXISTS idx_ui_events_name ON ui_events(name);
         CREATE INDEX IF NOT EXISTS idx_sessions_started ON listening_sessions(started_at);
         CREATE INDEX IF NOT EXISTS idx_sessions_hour ON listening_sessions(hour_of_day);
         CREATE INDEX IF NOT EXISTS idx_diag_category ON diagnostic_logs(category, event);
         CREATE INDEX IF NOT EXISTS idx_track_issues_status ON track_issues(status, created_at);
+        CREATE INDEX IF NOT EXISTS idx_shadow_eval_exp ON shadow_evaluations(experiment_id, created_at);
         """
     )
     existing_cols = {
@@ -342,6 +381,7 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
     ui_events = payload.get("uiEvents") if isinstance(payload.get("uiEvents"), list) else []
     sessions = payload.get("listeningSessions") if isinstance(payload.get("listeningSessions"), list) else []
     diagnostics = payload.get("diagnosticLogs") if isinstance(payload.get("diagnosticLogs"), list) else []
+    shadow_evals = payload.get("shadowEvaluations") if isinstance(payload.get("shadowEvaluations"), list) else []
 
     with DB_LOCK:
         cur = DB_CONN.cursor()
@@ -520,6 +560,49 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
                 ),
             )
 
+        for sh in shadow_evals:
+            if not isinstance(sh, dict):
+                continue
+            sh_id = str(sh.get("id") or "").strip()
+            if not sh_id:
+                continue
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO shadow_evaluations (
+                    id, batch_id, device_id, created_at, experiment_id, experiment_name,
+                    prod_engine, shadow_engine, steer_mode, trigger_source,
+                    seed_song_id, seed_title, seed_artist,
+                    session_window_size, candidate_count, overlap_count, replaced_count,
+                    prod_metrics_json, shadow_metrics_json, prod_tracks_json, shadow_tracks_json,
+                    elapsed_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sh_id,
+                    batch_id,
+                    device_id,
+                    str(sh.get("createdAt") or sent_at),
+                    str(sh.get("experimentID") or "unknown"),
+                    str(sh.get("experimentName") or sh.get("experimentID") or "未命名实验"),
+                    str(sh.get("prodEngine") or "local-v3"),
+                    str(sh.get("shadowEngine") or "shadow"),
+                    str(sh.get("steerMode") or "flow"),
+                    str(sh.get("trigger") or "heartbeat_replenish"),
+                    str(sh.get("seedSongID") or "") or None,
+                    str(sh.get("seedTitle") or "") or None,
+                    str(sh.get("seedArtist") or "") or None,
+                    max(int(sh.get("sessionWindowSize") or 0), 0),
+                    max(int(sh.get("candidateCount") or 0), 0),
+                    max(int(sh.get("overlapCount") or 0), 0),
+                    max(int(sh.get("replacedCount") or 0), 0),
+                    json.dumps(sh.get("prodMetrics") or {}, ensure_ascii=False),
+                    json.dumps(sh.get("shadowMetrics") or {}, ensure_ascii=False),
+                    json.dumps(sh.get("prodTracks") or [], ensure_ascii=False),
+                    json.dumps(sh.get("shadowTracks") or [], ensure_ascii=False),
+                    float(sh.get("elapsedMs") or 0.0),
+                ),
+            )
+
         DB_CONN.commit()
         global _BATCHES_SINCE_CHECKPOINT
         _BATCHES_SINCE_CHECKPOINT += 1
@@ -541,6 +624,7 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
             "uiEvents": len(ui_events),
             "listeningSessions": len(sessions),
             "diagnosticLogs": len(diagnostics),
+            "shadowEvaluations": len(shadow_evals),
         },
     }
 
@@ -707,6 +791,308 @@ def _cutoff_iso(days_param: str) -> str | None:
         return None
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
     return cutoff.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _parse_iso_utc(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    try:
+        cleaned = str(ts).replace("Z", "+00:00")
+        parsed = dt.datetime.fromisoformat(cleaned)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except Exception:
+        return None
+
+
+def set_shadow_verdict(eval_id: str, verdict: str, note: str = "") -> dict[str, Any]:
+    if verdict not in ("shadow_better", "tie", "prod_better", "pending"):
+        verdict = "pending"
+    eval_id = eval_id.strip()
+    if not eval_id:
+        return {"status": "error", "message": "Missing evaluation id"}
+    now = utc_now_iso()
+    verdict_at = None if verdict == "pending" else now
+    clean_note = note.strip()
+    with DB_LOCK:
+        cur = DB_CONN.cursor()
+        cur.execute(
+            "UPDATE shadow_evaluations SET verdict = ?, verdict_note = ?, verdict_at = ? WHERE id = ?",
+            (verdict, clean_note, verdict_at, eval_id),
+        )
+        updated = cur.rowcount
+        DB_CONN.commit()
+    return {"status": "ok", "updated": updated, "id": eval_id, "verdict": verdict, "verdictAt": verdict_at}
+
+
+def build_shadow_report(
+    days_param: str = "all",
+    build_param: str = "all",
+    experiment_filter: str = "all",
+) -> dict[str, Any]:
+    cutoff = _cutoff_iso(days_param)
+    build_filter = build_param.strip() if build_param and build_param.strip() != "all" else None
+    exp_filter = experiment_filter.strip() if experiment_filter and experiment_filter.strip() != "all" else None
+
+    clauses: list[str] = []
+    params: list[Any] = []
+    if cutoff is not None:
+        clauses.append("s.created_at >= ?")
+        params.append(cutoff)
+    if build_filter is not None:
+        clauses.append("b.build_number = ?")
+        params.append(build_filter)
+    if exp_filter is not None:
+        clauses.append("s.experiment_id = ?")
+        params.append(exp_filter)
+    where_sql = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+
+    with DB_LOCK:
+        cur = DB_CONN.cursor()
+        exp_rows = cur.execute(
+            """
+            SELECT experiment_id, MAX(experiment_name), COUNT(*)
+            FROM shadow_evaluations
+            GROUP BY experiment_id
+            ORDER BY MAX(created_at) DESC
+            """
+        ).fetchall()
+        experiments = [
+            {"experimentID": r[0], "experimentName": r[1] or r[0], "count": r[2]}
+            for r in exp_rows
+        ]
+
+        rows = cur.execute(
+            f"""
+            SELECT s.id, s.created_at, s.experiment_id, s.experiment_name,
+                   s.prod_engine, s.shadow_engine, s.steer_mode, s.trigger_source,
+                   s.seed_song_id, s.seed_title, s.seed_artist,
+                   s.session_window_size, s.candidate_count, s.overlap_count, s.replaced_count,
+                   s.prod_metrics_json, s.shadow_metrics_json, s.prod_tracks_json, s.shadow_tracks_json,
+                   s.elapsed_ms, s.verdict, s.verdict_note, s.verdict_at, b.build_number
+            FROM shadow_evaluations s
+            LEFT JOIN batches b ON b.batch_id = s.batch_id
+            {where_sql}
+            ORDER BY s.created_at DESC
+            LIMIT 80
+            """,
+            params,
+        ).fetchall()
+
+        earliest_ts = rows[-1][1] if rows else None
+        sessions_by_song: dict[str, list[tuple[dt.datetime, int, int, float]]] = defaultdict(list)
+        if earliest_ts:
+            sess_rows = cur.execute(
+                """
+                SELECT song_id, started_at, was_completed, was_skipped, played_seconds
+                FROM listening_sessions
+                WHERE started_at >= ?
+                ORDER BY started_at ASC
+                """,
+                (earliest_ts,),
+            ).fetchall()
+            for sid, started_at, was_comp, was_skip, played_sec in sess_rows:
+                parsed = _parse_iso_utc(started_at)
+                if parsed is not None:
+                    sessions_by_song[sid].append(
+                        (parsed, int(was_comp or 0), int(was_skip or 0), float(played_sec or 0.0))
+                    )
+
+    total_rounds = len(rows)
+    diff_rounds = 0
+    overlap_rates: list[float] = []
+    replaced_counts: list[int] = []
+    elapsed_list: list[float] = []
+    prod_unique_artists: list[float] = []
+    shadow_unique_artists: list[float] = []
+    prod_top_shares: list[float] = []
+    shadow_top_shares: list[float] = []
+    prod_sims: list[float] = []
+    shadow_sims: list[float] = []
+    prod_bpm_jumps: list[float] = []
+    shadow_bpm_jumps: list[float] = []
+
+    shadow_dodges = 0
+    prod_completed_removed = 0
+    shadow_prophecies = 0
+
+    verdict_counts = {"shadow_better": 0, "tie": 0, "prod_better": 0, "pending": 0}
+    rounds_out: list[dict[str, Any]] = []
+
+    for r in rows:
+        (
+            eval_id, created_at, exp_id, exp_name,
+            prod_engine, shadow_engine, steer_mode, trigger_source,
+            seed_song_id, seed_title, seed_artist,
+            session_window_size, candidate_count, overlap_count, replaced_count,
+            prod_metrics_raw, shadow_metrics_raw, prod_tracks_raw, shadow_tracks_raw,
+            elapsed_ms, verdict, verdict_note, verdict_at, build_number
+        ) = r
+
+        try:
+            prod_metrics = json.loads(prod_metrics_raw or "{}")
+        except Exception:
+            prod_metrics = {}
+        try:
+            shadow_metrics = json.loads(shadow_metrics_raw or "{}")
+        except Exception:
+            shadow_metrics = {}
+        try:
+            prod_tracks = json.loads(prod_tracks_raw or "[]")
+        except Exception:
+            prod_tracks = []
+        try:
+            shadow_tracks = json.loads(shadow_tracks_raw or "[]")
+        except Exception:
+            shadow_tracks = []
+
+        if replaced_count > 0:
+            diff_rounds += 1
+        track_denom = max(len(prod_tracks), 1)
+        overlap_rates.append(overlap_count / track_denom)
+        replaced_counts.append(replaced_count)
+        elapsed_list.append(float(elapsed_ms or 0.0))
+
+        if isinstance(prod_metrics.get("uniqueArtistCount"), (int, float)):
+            prod_unique_artists.append(float(prod_metrics["uniqueArtistCount"]))
+        if isinstance(shadow_metrics.get("uniqueArtistCount"), (int, float)):
+            shadow_unique_artists.append(float(shadow_metrics["uniqueArtistCount"]))
+        if isinstance(prod_metrics.get("topArtistShare"), (int, float)):
+            prod_top_shares.append(float(prod_metrics["topArtistShare"]))
+        if isinstance(shadow_metrics.get("topArtistShare"), (int, float)):
+            shadow_top_shares.append(float(shadow_metrics["topArtistShare"]))
+        if isinstance(prod_metrics.get("avgAcousticSimilarity"), (int, float)):
+            prod_sims.append(float(prod_metrics["avgAcousticSimilarity"]))
+        if isinstance(shadow_metrics.get("avgAcousticSimilarity"), (int, float)):
+            shadow_sims.append(float(shadow_metrics["avgAcousticSimilarity"]))
+        if isinstance(prod_metrics.get("avgBPMJump"), (int, float)):
+            prod_bpm_jumps.append(float(prod_metrics["avgBPMJump"]))
+        if isinstance(shadow_metrics.get("avgBPMJump"), (int, float)):
+            shadow_bpm_jumps.append(float(shadow_metrics["avgBPMJump"]))
+
+        v_key = verdict if verdict in verdict_counts else "pending"
+        verdict_counts[v_key] += 1
+
+        prod_ids = {t.get("songID") for t in prod_tracks if isinstance(t, dict)}
+        shadow_ids = {t.get("songID") for t in shadow_tracks if isinstance(t, dict)}
+        eval_dt = _parse_iso_utc(created_at)
+
+        removed_tracks: list[dict[str, Any]] = []
+        for t in prod_tracks:
+            if not isinstance(t, dict) or t.get("songID") in shadow_ids:
+                continue
+            item = dict(t)
+            outcome = "unplayed"
+            if eval_dt is not None:
+                horizon_12h = eval_dt + dt.timedelta(hours=12)
+                for s_dt, was_comp, was_skip, _played in sessions_by_song.get(str(t.get("songID") or ""), []):
+                    if eval_dt <= s_dt <= horizon_12h:
+                        if was_skip:
+                            outcome = "skipped"
+                            shadow_dodges += 1
+                            break
+                        if was_comp:
+                            outcome = "completed"
+                            prod_completed_removed += 1
+                            break
+            item["postOutcome"] = outcome
+            removed_tracks.append(item)
+
+        added_tracks: list[dict[str, Any]] = []
+        for t in shadow_tracks:
+            if not isinstance(t, dict) or t.get("songID") in prod_ids:
+                continue
+            item = dict(t)
+            outcome = "unobserved"
+            if eval_dt is not None:
+                horizon_7d = eval_dt + dt.timedelta(days=7)
+                for s_dt, was_comp, _was_skip, _played in sessions_by_song.get(str(t.get("songID") or ""), []):
+                    if eval_dt <= s_dt <= horizon_7d and was_comp:
+                        outcome = "prophecy_hit"
+                        shadow_prophecies += 1
+                        break
+            item["postOutcome"] = outcome
+            added_tracks.append(item)
+
+        rounds_out.append(
+            {
+                "id": eval_id,
+                "createdAt": created_at,
+                "experimentID": exp_id,
+                "experimentName": exp_name,
+                "prodEngine": prod_engine,
+                "shadowEngine": shadow_engine,
+                "steerMode": steer_mode,
+                "trigger": trigger_source,
+                "seedSongID": seed_song_id,
+                "seedTitle": seed_title,
+                "seedArtist": seed_artist,
+                "sessionWindowSize": session_window_size,
+                "candidateCount": candidate_count,
+                "overlapCount": overlap_count,
+                "replacedCount": replaced_count,
+                "prodMetrics": prod_metrics,
+                "shadowMetrics": shadow_metrics,
+                "removedTracks": removed_tracks,
+                "addedTracks": added_tracks,
+                "prodTracks": prod_tracks,
+                "shadowTracks": shadow_tracks,
+                "elapsedMs": round(float(elapsed_ms or 0.0), 1),
+                "verdict": v_key,
+                "verdictNote": verdict_note or "",
+                "verdictAt": verdict_at,
+                "buildNumber": build_number or "?",
+            }
+        )
+
+    def _avg(values: list[float], digits: int = 2) -> float | None:
+        if not values:
+            return None
+        return round(sum(values) / len(values), digits)
+
+    reviewed = verdict_counts["shadow_better"] + verdict_counts["tie"] + verdict_counts["prod_better"]
+    decisive = verdict_counts["shadow_better"] + verdict_counts["prod_better"]
+    shadow_win_rate = round(verdict_counts["shadow_better"] / decisive, 3) if decisive else None
+    no_regression_rate = (
+        round((verdict_counts["shadow_better"] + verdict_counts["tie"]) / reviewed, 3) if reviewed else None
+    )
+
+    return {
+        "status": "ok",
+        "experiments": experiments,
+        "summary": {
+            "totalRounds": total_rounds,
+            "diffRounds": diff_rounds,
+            "reviewedRounds": reviewed,
+            "pendingRounds": verdict_counts["pending"],
+            "avgOverlapRate": _avg(overlap_rates, 3),
+            "avgReplacedCount": _avg([float(x) for x in replaced_counts], 2),
+            "avgElapsedMs": _avg(elapsed_list, 1),
+            "prodAvgUniqueArtists": _avg(prod_unique_artists, 2),
+            "shadowAvgUniqueArtists": _avg(shadow_unique_artists, 2),
+            "prodAvgTopArtistShare": _avg(prod_top_shares, 3),
+            "shadowAvgTopArtistShare": _avg(shadow_top_shares, 3),
+            "prodAvgAcousticSim": _avg(prod_sims, 3),
+            "shadowAvgAcousticSim": _avg(shadow_sims, 3),
+            "prodAvgBPMJump": _avg(prod_bpm_jumps, 1),
+            "shadowAvgBPMJump": _avg(shadow_bpm_jumps, 1),
+            "counterfactual": {
+                "shadowDodges": shadow_dodges,
+                "prodCompletedRemoved": prod_completed_removed,
+                "shadowProphecies": shadow_prophecies,
+            },
+            "verdicts": {
+                "shadowBetter": verdict_counts["shadow_better"],
+                "tie": verdict_counts["tie"],
+                "prodBetter": verdict_counts["prod_better"],
+                "pending": verdict_counts["pending"],
+                "shadowWinRate": shadow_win_rate,
+                "noRegressionRate": no_regression_rate,
+            },
+        },
+        "rounds": rounds_out,
+    }
 
 
 def build_dashboard(days_param: str = "all", build_param: str = "all") -> dict[str, Any]:
@@ -1342,6 +1728,7 @@ def build_dashboard(days_param: str = "all", build_param: str = "all") -> dict[s
         },
         "issues": all_issues,
         "muse": get_muse_store().get_manifest(),
+        "shadow": build_shadow_report(days_param=days_param, build_param=build_param),
     }
 
 
@@ -1435,6 +1822,23 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             if status_filter not in ("open", "resolved", "ignored", "all"):
                 status_filter = "open"
             self._send_json(200, list_track_issues(status_filter))
+            return
+
+        if path == "/api/v1/shadow":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            days_param = (qs.get("days") or ["all"])[0]
+            build_param = (qs.get("build") or ["all"])[0]
+            exp_param = (qs.get("experiment") or ["all"])[0]
+            self._send_json(
+                200,
+                build_shadow_report(
+                    days_param=days_param,
+                    build_param=build_param,
+                    experiment_filter=exp_param,
+                ),
+            )
             return
 
         if path == "/api/v1/muse/manifest":
@@ -1672,7 +2076,13 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
-        if path not in ("/api/v1/ingest", "/api/v1/issues/resolve", "/api/v1/muse/import", "/api/v1/vault/sync"):
+        if path not in (
+            "/api/v1/ingest",
+            "/api/v1/issues/resolve",
+            "/api/v1/shadow/verdict",
+            "/api/v1/muse/import",
+            "/api/v1/vault/sync",
+        ):
             self._send_json(404, {"status": "error", "message": "Not Found"})
             return
 
@@ -1715,6 +2125,12 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
                 result = resolve_track_issues(
                     [str(x) for x in ids],
                     status=str(payload.get("status") or "resolved"),
+                    note=str(payload.get("note") or ""),
+                )
+            elif path == "/api/v1/shadow/verdict":
+                result = set_shadow_verdict(
+                    str(payload.get("id") or ""),
+                    verdict=str(payload.get("verdict") or "pending"),
                     note=str(payload.get("note") or ""),
                 )
             else:

@@ -442,6 +442,173 @@ final class V081PolishTests: XCTestCase {
         )
     }
 
+    // MARK: - 8. Tesla-Style Recommendation Shadow Mode
+
+    func testShadowCooldownPolicyIsZeroForProductionAndShortSessions() {
+        // Production policy never applies any penalty
+        XCTAssertFalse(RadioShadowPolicy.production.isEnabled)
+        XCTAssertEqual(RadioShadowPolicy.production.penalty(priorSessionCount: 10, currentRoundCount: 1), 0)
+
+        // Cooldown v1 leaves short sessions (0-1 plays) untouched, then gently ramps and caps
+        let policy = RadioShadowPolicy.artistCooldownV1
+        XCTAssertEqual(policy.penalty(priorSessionCount: 0, currentRoundCount: 0), 0)
+        XCTAssertEqual(policy.penalty(priorSessionCount: 1, currentRoundCount: 0), 0)
+        XCTAssertEqual(policy.penalty(priorSessionCount: 2, currentRoundCount: 0), 6.0)
+        XCTAssertEqual(policy.penalty(priorSessionCount: 2, currentRoundCount: 1), 16.0)
+        XCTAssertEqual(policy.penalty(priorSessionCount: 3, currentRoundCount: 0), 12.0)
+        XCTAssertEqual(policy.penalty(priorSessionCount: 6, currentRoundCount: 0), 18.0)
+    }
+
+    @MainActor
+    func testShadowEvaluationIncreasesDiversityWhenHeadlinerDominatesSessionHistory() throws {
+        // Build a synthetic catalog with 2 headliner artists + 4 second-tier favorite artists,
+        // all sharing identical acoustic vectors so cooldown cleanly surfaces the second tier.
+        let baseVec: [Float] = [1, 0, 0, 0]
+        var tracksByID: [String: MuseTrackFeature] = [:]
+        var vectors: [Float] = []
+        var catalog: [SubsonicSong] = []
+        var behaviors: [PlaybackBehaviorSummary] = []
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        func addTrack(id: String, artist: String, plays: Int) {
+            let song = makeSong(id: id, title: "Song \(id)", artist: artist, album: "Album \(artist)", duration: 220, year: 2022)
+            let row = catalog.count
+            catalog.append(song)
+            tracksByID[id] = MuseTrackFeature(
+                id: id,
+                row: row,
+                title: song.title,
+                author: artist,
+                album: song.album,
+                bpm: 108,
+                energy: 0.55,
+                energyPct: 0.55,
+                mood: ["pop"]
+            )
+            vectors.append(contentsOf: baseVec)
+            var summary = PlaybackBehaviorSummary(
+                song: NowPlayingSong(
+                    id: id,
+                    title: song.title,
+                    artist: artist,
+                    album: song.album,
+                    duration: song.duration,
+                    streamURL: URL(string: "navi-demo://song/\(id)")!,
+                    artworkURL: nil
+                )
+            )
+            summary.playCount = plays
+            summary.completionCount = plays
+            summary.lastPlayedAt = now.addingTimeInterval(-30 * 86_400)
+            summary.lastCompletedAt = now.addingTimeInterval(-30 * 86_400)
+            behaviors.append(summary)
+        }
+
+        // Headliners A & B have slightly higher all-time plays (15) than second-tier C/D/E/F (12)
+        for i in 1...4 { addTrack(id: "a\(i)", artist: "Headliner A", plays: 15) }
+        for i in 1...4 { addTrack(id: "b\(i)", artist: "Headliner B", plays: 15) }
+        for i in 1...3 { addTrack(id: "c\(i)", artist: "Fav C", plays: 12) }
+        for i in 1...3 { addTrack(id: "d\(i)", artist: "Fav D", plays: 12) }
+        for i in 1...3 { addTrack(id: "e\(i)", artist: "Fav E", plays: 12) }
+        for i in 1...3 { addTrack(id: "f\(i)", artist: "Fav F", plays: 12) }
+
+        let muse = MuseFeatureSnapshot(
+            snapshotID: "test-shadow-snap",
+            generatedAt: "2026-12-21T00:00:00Z",
+            dimensions: 4,
+            tracksByID: tracksByID,
+            vectors: vectors
+        )
+
+        // Simulate a long session where Headliner A & B each already played 4 times recently
+        var recentHistory: [NowPlayingSong] = []
+        for i in 1...4 {
+            recentHistory.append(
+                NowPlayingSong(
+                    id: "hist-a\(i)", title: "Prev A\(i)", artist: "Headliner A", album: "Old",
+                    duration: 210, streamURL: URL(string: "navi-demo://song/hist-a\(i)")!, artworkURL: nil
+                )
+            )
+            recentHistory.append(
+                NowPlayingSong(
+                    id: "hist-b\(i)", title: "Prev B\(i)", artist: "Headliner B", album: "Old",
+                    duration: 210, streamURL: URL(string: "navi-demo://song/hist-b\(i)")!, artworkURL: nil
+                )
+            )
+        }
+
+        let sharedSalt: UInt64 = 42
+        let prodCtx = RadioContext(
+            seed: nil, recent: recentHistory, avoidIDs: [], museSnapshot: muse,
+            steerMode: .flow, shadowPolicy: .production, salt: sharedSalt
+        )
+        let prodSongs = PersonalizedRecommendationEngine.recommend(
+            songs: catalog, behavior: behaviors, favorites: [],
+            excludedSongIDs: [], timeOfDayProfile: nil, radio: prodCtx, now: now, limit: 6
+        ).map(\.song)
+
+        let record = RadioPlanner.evaluateShadowOffMain(
+            policy: .artistCooldownV1,
+            prodEngine: RadioContext.acousticVersion,
+            trigger: "heartbeat_replenish",
+            catalog: catalog,
+            behaviorItems: behaviors,
+            favorites: [],
+            timeOfDayProfile: nil,
+            mutedIDs: [],
+            seed: nil,
+            recent: recentHistory,
+            avoidIDs: [],
+            tags: [:],
+            museSnapshot: muse,
+            steerMode: .flow,
+            salt: sharedSalt,
+            limit: 6,
+            prodSongs: prodSongs,
+            prodReasons: [:],
+            now: now
+        )
+
+        XCTAssertEqual(record.experimentID, "artist_cooldown_v1")
+        XCTAssertGreaterThan(record.replacedCount, 0)
+        XCTAssertGreaterThanOrEqual(record.shadowMetrics.uniqueArtistCount, record.prodMetrics.uniqueArtistCount)
+        let prodHeadlinerCount = record.prodTracks.filter { $0.artist.hasPrefix("Headliner") }.count
+        let shadowHeadlinerCount = record.shadowTracks.filter { $0.artist.hasPrefix("Headliner") }.count
+        XCTAssertLessThan(shadowHeadlinerCount, prodHeadlinerCount)
+    }
+
+    @MainActor
+    func testAnalyticsEventStorePersistsUploadsAndClearsShadowEvaluations() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ShadowStore.\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let suite = "ShadowStoreDefaults.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let store = AnalyticsEventStore(storageDirectory: dir, defaults: defaults)
+        let metrics = ShadowRoundMetrics(
+            trackCount: 1, uniqueArtistCount: 1, topArtistName: "A", topArtistCount: 1,
+            topArtistShare: 1.0, avgAcousticSimilarity: 0.9, avgBPMJump: nil, adjacentSameArtistCount: 0
+        )
+        let rec = ShadowEvaluationRecord(
+            id: "sh-1", createdAt: Date(), experimentID: "artist_cooldown_v1",
+            experimentName: "长听跨轮歌手降温 v1", prodEngine: "local-v3",
+            shadowEngine: "local-v3-shadow:artist_cooldown_v1", steerMode: "flow",
+            trigger: "heartbeat_replenish", seedSongID: nil, seedTitle: nil, seedArtist: nil,
+            sessionWindowSize: 12, candidateCount: 100, overlapCount: 0, replacedCount: 1,
+            prodMetrics: metrics, shadowMetrics: metrics, prodTracks: [], shadowTracks: [], elapsedMs: 5.2
+        )
+        store.recordShadowEvaluation(rec)
+        store.persistNow()
+
+        let reloaded = AnalyticsEventStore(storageDirectory: dir, defaults: defaults)
+        XCTAssertEqual(reloaded.pendingShadowEvaluations.map(\.id), ["sh-1"])
+        let batch = reloaded.makeUploadBatch(trigger: "test")
+        XCTAssertEqual(batch.shadowEvaluations?.map(\.id), ["sh-1"])
+        reloaded.markUploaded(batch: batch)
+        XCTAssertTrue(reloaded.pendingShadowEvaluations.isEmpty)
+    }
+
     // MARK: - Helpers
 
     private func makeSong(

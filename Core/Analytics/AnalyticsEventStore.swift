@@ -12,11 +12,13 @@ final class AnalyticsEventStore {
     private struct DiskSnapshot: Codable {
         var uiEvents: [UIInteractionEvent]
         var listeningSessions: [ListeningSessionRecord]
+        var shadowEvaluations: [ShadowEvaluationRecord]?
         var lastUploadedDiagnosticTimestamp: Date?
     }
 
     private(set) var pendingUIEvents: [UIInteractionEvent] = []
     private(set) var pendingListeningSessions: [ListeningSessionRecord] = []
+    private(set) var pendingShadowEvaluations: [ShadowEvaluationRecord] = []
     /// Permanent rolling local archive (up to 365 days / 4,000 sessions) that is NEVER
     /// cleared on NAS upload, powering Weekly/Monthly Recaps & time-of-day recommendations.
     private(set) var archivedListeningSessions: [ListeningSessionRecord] = []
@@ -25,6 +27,7 @@ final class AnalyticsEventStore {
 
     private let maxPendingUIEvents = 600
     private let maxPendingSessions = 400
+    private let maxPendingShadowEvaluations = 80
     private let maxArchivedSessions = 4_000
     let storageRootDirectory: URL
     private let storageURL: URL
@@ -33,7 +36,7 @@ final class AnalyticsEventStore {
     private var saveTask: Task<Void, Never>?
 
     var pendingEventCount: Int {
-        pendingUIEvents.count + pendingListeningSessions.count
+        pendingUIEvents.count + pendingListeningSessions.count + pendingShadowEvaluations.count
     }
 
     var anonymousDeviceID: String {
@@ -98,6 +101,14 @@ final class AnalyticsEventStore {
         schedulePersist()
     }
 
+    func recordShadowEvaluation(_ record: ShadowEvaluationRecord) {
+        pendingShadowEvaluations.append(record)
+        if pendingShadowEvaluations.count > maxPendingShadowEvaluations {
+            pendingShadowEvaluations.removeFirst(pendingShadowEvaluations.count - maxPendingShadowEvaluations)
+        }
+        schedulePersist()
+    }
+
     func makeUploadBatch(
         trigger: String,
         includeAllDiagnostics: Bool = false,
@@ -135,18 +146,23 @@ final class AnalyticsEventStore {
             uiEvents: pendingUIEvents,
             listeningSessions: pendingListeningSessions,
             diagnosticLogs: diagToSend,
-            trigger: trigger
+            trigger: trigger,
+            shadowEvaluations: pendingShadowEvaluations.isEmpty ? nil : pendingShadowEvaluations
         )
     }
 
     func markUploaded(batch: AnalyticsUploadBatch) {
         let sentUIIDs = Set(batch.uiEvents.map(\.id))
         let sentSessionIDs = Set(batch.listeningSessions.map(\.id))
+        let sentShadowIDs = Set((batch.shadowEvaluations ?? []).map(\.id))
         if !sentUIIDs.isEmpty {
             pendingUIEvents.removeAll { sentUIIDs.contains($0.id) }
         }
         if !sentSessionIDs.isEmpty {
             pendingListeningSessions.removeAll { sentSessionIDs.contains($0.id) }
+        }
+        if !sentShadowIDs.isEmpty {
+            pendingShadowEvaluations.removeAll { sentShadowIDs.contains($0.id) }
         }
         if let newestDiag = batch.diagnosticLogs.map(\.timestamp).max() {
             if let existing = lastUploadedDiagnosticTimestamp {
@@ -161,6 +177,7 @@ final class AnalyticsEventStore {
     func clearPending() {
         pendingUIEvents.removeAll()
         pendingListeningSessions.removeAll()
+        pendingShadowEvaluations.removeAll()
         lastUploadedDiagnosticTimestamp = nil
         persistNow()
     }
@@ -205,6 +222,7 @@ final class AnalyticsEventStore {
         let snapshot = DiskSnapshot(
             uiEvents: pendingUIEvents,
             listeningSessions: pendingListeningSessions,
+            shadowEvaluations: pendingShadowEvaluations.isEmpty ? nil : pendingShadowEvaluations,
             lastUploadedDiagnosticTimestamp: lastUploadedDiagnosticTimestamp
         )
         let encoder = Self.makeEncoder()
@@ -224,6 +242,7 @@ final class AnalyticsEventStore {
            let snapshot = try? decoder.decode(DiskSnapshot.self, from: data) {
             pendingUIEvents = snapshot.uiEvents
             pendingListeningSessions = snapshot.listeningSessions
+            pendingShadowEvaluations = snapshot.shadowEvaluations ?? []
             lastUploadedDiagnosticTimestamp = snapshot.lastUploadedDiagnosticTimestamp
         }
         if let archiveData = try? Data(contentsOf: archiveURL),

@@ -206,7 +206,7 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         code, body = _dispatch(self.srv.AnalyticsHandler, "GET", "/health")
         self.assertEqual(code, 200)
         health = json.loads(body)
-        self.assertEqual(health["serverVersion"], "0.8.0")
+        self.assertEqual(health["serverVersion"], "0.9.0")
         self.assertIn("dashboard_v1", health["capabilities"])
         self.assertIn("muse_pack_v1", health["capabilities"])
         self.assertIn("vault_backup_v1", health["capabilities"])
@@ -669,6 +669,157 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         self.assertIsNotNone(recovered_bytes)
         recovered = json.loads(recovered_bytes.decode("utf-8"))
         self.assertEqual({x["id"] for x in recovered["listeningHistory"]}, {"s-recover"})
+
+    def test_shadow_evaluation_ingest_counterfactual_and_verdict(self) -> None:
+        # 1. Ingest a batch with 1 shadow evaluation + post-round listening sessions
+        batch = {
+            "schemaVersion": 1,
+            "batchID": "batch-shadow-1",
+            "sentAt": "2026-12-21T01:00:00Z",
+            "trigger": "test",
+            "device": {
+                "deviceID": "dev-1",
+                "appVersion": "0.9.1",
+                "buildNumber": "29",
+                "osVersion": "iOS 18",
+                "deviceModel": "iPhone",
+            },
+            "uiEvents": [],
+            "listeningSessions": [
+                # Removed prod track 'p-skip' was skipped by user -> Shadow Dodge!
+                {
+                    "id": "sess-dodge",
+                    "startedAt": "2026-12-21T00:15:00Z",
+                    "endedAt": "2026-12-21T00:15:12Z",
+                    "songID": "p-skip",
+                    "title": "Repeated Song",
+                    "artist": "Headliner",
+                    "album": "A",
+                    "durationSeconds": 220,
+                    "playedSeconds": 12,
+                    "completionRatio": 0.05,
+                    "hourOfDay": 0,
+                    "dayOfWeek": 2,
+                    "isWeekend": False,
+                    "sourceContext": "heartbeat_mode",
+                    "wasSkipped": True,
+                    "wasCompleted": False,
+                    "networkType": "wifi",
+                    "crossfadeUsed": True,
+                    "isHeartbeatMode": True,
+                },
+                # Added shadow track 's-hit' was independently played & completed 1 day later -> Shadow Prophecy!
+                {
+                    "id": "sess-prophecy",
+                    "startedAt": "2026-12-22T02:00:00Z",
+                    "endedAt": "2026-12-22T02:04:00Z",
+                    "songID": "s-hit",
+                    "title": "Hidden Gem",
+                    "artist": "Second Tier Fav",
+                    "album": "B",
+                    "durationSeconds": 240,
+                    "playedSeconds": 238,
+                    "completionRatio": 0.99,
+                    "hourOfDay": 2,
+                    "dayOfWeek": 3,
+                    "isWeekend": False,
+                    "sourceContext": "album",
+                    "wasSkipped": False,
+                    "wasCompleted": True,
+                    "networkType": "wifi",
+                    "crossfadeUsed": False,
+                    "isHeartbeatMode": False,
+                },
+            ],
+            "diagnosticLogs": [],
+            "shadowEvaluations": [
+                {
+                    "id": "shadow-eval-1",
+                    "createdAt": "2026-12-21T00:10:00Z",
+                    "experimentID": "artist_cooldown_v1",
+                    "experimentName": "长听跨轮歌手降温 v1",
+                    "prodEngine": "local-v3",
+                    "shadowEngine": "local-v3-shadow:artist_cooldown_v1",
+                    "steerMode": "flow",
+                    "trigger": "heartbeat_replenish",
+                    "seedSongID": "seed-1",
+                    "seedTitle": "稻香",
+                    "seedArtist": "周杰伦",
+                    "sessionWindowSize": 24,
+                    "candidateCount": 1855,
+                    "overlapCount": 1,
+                    "replacedCount": 1,
+                    "prodMetrics": {
+                        "trackCount": 2,
+                        "uniqueArtistCount": 1,
+                        "topArtistName": "Headliner",
+                        "topArtistCount": 2,
+                        "topArtistShare": 1.0,
+                        "avgAcousticSimilarity": 0.84,
+                        "avgBPMJump": 10.0,
+                        "adjacentSameArtistCount": 1,
+                    },
+                    "shadowMetrics": {
+                        "trackCount": 2,
+                        "uniqueArtistCount": 2,
+                        "topArtistName": "Headliner",
+                        "topArtistCount": 1,
+                        "topArtistShare": 0.5,
+                        "avgAcousticSimilarity": 0.82,
+                        "avgBPMJump": 8.0,
+                        "adjacentSameArtistCount": 0,
+                    },
+                    "prodTracks": [
+                        {"songID": "keep-1", "title": "Keeper", "artist": "Headliner", "album": "A", "bpm": 100, "acousticSimilarity": 0.86, "reason": "顺着当前"},
+                        {"songID": "p-skip", "title": "Repeated Song", "artist": "Headliner", "album": "A", "bpm": 110, "acousticSimilarity": 0.82, "reason": "顺着当前"},
+                    ],
+                    "shadowTracks": [
+                        {"songID": "keep-1", "title": "Keeper", "artist": "Headliner", "album": "A", "bpm": 100, "acousticSimilarity": 0.86, "reason": "顺着当前"},
+                        {"songID": "s-hit", "title": "Hidden Gem", "artist": "Second Tier Fav", "album": "B", "bpm": 108, "acousticSimilarity": 0.82, "reason": "声学契合"},
+                    ],
+                    "elapsedMs": 12.4,
+                }
+            ],
+        }
+        code, body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/ingest",
+            json.dumps(batch).encode("utf-8"),
+        )
+        self.assertEqual(code, 200)
+        res = json.loads(body)
+        self.assertIn("shadow_eval_v1", res["capabilities"])
+        self.assertEqual(res["accepted"]["shadowEvaluations"], 1)
+
+        # 2. Dashboard & /api/v1/shadow compute counterfactual dodge + prophecy accurately
+        code, dash_body = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/dashboard?days=all&build=all")
+        self.assertEqual(code, 200)
+        shadow = json.loads(dash_body)["shadow"]
+        self.assertEqual(shadow["summary"]["totalRounds"], 1)
+        self.assertEqual(shadow["summary"]["diffRounds"], 1)
+        self.assertEqual(shadow["summary"]["counterfactual"]["shadowDodges"], 1)
+        self.assertEqual(shadow["summary"]["counterfactual"]["shadowProphecies"], 1)
+        self.assertEqual(shadow["rounds"][0]["removedTracks"][0]["postOutcome"], "skipped")
+        self.assertEqual(shadow["rounds"][0]["addedTracks"][0]["postOutcome"], "prophecy_hit")
+
+        # 3. Record human verdict via POST /api/v1/shadow/verdict
+        code, v_body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/shadow/verdict",
+            json.dumps({"id": "shadow-eval-1", "verdict": "shadow_better", "note": "换得更舒服"}).encode("utf-8"),
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(v_body)["updated"], 1)
+
+        code, sh_body = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/shadow?experiment=artist_cooldown_v1")
+        self.assertEqual(code, 200)
+        sh = json.loads(sh_body)
+        self.assertEqual(sh["summary"]["verdicts"]["shadowBetter"], 1)
+        self.assertEqual(sh["summary"]["verdicts"]["shadowWinRate"], 1.0)
+        self.assertEqual(sh["summary"]["verdicts"]["noRegressionRate"], 1.0)
+        self.assertEqual(sh["rounds"][0]["verdictNote"], "换得更舒服")
 
 
 if __name__ == "__main__":
