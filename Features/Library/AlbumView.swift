@@ -25,6 +25,7 @@ struct AlbumView: View {
     @State private var showCompactNavTitle = false
     @State private var headerPalette: ArtworkPalette?
     @State private var resolvedArtist: SubsonicArtist?
+    @State private var navigatedArtist: SubsonicArtist?
 
     private var matchedArtist: SubsonicArtist? {
         if let resolvedArtist { return resolvedArtist }
@@ -215,6 +216,10 @@ struct AlbumView: View {
         .sheet(isPresented: $showAddToPlaylist) {
             PlaylistSelectionView(client: client, songs: songs)
         }
+        .navigationDestination(item: $navigatedArtist) { artist in
+            ArtistView(client: client, artist: artist)
+                .toolbar(.visible, for: .navigationBar)
+        }
         .onAppear { reloadCachedInsight() }
         .task(id: loadRevision) { await load() }
         .task(id: album.coverArt) { await loadHeaderPalette() }
@@ -299,7 +304,9 @@ struct AlbumView: View {
                     .lineLimit(3)
 
                 if let artist = matchedArtist {
-                    NavigationLink(value: artist) {
+                    Button {
+                        navigatedArtist = artist
+                    } label: {
                         HStack(spacing: 3) {
                             Text(album.artist)
                                 .font(.headline.weight(.medium))

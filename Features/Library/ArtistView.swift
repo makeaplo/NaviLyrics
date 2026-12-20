@@ -180,7 +180,7 @@ struct ArtistView: View {
 
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
                 posterHero
 
                 if isLoading && albums.isEmpty {
@@ -222,22 +222,21 @@ struct ArtistView: View {
                 }
             }
         }
+        .coordinateSpace(name: "artistScroll")
         .ignoresSafeArea(edges: .top)
         .scrollIndicators(.hidden)
         .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
         .contentMargins(.bottom, bottomBarClearance + 24, for: .scrollContent)
         .onScrollGeometryChange(for: Bool.self) { geometry in
-            geometry.contentOffset.y > 230
+            geometry.contentOffset.y > 250
         } action: { _, shouldShow in
             if showCompactNavTitle != shouldShow {
-                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.2)) {
-                    showCompactNavTitle = shouldShow
-                }
+                showCompactNavTitle = shouldShow
             }
         }
         .navigationTitle(showCompactNavTitle ? artist.name : "")
         .navigationBarTitleDisplayMode(.inline)
-        .toolbarBackground(showCompactNavTitle ? .visible : .hidden, for: .navigationBar)
+        .toolbarBackground(.hidden, for: .navigationBar)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -261,7 +260,6 @@ struct ArtistView: View {
         .task(id: "\(artist.id)-\(albums.count)-\(settings.aiAutoArtistInsight)") {
             await autoGenerateInsightIfNeeded()
         }
-        .refreshable { await load() }
     }
 
     // MARK: - M2 Stretchy Poster Hero
@@ -269,7 +267,7 @@ struct ArtistView: View {
     private var posterHero: some View {
         let baseHeight: CGFloat = 356
         return GeometryReader { geo in
-            let minY = geo.frame(in: .global).minY
+            let minY = geo.frame(in: .named("artistScroll")).minY
             let pullStretch = max(minY, 0)
             let heroHeight = baseHeight + pullStretch
 
