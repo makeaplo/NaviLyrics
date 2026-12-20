@@ -29,7 +29,7 @@ struct SongQuickActionsModifier: ViewModifier {
         content
             .contextMenu {
                 Button {
-                    player.load(song: client.makeNowPlayingSong(from: song))
+                    player.load(song: client.makeNowPlayingSong(from: song), source: .allSongs)
                     playerPresentation.wrappedValue = true
                 } label: {
                     Label("立即播放", systemImage: "play.fill")
@@ -208,7 +208,7 @@ struct AlbumQuickActionsModifier: ViewModifier {
 
             switch action {
             case .play:
-                player.load(queue: playbackQueue(from: songs), startingAt: 0)
+                player.load(queue: playbackQueue(from: songs), startingAt: 0, source: .album)
                 playerPresentation.wrappedValue = true
             case .shuffle:
                 player.load(

@@ -206,7 +206,7 @@ struct PlaylistsView: View {
                             RoundedRectangle(cornerRadius: 11, style: .continuous)
                                 .fill(
                                     LinearGradient(
-                                        colors: [Color(red: 1.0, green: 0.37, blue: 0.50), Color.pink, Color(red: 0.72, green: 0.11, blue: 0.31)],
+                                        colors: [NaviTheme.warmCoral, NaviTheme.vermilion],
                                         startPoint: .topLeading,
                                         endPoint: .bottomTrailing
                                     )
@@ -237,7 +237,7 @@ struct PlaylistsView: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .frame(width: 34, height: 34)
-                            .background(Color.pink, in: Circle())
+                            .background(NaviTheme.brandAccent, in: Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("播放我喜欢的歌曲")
@@ -287,6 +287,7 @@ struct PlaylistDetailView: View {
     @Environment(FavoritesStore.self) private var favorites
     @Environment(\.playerPresentation) private var playerPresentation
     @Environment(\.bottomBarClearance) private var bottomBarClearance
+    @Environment(\.colorScheme) private var colorScheme
     @State private var songs: [SubsonicSong] = []
     @State private var isLoading = true
     @State private var errorMessage: String?
@@ -306,6 +307,7 @@ struct PlaylistDetailView: View {
         List {
             header
                 .listRowSeparator(.hidden)
+                .listRowInsets(EdgeInsets(top: 12, leading: 20, bottom: 16, trailing: 20))
                 .listRowBackground(Color.clear)
 
             if isLoading && songs.isEmpty {
@@ -314,25 +316,29 @@ struct PlaylistDetailView: View {
                     ProgressView("正在载入曲目…")
                     Spacer()
                 }
+                .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
             } else if let errorMessage, songs.isEmpty {
                 ContentUnavailableView {
-                    Label("无法载入播放列表", systemImage: "wifi.exclamationmark")
+                    Label("无法载入歌单", systemImage: "wifi.exclamationmark")
                 } description: {
                     Text(errorMessage)
                 } actions: {
                     Button("重试") { loadRevision &+= 1 }
                 }
+                .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
             } else if songs.isEmpty {
                 ContentUnavailableView(
-                    "播放列表为空",
+                    "歌单为空",
                     systemImage: "music.note"
                 )
+                .listRowSeparator(.hidden)
                 .listRowBackground(Color.clear)
             } else {
                 if let errorMessage {
                     LibraryRefreshNotice(message: errorMessage) { loadRevision &+= 1 }
+                        .listRowBackground(Color.clear)
                 }
                 Section {
                     ForEach(songs.indices, id: \.self) { index in
@@ -360,6 +366,8 @@ struct PlaylistDetailView: View {
                                 toggleFavorite(song)
                             }
                         )
+                        .listRowBackground(Color.clear)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 20, bottom: 6, trailing: 20))
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button(role: .destructive) {
                                 pendingSongRemoval = PendingPlaylistSongRemoval(
@@ -403,7 +411,9 @@ struct PlaylistDetailView: View {
                 }
             }
         }
-        .listStyle(.insetGrouped)
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
         .contentMargins(.bottom, bottomBarClearance + 16, for: .scrollContent)
         .environment(\.editMode, $editMode)
         .navigationTitle(playlist.name)
@@ -553,11 +563,11 @@ struct PlaylistDetailView: View {
             }
         } message: {
             if let option = pendingSortOption {
-                Text("将「\(playlist.name)」中的曲目\(option.displayTitle)，并直接覆盖 Navidrome 服务器上保存的歌单顺序。")
+                Text("将「\(playlist.name)」中的曲目\(option.displayTitle)，并直接同步到音乐服务器。")
             }
         }
         .alert(
-            "播放列表操作失败",
+            "歌单操作失败",
             isPresented: Binding(
                 get: { operationErrorMessage != nil },
                 set: { isPresented in
@@ -574,53 +584,58 @@ struct PlaylistDetailView: View {
     }
 
     private var header: some View {
-        VStack(spacing: 16) {
-            HStack(spacing: 14) {
-                LibraryArtwork(
-                    url: client.coverURL(
-                        coverArt: playlist.coverArt,
-                        size: 400
-                    ),
-                    size: 92
-                )
+        let accent = NaviTheme.accent(for: colorScheme)
+        return VStack(spacing: 14) {
+            LibraryArtwork(
+                url: client.coverURL(
+                    coverArt: playlist.coverArt,
+                    size: 600
+                ),
+                size: 196
+            )
+            .shadow(color: .black.opacity(0.24), radius: 22, y: 12)
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(playlist.name)
-                        .font(.title3.bold())
-                        .lineLimit(3)
-                    Text("\(displayedSongCount) 首歌曲")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer(minLength: 0)
+            VStack(spacing: 4) {
+                Text(playlist.name)
+                    .font(.title2.weight(.bold))
+                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(3)
+                Text("\(displayedSongCount) 首歌曲")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 12) {
                 Button {
                     playAll()
                 } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "play.fill")
-                        Text("播放")
-                    }
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
+                    Label("播放", systemImage: "play.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(accent)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(NaviTheme.subtlePillSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.plain)
                 .disabled(songs.isEmpty)
 
                 Button {
                     shufflePlay()
                 } label: {
                     Label("随机播放", systemImage: "shuffle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(accent)
                         .frame(maxWidth: .infinity)
+                        .padding(.vertical, 12)
+                        .background(NaviTheme.subtlePillSurface(for: colorScheme), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.plain)
                 .disabled(songs.isEmpty)
             }
+            .padding(.top, 2)
         }
-        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
     }
 
     private func load() async {

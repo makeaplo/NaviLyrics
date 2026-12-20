@@ -66,9 +66,12 @@ enum RadioPlanner {
             museSnapshot: museSnapshot,
             steerMode: steerMode
         )
+        let timeProfile = behavior.listeningProfile(
+            sessions: AnalyticsEventStore.shared.archivedListeningSessions
+        )
         let ranked = try? await PersonalizedRecommendationEngine.recommendInBackground(
             songs: catalog, behavior: behavior.items, favorites: favorites,
-            timeOfDayProfile: behavior.listeningProfile(), excludedSongIDs: behavior.mutedIDs(),
+            timeOfDayProfile: timeProfile, excludedSongIDs: behavior.mutedIDs(),
             radio: context, limit: limit
         )
         guard !Task.isCancelled, session.activeLibraryIdentifier == account,
@@ -109,7 +112,9 @@ enum RadioPlanner {
             ? nil
             : Int((bpmSamples.reduce(0, +) / Double(bpmSamples.count)).rounded())
 
-        if let configuration, !selected.isEmpty {
+        // local-v3 uses local AudioMuse embeddings and never consumes RadioTagStore tags;
+        // only schedule background DeepSeek tagging as a fallback when AudioMuse is unavailable.
+        if museSnapshot == nil, let configuration, !selected.isEmpty {
             cache.schedule(songs: selected, configuration: configuration) { [weak settings, weak session] in
                 guard let settings, let session else { return false }
                 return session.activeLibraryIdentifier == account && !session.isDemoMode

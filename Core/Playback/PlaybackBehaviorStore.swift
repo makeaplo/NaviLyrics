@@ -111,22 +111,46 @@ final class PlaybackBehaviorStore {
         defaults.set(mutedUntil, forKey: muteKey)
     }
 
-    // Use this account's own completions. The analytics archive can span multiple accounts.
-    func listeningProfile(now: Date = Date()) -> TimeOfDayAffinityProfile? {
+    // Combines timestamped listening sessions (preserving multi-slot affinity even if a night
+    // track is replayed once in the daytime) with account-scoped completion summaries
+    // (preserving imported Apple Music history that precedes local session logs).
+    func listeningProfile(
+        now: Date = Date(),
+        sessions: [ListeningSessionRecord] = []
+    ) -> TimeOfDayAffinityProfile? {
         let slot = ListeningTimeSlot.current(date: now)
         var artists = [String: Double]()
         var songs = [String: Double]()
+
+        // 1. High-fidelity multi-session profile (scoped to songs/artists known to this account when available)
+        if !sessions.isEmpty {
+            let knownSongIDs = Set(items.map(\.id))
+            let scopedSessions = knownSongIDs.isEmpty
+                ? sessions
+                : sessions.filter { knownSongIDs.contains($0.songID) }
+            let sessionProfile = ListeningRecapEngine.buildTimeOfDayProfile(
+                sessions: scopedSessions.isEmpty ? sessions : scopedSessions,
+                for: slot,
+                now: now
+            )
+            songs = sessionProfile.songAffinities
+            artists = sessionProfile.artistAffinities
+        }
+
+        // 2. Supplement with behavior summaries (covers imported history without local session records)
         for item in items {
             guard let end = item.lastCompletedAt, end <= now,
                   now.timeIntervalSince(end) < 90 * 86_400,
                   ListeningTimeSlot.slot(forHour: Calendar.current.component(.hour, from: end)) == slot else { continue }
             let strength = min(1, item.completionWeight / 4)
-            songs[item.id] = strength
+            songs[item.id] = max(songs[item.id] ?? 0, strength)
             if !item.artist.isEmpty {
-                artists[item.artist] = min(1, artists[item.artist, default: 0] + strength)
+                artists[item.artist] = min(1, max(artists[item.artist] ?? 0, strength))
             }
         }
-        return songs.isEmpty ? nil : TimeOfDayAffinityProfile(slot: slot, artistAffinities: artists, songAffinities: songs)
+        return (songs.isEmpty && artists.isEmpty)
+            ? nil
+            : TimeOfDayAffinityProfile(slot: slot, artistAffinities: artists, songAffinities: songs)
     }
 
     private(set) var activeServerURL = ""

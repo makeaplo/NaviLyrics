@@ -2201,7 +2201,7 @@ private struct PlayerMoreActionsSheet: View {
 
                     if canPickOnlineLyrics {
                         Button(action: onPickOnlineLyrics) {
-                            Label("挑选在线歌词版本 (LRCLIB)", systemImage: "globe")
+                            Label("更换在线歌词版本", systemImage: "globe")
                         }
                     }
 

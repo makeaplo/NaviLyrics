@@ -243,11 +243,11 @@ final class PlayerStore {
     private var heartbeatRecentIDs: [String] = []
     private var heartbeatPausedAfterClear = false
     // Track occurrences, not song IDs: a manual insertion may duplicate a recommendation.
-    private var recommendedEntryIDs: Set<UUID> = []
+    @ObservationIgnored private var recommendedEntryIDs: Set<UUID> = []
     // Entries explicitly inserted ("下一首 / 稍后播放") or reordered by the user.
     // Passive context tails from All Songs / Album / Playlist are kept separate so
     // Heartbeat Mode can replace passive tails without losing manual inserts.
-    private var explicitManualEntryIDs: Set<UUID> = []
+    @ObservationIgnored private var explicitManualEntryIDs: Set<UUID> = []
     private var currentEntryWasRecommended: Bool {
         guard let i = queueIndex, queueEntryIDs.indices.contains(i) else { return false }
         return recommendedEntryIDs.contains(queueEntryIDs[i])
@@ -255,9 +255,9 @@ final class PlayerStore {
     private(set) var recentQualifiedSongs: [NowPlayingSong] = []
     var activeRecommendationEngine: String = RadioContext.version
     @ObservationIgnored private(set) var playbackIntentRevision = 0
-    private var failedItemGeneration: Int?
-    private var hasAutoRetriedCurrentTrack = false
-    private var networkRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var failedItemGeneration: Int?
+    @ObservationIgnored private var hasAutoRetriedCurrentTrack = false
+    @ObservationIgnored private var networkRetryTask: Task<Void, Never>?
 
     init(defaults: UserDefaults = .standard) {
         persistence = PlaybackPersistenceStore(defaults: defaults)
@@ -1648,6 +1648,7 @@ final class PlayerStore {
                 "source": source,
             ]
         )
+        isBuffering = true
         let prepareTask = LosslessFLACCache.shared.prepareLosslessFile(
             songID: song.id,
             streamURL: song.streamURL
@@ -1671,6 +1672,7 @@ final class PlayerStore {
                     source: source
                 )
             } else {
+                self.isBuffering = false
                 self.performSeek(to: target, finishesRestore: false, source: source)
             }
         }
@@ -2728,7 +2730,7 @@ final class PlayerStore {
             seekCount: currentTrackSeekCount,
             pauseCount: currentTrackPauseCount,
             skipPositionSeconds: wasSkipped ? progress : nil,
-            isHeartbeatMode: isHeartbeatModeEnabled
+            isHeartbeatMode: currentEntryWasRecommended || currentSourceContext == .heartbeatMode
         )
         onListeningSessionFinished?(record)
     }
@@ -2852,6 +2854,19 @@ final class PlayerStore {
         AudioSessionCoordinator.shared.deactivatePlayback()
     }
 
+    /// Automatically clears a transient offline failure once cellular/Wi-Fi connectivity returns
+    /// (e.g. exiting an elevator or subway dead-zone), granting a fresh recovery attempt.
+    func recoverAfterNetworkRestored() {
+        guard !isDemoPlayback,
+              currentSong != nil,
+              playbackErrorMessage != nil,
+              networkRetryTask == nil else {
+            return
+        }
+        hasAutoRetriedCurrentTrack = false
+        retryPlayback()
+    }
+
     private func installAudioSessionObservers() {
         let center = NotificationCenter.default
         audioSessionObservers.append(
@@ -2866,10 +2881,14 @@ final class PlayerStore {
                 let rawOptions = notification.userInfo?[
                     AVAudioSessionInterruptionOptionKey
                 ] as? UInt
+                let wasSuspended = notification.userInfo?[
+                    AVAudioSessionInterruptionWasSuspendedKey
+                ] as? Bool ?? false
                 Task { @MainActor [weak self] in
                     self?.handleAudioInterruption(
                         rawType: rawType,
-                        rawOptions: rawOptions
+                        rawOptions: rawOptions,
+                        wasSuspended: wasSuspended
                     )
                 }
             }
@@ -2893,11 +2912,29 @@ final class PlayerStore {
                 }
             }
         )
+        audioSessionObservers.append(
+            center.addObserver(
+                forName: AVAudioSession.mediaServicesWereResetNotification,
+                object: AVAudioSession.sharedInstance(),
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.ownsAudioSession = false
+                    self.prepareAudioSession()
+                    PlaybackDiagnosticsLog.shared.record(
+                        category: "AudioSession",
+                        event: "mediaServicesReset"
+                    )
+                }
+            }
+        )
     }
 
     private func handleAudioInterruption(
         rawType: UInt?,
-        rawOptions: UInt?
+        rawOptions: UInt?,
+        wasSuspended: Bool = false
     ) {
         guard let rawType,
               let type = AVAudioSession.InterruptionType(
@@ -2907,6 +2944,7 @@ final class PlayerStore {
         }
         switch type {
         case .began:
+            if wasSuspended { return }
             ownsAudioSession = false
             let wasPlaying = isPlaying
             pause()

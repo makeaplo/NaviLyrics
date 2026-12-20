@@ -716,7 +716,7 @@ struct AIRecordsBrowserView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("已跳过无需翻译曲目")
                                 .font(.subheadline)
-                            Text("中文歌或已有双语译文 · 零 Token 消耗")
+                            Text("中文歌或已有译文，已自动跳过")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

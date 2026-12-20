@@ -160,11 +160,17 @@ final class NavidromeSession {
             return false
         }
         let primaryURL = ServerAddress.normalizedURL(from: settings.serverURL)
+        let cleanUser = settings.username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let canonicalID = settings.canonicalAccountID(
+            forUsername: cleanUser,
+            fallbackServerURL: primaryURL?.absoluteString ?? targetURL.absoluteString
+        )
         let replacement = SubsonicClient(
             baseURL: targetURL,
-            username: settings.username.trimmingCharacters(in: .whitespacesAndNewlines),
+            username: cleanUser,
             password: settings.password,
             canonicalServerURL: primaryURL,
+            accountIdentity: canonicalID,
             transport: transport
         )
         client = replacement
@@ -174,12 +180,7 @@ final class NavidromeSession {
             routeLabel: chosen.routeLabel,
             hasLocalServerConfigured: hasLocalServer
         )
-        if let primaryURL {
-            primaryAccountIdentityOverride = settings.canonicalAccountID(
-                forUsername: settings.username,
-                fallbackServerURL: primaryURL.absoluteString
-            )
-        }
+        primaryAccountIdentityOverride = canonicalID
         return true
     }
 
@@ -214,6 +215,7 @@ final class NavidromeSession {
             username: cleanUser,
             password: settings.password,
             canonicalServerURL: primaryURL,
+            accountIdentity: canonicalID,
             transport: transport
         )
         client = replacement
@@ -320,11 +322,17 @@ final class NavidromeSession {
         let canonicalURL = canonicalPrimaryServerURL.flatMap {
             ServerAddress.normalizedURL(from: $0)
         }
+        let canonicalSeedURL = canonicalURL?.absoluteString ?? url.absoluteString
+        let resolvedCanonicalID = settings.canonicalAccountID(
+            forUsername: cleanUsername,
+            fallbackServerURL: canonicalSeedURL
+        )
         let candidate = SubsonicClient(
             baseURL: url,
             username: cleanUsername,
             password: password,
             canonicalServerURL: canonicalURL,
+            accountIdentity: resolvedCanonicalID,
             transport: transport
         )
 

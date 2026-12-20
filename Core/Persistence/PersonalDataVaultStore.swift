@@ -330,7 +330,9 @@ final class PersonalDataVaultStore {
 
         let bodyData: Data
         do {
-            bodyData = try Self.makeEncoder().encode(envelope)
+            bodyData = try await Task.detached(priority: .utility) {
+                try Self.makeEncoder().encode(envelope)
+            }.value
         } catch {
             let msg = "打包备份数据失败：\(error.localizedDescription)"
             lastErrorMessage = msg
@@ -368,15 +370,21 @@ final class PersonalDataVaultStore {
 
             var restoredCount = 0
             if syncResponse.clientNeedsPull {
-                if let downloaded = try await downloadVault(
-                    baseURL: candidate.url,
-                    queryItems: vaultIdentityQueryItems(
-                        accountHash: syncResponse.manifest.accountHash,
-                        accountKey: accountKey,
-                        settings: settings
-                    ),
-                    token: settings.analyticsToken
-                ) {
+                let pullQueryItems = vaultIdentityQueryItems(
+                    accountHash: syncResponse.manifest.accountHash,
+                    accountKey: accountKey,
+                    settings: settings
+                )
+                let (pullData, pullHTTP, _) = try await NASRouteManager.shared.executeCompanionRequest(
+                    path: "api/v1/vault/download",
+                    queryItems: pullQueryItems,
+                    method: "GET",
+                    settings: settings,
+                    activeNavidromeURL: activeServerURL,
+                    transport: transport
+                )
+                if (200...299).contains(pullHTTP.statusCode) {
+                    let downloaded = try Self.makeDecoder().decode(PersonalVaultPayload.self, from: pullData)
                     restoredCount = applyVaultPayload(
                         downloaded,
                         accountKey: accountKey,

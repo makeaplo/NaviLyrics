@@ -273,7 +273,24 @@ struct RootView: View {
     private func triggerBackgroundSync() {
         let account = session.activeLibraryIdentifier
         let activeURL = session.client?.baseURL.absoluteString
+        #if canImport(UIKit)
+        var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "NaviLyricsBackgroundSync") {
+            if backgroundTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTaskID)
+                backgroundTaskID = .invalid
+            }
+        }
+        #endif
         Task { @MainActor in
+            defer {
+                #if canImport(UIKit)
+                if backgroundTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(backgroundTaskID)
+                    backgroundTaskID = .invalid
+                }
+                #endif
+            }
             _ = await analyticsReporter.uploadIfEligible(
                 settings: settings,
                 activeServerURL: activeURL,

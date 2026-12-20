@@ -14,7 +14,7 @@ struct FavoriteButton: View {
                 } else {
                     Image(systemName: isFavorite ? "heart.fill" : "heart")
                         .foregroundStyle(
-                            isFavorite ? Color.pink : Color.secondary
+                            isFavorite ? NaviTheme.brandAccent : Color.secondary
                         )
                 }
             }

@@ -209,6 +209,174 @@ final class NASRouteAndIdentityTests: XCTestCase {
         XCTAssertEqual(response.statusCode, 401)
         XCTAssertEqual(transport.attemptCount, 1, "HTTP 401 proves server was reached and must not trigger failover")
     }
+
+    // MARK: 4. Expert-Panel P0 Regressions (Client Split-Brain, Keychain Token, Truncated FLAC, Multi-Slot Sessions)
+
+    @MainActor
+    func testApplyUpdatedRoutesPreservesSubsonicClientAccountIdentityForFavoritesAndLyrics() async throws {
+        let suite = "RouteEditSplitBrain.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let settings = AppSettings(defaults: defaults)
+        let transport = StubRouteEditTransport()
+        let session = NavidromeSession(transport: transport)
+
+        let signedIn = await session.signIn(
+            serverURL: "http://100.100.20.10:4533",
+            username: "listener",
+            password: "secret",
+            settings: settings,
+            savesCredentials: true
+        )
+        XCTAssertTrue(signedIn)
+        let initialIdentity = session.activeLibraryIdentifier
+        XCTAssertEqual(session.client?.accountIdentity, initialIdentity)
+
+        // User edits Remote URL to a custom HTTPS domain while staying signed in
+        settings.updateServerRoutes(
+            primaryURL: "https://music.example.com",
+            localURL: ""
+        )
+        let applied = await session.applyUpdatedRoutes(using: settings)
+        XCTAssertTrue(applied)
+
+        // Critical invariant: BOTH session.activeLibraryIdentifier AND client.accountIdentity MUST match!
+        XCTAssertEqual(session.activeLibraryIdentifier, initialIdentity)
+        XCTAssertEqual(session.client?.accountIdentity, initialIdentity)
+        XCTAssertEqual(session.client?.baseURL.host, "music.example.com")
+
+        // FavoritesStore must keep working seamlessly with the updated client (no silent mismatch abort)
+        let favorites = FavoritesStore()
+        favorites.activate(serverURL: session.activeLibraryIdentifier)
+        await favorites.refresh(using: try XCTUnwrap(session.client))
+        XCTAssertTrue(favorites.hasLoaded)
+        XCTAssertEqual(favorites.songs.map(\.id), ["fav-1"])
+    }
+
+    @MainActor
+    func testAnalyticsTokenMigratesFromUserDefaultsToKeychain() throws {
+        let suite = "TokenKeychain.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        defaults.set("legacy-nas-token", forKey: "analytics.token")
+        let mockKeychain = InMemoryCredentialStore()
+
+        let settings = AppSettings(
+            defaults: defaults,
+            credentialStore: InMemoryCredentialStore(),
+            aiKeyStore: InMemoryCredentialStore(),
+            analyticsTokenStore: mockKeychain
+        )
+        XCTAssertEqual(settings.analyticsToken, "legacy-nas-token")
+        XCTAssertEqual(mockKeychain.stored, "legacy-nas-token")
+        XCTAssertNil(defaults.string(forKey: "analytics.token"), "Plaintext token must be purged from UserDefaults after Keychain migration")
+
+        settings.analyticsToken = "rotated-token"
+        XCTAssertEqual(mockKeychain.stored, "rotated-token")
+        XCTAssertNil(defaults.string(forKey: "analytics.token"))
+    }
+
+    func testLosslessFLACCacheRejectsTruncatedDownloadByContentLength() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("truncated-\(UUID().uuidString).flac")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        try Data(repeating: 0xAA, count: 100).write(to: tmp)
+        XCTAssertThrowsError(try LosslessFLACCache.validateDownloadedFile(at: tmp, expectedContentLength: 1024))
+        XCTAssertNoThrow(try LosslessFLACCache.validateDownloadedFile(at: tmp, expectedContentLength: 100))
+        XCTAssertNoThrow(try LosslessFLACCache.validateDownloadedFile(at: tmp, expectedContentLength: -1))
+    }
+
+    @MainActor
+    func testPlaybackBehaviorListeningProfilePreservesNightAffinityUsingSessionHistory() throws {
+        let suite = "MultiSlotProfile.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = .current
+        let lateNight = cal.date(from: DateComponents(year: 2026, month: 12, day: 20, hour: 1, minute: 30))!
+        let afternoon = cal.date(from: DateComponents(year: 2026, month: 12, day: 19, hour: 14, minute: 0))!
+        let priorNight = cal.date(from: DateComponents(year: 2026, month: 12, day: 18, hour: 1, minute: 15))!
+
+        let song = NowPlayingSong(
+            id: "night-song",
+            title: "夜曲",
+            artist: "周杰伦",
+            album: "十一月的萧邦",
+            duration: 226,
+            streamURL: URL(string: "navi-demo://song/night-song")!,
+            artworkURL: nil
+        )
+        let store = PlaybackBehaviorStore(defaults: defaults)
+        store.activate(serverURL: "account-v1:test")
+        // Latest completion was in the afternoon (which used to erase late-night affinity!)
+        store.record(
+            PlaybackHistoryEvent(song: song, playedAt: afternoon, kind: .completed, listenedSeconds: 226),
+            for: "account-v1:test"
+        )
+        let nightSessions = [
+            ListeningSessionRecord(
+                startedAt: priorNight,
+                endedAt: priorNight.addingTimeInterval(226),
+                songID: song.id,
+                title: song.title,
+                artist: song.artist,
+                album: song.album,
+                durationSeconds: 226,
+                playedSeconds: 226,
+                sourceContext: .heartbeatMode,
+                wasSkipped: false,
+                wasCompleted: true,
+                networkType: "wifi",
+                crossfadeUsed: false
+            )
+        ]
+
+        let profile = store.listeningProfile(now: lateNight, sessions: nightSessions)
+        XCTAssertNotNil(profile)
+        XCTAssertEqual(profile?.slot, .lateNight)
+        XCTAssertGreaterThan(profile?.songAffinities["night-song"] ?? 0, 0.5)
+    }
+}
+
+private final class StubRouteEditTransport: SubsonicTransport, @unchecked Sendable {
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        let url = try XCTUnwrap(request.url)
+        let path = url.path
+        let inner: [String: Any]
+        if path.hasSuffix("ping.view") {
+            inner = ["status": "ok"]
+        } else if path.hasSuffix("getAlbumList2.view") {
+            inner = ["status": "ok", "albumList2": ["album": []]]
+        } else if path.hasSuffix("getStarred2.view") {
+            inner = [
+                "status": "ok",
+                "starred2": [
+                    "song": [
+                        ["id": "fav-1", "title": "普通朋友", "artist": "陶喆", "album": "I'm OK", "duration": 250]
+                    ]
+                ],
+            ]
+        } else {
+            inner = ["status": "ok"]
+        }
+        let body = try JSONSerialization.data(withJSONObject: ["subsonic-response": inner])
+        let http = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (body, http)
+    }
+}
+
+private final class InMemoryCredentialStore: PasswordCredentialStore {
+    var stored: String?
+    func load() -> String? { stored }
+    func save(_ password: String) -> Bool {
+        stored = password
+        return true
+    }
+    func delete() { stored = nil }
 }
 
 private final class FailoverMockTransport: AnalyticsHTTPTransport, @unchecked Sendable {

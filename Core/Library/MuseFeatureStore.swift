@@ -545,27 +545,44 @@ final class MuseFeatureStore {
                 return false
             }
         }
-        let candidates = NASRouteManager.shared.companionCandidates(
+        guard !NASRouteManager.shared.companionCandidates(
             settings: settings,
             activeNavidromeURL: activeServerURL
-        )
-        guard !candidates.isEmpty else {
+        ).isEmpty else {
             if force {
                 lastErrorMessage = "未找到可用的 NAS 伴侣服务地址，请先在「账号与连接通道」确认连接。"
             }
             return false
         }
-        for candidate in candidates {
-            let ok = await sync(
-                baseURL: candidate.url,
+        // Probe manifest through NASRouteManager so unreachable home LAN fails over to Remote in <=3s
+        // instead of stalling 25s on away Wi-Fi.
+        do {
+            let (_, http, reachableCandidate) = try await NASRouteManager.shared.executeCompanionRequest(
+                path: "api/v1/muse/manifest",
+                method: "GET",
+                settings: settings,
+                activeNavidromeURL: activeServerURL,
+                transport: transport
+            )
+            guard (200...299).contains(http.statusCode) else {
+                if force {
+                    lastErrorMessage = http.statusCode == 401
+                        ? "NAS 校验令牌不匹配（HTTP 401）"
+                        : "同步特征包失败（HTTP \(http.statusCode)）"
+                }
+                return false
+            }
+            return await sync(
+                baseURL: reachableCandidate.url,
                 token: settings.analyticsToken,
                 account: account
             )
-            if ok {
-                return true
+        } catch {
+            if force {
+                lastErrorMessage = "连接 NAS 同步特征包失败：\(error.localizedDescription)"
             }
+            return false
         }
-        return false
     }
 
     @discardableResult

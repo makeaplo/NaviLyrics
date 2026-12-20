@@ -255,6 +255,7 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
 
         // Scope `outputFile` so CoreAudio finalizes and flushes the MP4 `moov`/`stbl`
         // header atom before we atomically move the `.m4a` into the cache directory.
+        var totalWrittenFrames: AVAudioFramePosition = 0
         do {
             let outputFile = try AVAudioFile(
                 forWriting: tempOutputURL,
@@ -270,14 +271,41 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
                     break
                 }
                 try outputFile.write(from: buffer)
+                totalWrittenFrames += AVAudioFramePosition(buffer.frameLength)
             }
             outputFile.close()
+        }
+
+        // Guard against premature EOF on a truncated download poisoning the cache permanently.
+        if totalWrittenFrames == 0 || (inputFile.length > 0 && totalWrittenFrames * 10 < inputFile.length * 9) {
+            throw NSError(
+                domain: "LosslessFLACCache",
+                code: -2,
+                userInfo: [NSLocalizedDescriptionKey: "Downloaded FLAC ended prematurely (\(totalWrittenFrames)/\(inputFile.length) frames)"]
+            )
         }
 
         if FileManager.default.fileExists(atPath: destinationURL.path) {
             try FileManager.default.removeItem(at: destinationURL)
         }
         try FileManager.default.moveItem(at: tempOutputURL, to: destinationURL)
+    }
+
+    /// Validates that a downloaded temporary audio file is non-empty and matches
+    /// the server's declared `Content-Length` (when provided) so partial 5G drops
+    /// are never converted into poisoned ALAC cache entries.
+    nonisolated static func validateDownloadedFile(
+        at url: URL,
+        expectedContentLength: Int64
+    ) throws {
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let receivedBytes = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        if receivedBytes <= 0 {
+            throw URLError(.zeroByteResource)
+        }
+        if expectedContentLength > 0, receivedBytes < expectedContentLength {
+            throw URLError(.networkConnectionLost)
+        }
     }
 
     private func downloadAndConvertFLAC(
@@ -327,6 +355,15 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
                       (200..<300).contains(http.statusCode) else {
                     try? FileManager.default.removeItem(at: tmpURL)
                     return nil
+                }
+                do {
+                    try Self.validateDownloadedFile(
+                        at: tmpURL,
+                        expectedContentLength: http.expectedContentLength
+                    )
+                } catch {
+                    try? FileManager.default.removeItem(at: tmpURL)
+                    throw error
                 }
                 try FileManager.default.moveItem(at: tmpURL, to: tempFLAC)
                 downloadedURL = tempFLAC
@@ -380,7 +417,16 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
         ) else {
             return
         }
-        let m4aFiles = urls.filter { $0.pathExtension == "m4a" }
+        let staleCutoff = Date().addingTimeInterval(-300)
+        for url in urls where url.lastPathComponent.hasPrefix("tmp-") {
+            let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            if modified < staleCutoff {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        let m4aFiles = urls.filter {
+            $0.pathExtension == "m4a" && !$0.lastPathComponent.hasPrefix("tmp-")
+        }
         guard m4aFiles.count > maxCachedFiles else { return }
         let sorted = m4aFiles.sorted { lhs, rhs in
             let lDate = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast

@@ -9,11 +9,14 @@ archives (/data/logs/YYYY-MM-DD.jsonl) for easy inspection or AI analysis.
 
 from __future__ import annotations
 
+import atexit
 import datetime as dt
 import gzip
+import io
 import json
 import os
 import re
+import signal
 import sqlite3
 import sys
 import tempfile
@@ -69,6 +72,35 @@ def get_vault_store() -> PersonalVaultStore:
         return _VAULT_STORE_INSTANCE
 
 DB_LOCK = threading.Lock()
+_BATCHES_SINCE_CHECKPOINT = 0
+_WAL_CHECKPOINT_INTERVAL = 50
+_JSONL_RETENTION_DAYS = 30
+
+
+def _gunzip_bounded(raw: bytes, max_bytes: int) -> bytes:
+    """Decompresses gzip payloads with a strict output cap to prevent zip-bomb OOM."""
+    chunks: list[bytes] = []
+    total = 0
+    with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+        while True:
+            chunk = gz.read(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise OverflowError(f"Decompressed payload exceeds {max_bytes} bytes")
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def checkpoint_and_close_db() -> None:
+    try:
+        with DB_LOCK:
+            if "DB_CONN" in globals() and DB_CONN is not None:
+                DB_CONN.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                DB_CONN.close()
+    except Exception:
+        pass
 
 
 def utc_now_iso() -> str:
@@ -80,7 +112,14 @@ def init_storage() -> sqlite3.Connection:
     (DATA_DIR / "logs").mkdir(parents=True, exist_ok=True)
     db_path = DATA_DIR / "analytics.db"
     conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    conn.execute("PRAGMA busy_timeout=5000;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA journal_size_limit=2097152;")
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    except Exception:
+        pass
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS batches (
@@ -269,10 +308,23 @@ DB_CONN = init_storage()
 
 def append_jsonl(payload: dict[str, Any], received_at: str) -> None:
     day = received_at[:10]
-    log_path = DATA_DIR / "logs" / f"{day}.jsonl"
+    logs_dir = DATA_DIR / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    log_path = logs_dir / f"{day}.jsonl"
     record = {"receivedAt": received_at, **payload}
     with log_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    _prune_old_jsonl_logs(logs_dir)
+
+
+def _prune_old_jsonl_logs(logs_dir: Path) -> None:
+    try:
+        cutoff = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=_JSONL_RETENTION_DAYS)).strftime("%Y-%m-%d")
+        for p in logs_dir.iterdir():
+            if p.is_file() and p.name.endswith(".jsonl") and len(p.name) == 16 and p.name[:10] < cutoff:
+                p.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
@@ -469,6 +521,14 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
             )
 
         DB_CONN.commit()
+        global _BATCHES_SINCE_CHECKPOINT
+        _BATCHES_SINCE_CHECKPOINT += 1
+        if _BATCHES_SINCE_CHECKPOINT >= _WAL_CHECKPOINT_INTERVAL:
+            _BATCHES_SINCE_CHECKPOINT = 0
+            try:
+                DB_CONN.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            except Exception:
+                pass
         append_jsonl(payload, received_at)
 
     return {
@@ -1568,7 +1628,10 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
         content_encoding = (self.headers.get("Content-Encoding") or "").strip().lower()
         if content_encoding == "gzip":
             try:
-                raw_body = gzip.decompress(raw_body)
+                raw_body = _gunzip_bounded(raw_body, MAX_VAULT_BYTES)
+            except OverflowError:
+                self._send_json(413, {"status": "error", "message": "Decompressed vault payload too large (max 32 MB)"})
+                return
             except Exception:
                 self._send_json(400, {"status": "error", "message": "Invalid gzip body"})
                 return
@@ -1665,13 +1728,28 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
 
 
 def main() -> None:
+    atexit.register(checkpoint_and_close_db)
+    httpd = ThreadingHTTPServer((HOST, PORT), AnalyticsHandler)
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _handle_signal)
+        except Exception:
+            pass
+
     print(
         f"NaviLyrics Analytics Server listening on http://{HOST}:{PORT} "
         f"(data={DATA_DIR}, token={'enabled' if INGEST_TOKEN else 'disabled'})",
         flush=True,
     )
-    httpd = ThreadingHTTPServer((HOST, PORT), AnalyticsHandler)
-    httpd.serve_forever()
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        checkpoint_and_close_db()
 
 
 if __name__ == "__main__":

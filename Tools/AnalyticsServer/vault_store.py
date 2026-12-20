@@ -514,11 +514,31 @@ class PersonalVaultStore:
 
     def _read_vault_unlocked(self, account_hash: str) -> dict[str, Any] | None:
         path = self._vault_path(account_hash)
-        if not path.exists():
-            return None
-        raw = gzip.decompress(path.read_bytes())
-        decoded = json.loads(raw.decode("utf-8"))
-        return decoded if isinstance(decoded, dict) else None
+        if path.exists():
+            try:
+                raw = gzip.decompress(path.read_bytes())
+                decoded = json.loads(raw.decode("utf-8"))
+                if isinstance(decoded, dict):
+                    return decoded
+            except Exception:
+                pass
+        # Automatic corruption recovery: fall back to newest valid rolling snapshot if primary file is damaged.
+        sdir = self._snapshots_dir(account_hash)
+        if sdir.exists():
+            snapshots = sorted(
+                [p for p in sdir.iterdir() if p.is_file() and p.name.endswith(".json.gz")],
+                key=lambda p: p.name,
+                reverse=True,
+            )
+            for snap in snapshots:
+                try:
+                    raw = gzip.decompress(snap.read_bytes())
+                    decoded = json.loads(raw.decode("utf-8"))
+                    if isinstance(decoded, dict):
+                        return decoded
+                except Exception:
+                    continue
+        return None
 
     def _snapshot_count_unlocked(self, account_hash: str) -> int:
         sdir = self._snapshots_dir(account_hash)
@@ -595,9 +615,17 @@ class PersonalVaultStore:
                 bind_on_write=False,
             )
             path = self._vault_path(clean)
-            if not path.exists():
+            if path.exists():
+                try:
+                    raw = gzip.decompress(path.read_bytes())
+                    json.loads(raw.decode("utf-8"))
+                    return raw
+                except Exception:
+                    pass
+            recovered = self._read_vault_unlocked(clean)
+            if recovered is None:
                 return None
-            return gzip.decompress(path.read_bytes())
+            return json.dumps(recovered, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def sync_vault(
         self,

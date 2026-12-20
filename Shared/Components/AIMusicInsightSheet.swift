@@ -9,6 +9,7 @@ struct AIMusicInsightSheet: View {
 
     @Environment(AppSettings.self) private var settings
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var insight: AIMusicInsight?
     @State private var isLoading = false
     @State private var errorMessage: String?
@@ -52,56 +53,56 @@ struct AIMusicInsightSheet: View {
                                     ForEach(insight.tags, id: \.self) { tag in
                                         Text(tag)
                                             .font(.caption.weight(.medium))
-                                            .padding(.horizontal, 10)
+                                            .padding(.horizontal, 11)
                                             .padding(.vertical, 5)
-                                            .background(.tint.opacity(0.14), in: Capsule())
-                                            .foregroundStyle(.tint)
+                                            .background(NaviTheme.subtlePillSurface(for: colorScheme), in: Capsule())
+                                            .foregroundStyle(NaviTheme.accent(for: colorScheme))
                                     }
                                 }
                             }
                         }
 
-                        if !insight.objectiveNotes.isEmpty {
-                            insightCard(
-                                title: "客观档案",
-                                systemImage: "info.circle.fill",
-                                tint: .blue,
-                                bodyText: insight.objectiveNotes
-                            )
-                        }
+                        VStack(alignment: .leading, spacing: 22) {
+                            if !insight.objectiveNotes.isEmpty {
+                                editorialSection(
+                                    eyebrow: "背景与档案",
+                                    bodyText: insight.objectiveNotes
+                                )
+                            }
 
-                        if !insight.subjectiveNotes.isEmpty {
-                            insightCard(
-                                title: "主观赏析",
-                                systemImage: "sparkles",
-                                tint: .purple,
-                                bodyText: insight.subjectiveNotes
-                            )
-                        }
+                            if !insight.subjectiveNotes.isEmpty {
+                                if !insight.objectiveNotes.isEmpty {
+                                    Divider().opacity(0.45)
+                                }
+                                editorialSection(
+                                    eyebrow: "乐评赏析",
+                                    bodyText: insight.subjectiveNotes
+                                )
+                            }
 
-                        if !insight.listeningMood.isEmpty {
-                            insightCard(
-                                title: "聆听氛围与场景",
-                                systemImage: "headphones",
-                                tint: .teal,
-                                bodyText: insight.listeningMood
-                            )
+                            if !insight.listeningMood.isEmpty {
+                                if !insight.objectiveNotes.isEmpty || !insight.subjectiveNotes.isEmpty {
+                                    Divider().opacity(0.45)
+                                }
+                                editorialSection(
+                                    eyebrow: "聆听氛围",
+                                    bodyText: insight.listeningMood
+                                )
+                            }
                         }
-
-                        Text(
-                            loadedFromCache
-                                ? "已从本机缓存加载 · 由 \(settings.aiModel) 生成"
-                                : "由 \(settings.aiModel) 刚刚生成并已缓存到本机"
-                        )
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 4)
+
+                        Text(loadedFromCache ? "唱片内页 · 已保存" : "唱片内页 · 刚刚生成")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.top, 12)
                     }
                 }
-                .padding(16)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 16)
             }
-            .background(Color(uiColor: .systemGroupedBackground))
+            .background(NaviTheme.canvasBackground(for: colorScheme).ignoresSafeArea())
             .navigationTitle(target.navigationTitle)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -128,50 +129,42 @@ struct AIMusicInsightSheet: View {
     }
 
     private var headerCard: some View {
-        HStack(spacing: 12) {
-            LibraryArtwork(url: artworkURL, size: 58)
-            VStack(alignment: .leading, spacing: 3) {
+        HStack(spacing: 14) {
+            LibraryArtwork(url: artworkURL, size: 64)
+                .shadow(color: .black.opacity(0.16), radius: 10, y: 5)
+            VStack(alignment: .leading, spacing: 4) {
                 Text(target.displayTitle)
-                    .font(.headline)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(NaviTheme.primaryInk(for: colorScheme))
                     .lineLimit(2)
                 if !target.displaySubtitle.isEmpty {
                     Text(target.displaySubtitle)
-                        .font(.caption)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)
                 }
             }
             Spacer(minLength: 0)
         }
-        .padding(12)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(uiColor: .secondarySystemGroupedBackground))
-        )
+        .padding(.bottom, 4)
     }
 
-    private func insightCard(
-        title: String,
-        systemImage: String,
-        tint: Color,
+    private func editorialSection(
+        eyebrow: String,
         bodyText: String
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label(title, systemImage: systemImage)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(tint)
+            Text(eyebrow)
+                .font(.caption.weight(.semibold))
+                .tracking(0.8)
+                .foregroundStyle(NaviTheme.accent(for: colorScheme))
             Text(bodyText)
-                .font(.subheadline)
-                .foregroundStyle(.primary)
-                .lineSpacing(4)
+                .font(.body)
+                .foregroundStyle(NaviTheme.primaryInk(for: colorScheme).opacity(0.92))
+                .lineSpacing(6)
                 .textSelection(.enabled)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(uiColor: .secondarySystemGroupedBackground))
-        )
     }
 
     private func load(forceRegenerate: Bool) async {

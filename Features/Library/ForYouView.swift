@@ -329,7 +329,7 @@ struct ForYouView: View {
         _ recommendation: PersonalizedRecommendation,
         using client: SubsonicClient
     ) {
-        player.load(song: client.makeNowPlayingSong(from: recommendation.song))
+        player.load(song: client.makeNowPlayingSong(from: recommendation.song), source: .homeRecommend)
         playerPresentation.wrappedValue = true
     }
 
@@ -428,7 +428,8 @@ struct ForYouView: View {
         }
         player.load(
             queue: playbackQueue(from: items, using: client),
-            startingAt: index
+            startingAt: index,
+            source: .homeRecent
         )
         playerPresentation.wrappedValue = true
     }
@@ -557,7 +558,11 @@ struct SmartSongListView: View {
                 bitRate: item.bitRate
             )
         }
-        player.load(queue: queue, startingAt: index)
+        player.load(
+            queue: queue,
+            startingAt: index,
+            source: kind == .mostPlayed ? .homeHeavyRotation : .homeRecent
+        )
         playerPresentation.wrappedValue = true
     }
 }

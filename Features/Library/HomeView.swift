@@ -238,7 +238,7 @@ struct HomeView: View {
 
     @ViewBuilder
     private func recommendationsSection(client: SubsonicClient) -> some View {
-        let displayedPicks = Array(visibleRecommendations.prefix(3))
+        let displayedPicks = Array(visibleRecommendations.prefix(6))
         Section {
             if isLoadingRecommendations && displayedPicks.isEmpty {
                 HStack {
@@ -359,7 +359,7 @@ struct HomeView: View {
                                 artworkURL: client.coverURL(coverArt: item.artworkIdentifier, size: 300),
                                 size: 116
                             ) {
-                                playHistoryItems(heavy, startingAt: item, using: client)
+                                playHistoryItems(heavy, startingAt: item, using: client, source: .homeHeavyRotation)
                             }
                         }
                     }
@@ -629,7 +629,8 @@ struct HomeView: View {
         let selection = await RadioPlanner.chooseWithMetadata(
             from: candidates, seed: nil, recent: player.recentQualifiedSongs,
             avoiding: avoid, behavior: behavior, favorites: starred,
-            settings: settings, session: session, limit: 12
+            settings: settings, session: session, limit: 12,
+            steerMode: player.heartbeatSteerMode
         )
         guard stillRequested(expectedIntent: startIntent) else { return }
         guard !selection.songs.isEmpty else {
@@ -638,6 +639,10 @@ struct HomeView: View {
         }
         let queue = selection.songs.map { client.makeNowPlayingSong(from: $0) }
         player.activeRecommendationEngine = selection.engine
+        player.updateHeartbeatSelectionMetadata(
+            reasonsBySongID: selection.reasonsBySongID,
+            averageBPM: selection.averageBPM
+        )
         player.load(queue: queue, startingAt: 0, shuffle: false, source: .heartbeatMode)
         player.setHeartbeatMode(true)
         AnalyticsEventStore.shared.trackUI(
@@ -650,7 +655,8 @@ struct HomeView: View {
     private func playHistoryItems(
         _ items: [ListeningHistoryItem],
         startingAt item: ListeningHistoryItem,
-        using client: SubsonicClient
+        using client: SubsonicClient,
+        source: PlaybackSourceContext = .homeRecent
     ) {
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return }
         let queue = items.map { entry in
@@ -667,7 +673,7 @@ struct HomeView: View {
                 bitRate: entry.bitRate
             )
         }
-        player.load(queue: queue, startingAt: index, source: .homeRecent)
+        player.load(queue: queue, startingAt: index, source: source)
         playerPresentation.wrappedValue = true
     }
 
@@ -826,7 +832,9 @@ struct HomeView: View {
         }
 
         do {
-            let timeProfile = behavior.listeningProfile()
+            let timeProfile = behavior.listeningProfile(
+                sessions: AnalyticsEventStore.shared.archivedListeningSessions
+            )
             let usableMuse = museSnapshot.flatMap { snap in
                 candidateSongs.contains { snap.trustedFeature(for: $0) != nil } ? snap : nil
             }

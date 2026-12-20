@@ -206,14 +206,6 @@ struct PlayerCoverFocusView: View {
 
             Spacer()
 
-            if hasLyrics, idleSecondsRemaining > 0 {
-                Text("\(idleSecondsRemaining)s 后自动恢复歌词")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            Spacer()
-
             Button {
                 onUserInteraction()
                 onOpenMoreActions()
@@ -343,7 +335,7 @@ struct PlayerCoverFocusView: View {
                         Image(systemName: "quote.bubble")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text(canPickOnlineLyrics ? "暂无歌词 · 点此联网挑选 LRCLIB 歌词" : "暂无歌词")
+                        Text(canPickOnlineLyrics ? "暂无歌词 · 点此在线匹配歌词" : "暂无歌词")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                     }

@@ -24,6 +24,7 @@ struct SubsonicClient: Sendable {
     init(
         baseURL: URL, username: String, password: String,
         canonicalServerURL: URL? = nil,
+        accountIdentity: String? = nil,
         transport: any SubsonicTransport = URLSessionSubsonicTransport()
     ) {
         self.transport = transport
@@ -35,10 +36,15 @@ struct SubsonicClient: Sendable {
         self.baseURL = baseURL
         self.username = username
         self.password = password
-        self.accountIdentity = LibraryIdentity.account(
-            serverURL: (canonicalServerURL ?? baseURL).absoluteString,
-            username: username
-        )
+        if let explicit = accountIdentity?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            self.accountIdentity = explicit
+        } else {
+            self.accountIdentity = LibraryIdentity.account(
+                serverURL: (canonicalServerURL ?? baseURL).absoluteString,
+                username: username
+            )
+        }
         authenticationSalt = salt
         authenticationToken = (password + salt).md5
         demoState = nil

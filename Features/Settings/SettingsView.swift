@@ -1283,7 +1283,7 @@ private struct LyricsSettingsView: View {
                         }
                     }
                 }
-                Toggle("无歌词时自动匹配在线歌词 (LRCLIB)", isOn: $settings.onlineLyricsFallbackEnabled)
+                Toggle("无歌词时自动在线匹配", isOn: $settings.onlineLyricsFallbackEnabled)
             } header: {
                 Text("翻译与罗马音")
             } footer: {
@@ -1296,7 +1296,7 @@ private struct LyricsSettingsView: View {
             } header: {
                 Text("全局蓝牙延迟校准")
             } footer: {
-                Text("正值让高亮更早出现，负值更晚出现，用于补偿蓝牙耳机整体延迟。单首歌版本不对请直接在播放页挑选 LRCLIB 在线版本。")
+                Text("正值让高亮更早出现，负值更晚出现，用于补偿蓝牙耳机整体延迟。单首歌版本不对可直接在播放页切换在线歌词。")
             }
 
             Section {
@@ -1421,9 +1421,9 @@ private struct StorageDiagnosticsSettingsView: View {
                 Text("本机缓存")
             } footer: {
                 if userSelectedLyricsCount > 0 {
-                    Text("无损音频缓存用于消除 FLAC 进度条漂移（最多自动保留最近 5 首）；清除歌词缓存不会影响你手动选定的 \(userSelectedLyricsCount) 首在线歌词版本。")
+                    Text("无损音频缓存用于让无损拖动进度条即时响应（最多保留最近 5 首）；清除歌词缓存不会影响你手动选定的 \(userSelectedLyricsCount) 首在线歌词。")
                 } else {
-                    Text("无损音频缓存用于消除 FLAC 进度条漂移（最多自动保留最近 5 首）；清除歌词缓存不会影响你在播放页手动选定的歌词版本。")
+                    Text("无损音频缓存用于让无损拖动进度条即时响应（最多保留最近 5 首）；清除歌词缓存不会影响你手动选定的歌词版本。")
                 }
             }
 

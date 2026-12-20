@@ -273,7 +273,13 @@ final class AppSettings {
     var analyticsToken: String = "" {
         didSet {
             guard !isLoadingPlaybackPreferences else { return }
-            defaults.set(analyticsToken, forKey: "analytics.token")
+            let trimmed = analyticsToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                analyticsTokenStore.delete()
+            } else {
+                _ = analyticsTokenStore.save(trimmed)
+            }
+            defaults.removeObject(forKey: "analytics.token")
         }
     }
     var vaultAutoBackupEnabled: Bool = false {
@@ -408,6 +414,7 @@ final class AppSettings {
     private let defaults: UserDefaults
     private let credentialStore: any PasswordCredentialStore
     private let aiKeyStore: any PasswordCredentialStore
+    private let analyticsTokenStore: any PasswordCredentialStore
     private var isLoadingAIPreferences = false
     private var isLoadingPlaybackPreferences = false
     private static let securePasswordFlag = "connection.passwordSavedSecurely"
@@ -416,11 +423,13 @@ final class AppSettings {
     init(
         defaults: UserDefaults = .standard,
         credentialStore: any PasswordCredentialStore = PasswordKeychain(),
-        aiKeyStore: any PasswordCredentialStore = AIAPIKeyKeychain()
+        aiKeyStore: any PasswordCredentialStore = AIAPIKeyKeychain(),
+        analyticsTokenStore: any PasswordCredentialStore = AnalyticsTokenKeychain()
     ) {
         self.defaults = defaults
         self.credentialStore = credentialStore
         self.aiKeyStore = aiKeyStore
+        self.analyticsTokenStore = analyticsTokenStore
         load()
         loadLyricsPreferences()
         loadPlaybackPreferences()
@@ -684,7 +693,17 @@ final class AppSettings {
             into: &analyticsAutoReportEnabled
         )
         analyticsEndpointURL = defaults.string(forKey: "analytics.endpointURL") ?? ""
-        analyticsToken = defaults.string(forKey: "analytics.token") ?? ""
+        if let savedToken = analyticsTokenStore.load(), !savedToken.isEmpty {
+            analyticsToken = savedToken
+            defaults.removeObject(forKey: "analytics.token")
+        } else if let legacyToken = defaults.string(forKey: "analytics.token"),
+                  !legacyToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            analyticsToken = legacyToken.trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = analyticsTokenStore.save(analyticsToken)
+            defaults.removeObject(forKey: "analytics.token")
+        } else {
+            analyticsToken = ""
+        }
         loadBoolean(
             "vault.autoBackupEnabled",
             into: &vaultAutoBackupEnabled
@@ -870,6 +889,58 @@ struct AIAPIKeyKeychain: PasswordCredentialStore {
     @discardableResult
     func save(_ apiKey: String) -> Bool {
         guard let data = apiKey.data(using: .utf8) else { return false }
+        let attributes = [kSecValueData as String: data]
+        let status = SecItemUpdate(
+            Self.baseQuery as CFDictionary,
+            attributes as CFDictionary
+        )
+        if status == errSecSuccess {
+            return true
+        }
+        if status == errSecItemNotFound {
+            var item = Self.baseQuery
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] =
+                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+
+    func delete() {
+        SecItemDelete(Self.baseQuery as CFDictionary)
+    }
+
+    private static var baseQuery: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+}
+
+struct AnalyticsTokenKeychain: PasswordCredentialStore {
+    private static let service = "com.makeapp.NaviLyrics.analytics"
+    private static let account = "nas-companion-token"
+
+    func load() -> String? {
+        var query = Self.baseQuery
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item)
+                == errSecSuccess,
+              let data = item as? Data else {
+            return nil
+        }
+        return String(data: data, encoding: .utf8)
+    }
+
+    @discardableResult
+    func save(_ token: String) -> Bool {
+        guard let data = token.data(using: .utf8) else { return false }
         let attributes = [kSecValueData as String: data]
         let status = SecItemUpdate(
             Self.baseQuery as CFDictionary,

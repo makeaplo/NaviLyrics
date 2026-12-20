@@ -25,7 +25,7 @@ struct LyricsCandidatePickerSheet: View {
                     Section {
                         HStack {
                             Spacer()
-                            ProgressView("正在 LRCLIB 搜索候选歌词…")
+                            ProgressView("正在搜索在线候选歌词…")
                                 .padding(.vertical, 16)
                             Spacer()
                         }
@@ -50,7 +50,7 @@ struct LyricsCandidatePickerSheet: View {
                         ContentUnavailableView {
                             Label("未找到在线候选版本", systemImage: "text.magnifyingglass")
                         } description: {
-                            Text("LRCLIB 暂未收录《\(song.title)》的可用歌词。")
+                            Text("暂未找到《\(song.title)》的可用在线歌词。")
                         } actions: {
                             Button("重新搜索") {
                                 Task { await searchCandidates() }

@@ -602,6 +602,74 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         self.assertEqual(bob_manifest["status"], "empty")
         self.assertEqual(bob_manifest["counts"]["listeningHistory"], 0)
 
+    def test_vault_rejects_gzip_bomb_and_recovers_from_corrupt_primary_via_snapshot(self) -> None:
+        import gzip
+
+        # 1. Bounded gunzip rejects decompressed payload exceeding MAX_VAULT_BYTES with HTTP 413
+        old_cap = self.srv.MAX_VAULT_BYTES
+        try:
+            self.srv.MAX_VAULT_BYTES = 1024
+            big_json = json.dumps({"accountHash": "abcd1234abcd1234", "pad": "A" * 4096}).encode("utf-8")
+            compressed_bomb = gzip.compress(big_json)
+            self.assertLess(len(compressed_bomb), 1024)
+            code, _ = _dispatch(
+                self.srv.AnalyticsHandler,
+                "POST",
+                "/api/v1/vault/sync",
+                compressed_bomb,
+                headers={"Content-Encoding": "gzip"},
+            )
+            self.assertEqual(code, 413)
+        finally:
+            self.srv.MAX_VAULT_BYTES = old_cap
+
+        # 2. Corrupt primary vault.json.gz automatically recovers from newest rolling snapshot
+        acct = "c0ffee0011223344556677889900aabb"
+        store = self.srv.get_vault_store()
+        store.sync_vault(
+            acct,
+            {
+                "schemaVersion": 1,
+                "listeningHistory": [
+                    {
+                        "id": "s-recover",
+                        "title": "流沙",
+                        "artist": "陶喆",
+                        "album": "David Tao",
+                        "duration": 240,
+                        "playCount": 3,
+                        "lastPlayedAt": "2026-12-19T12:00:00Z",
+                    }
+                ],
+            },
+        )
+        # Second write creates a rolling snapshot containing s-recover
+        store.sync_vault(
+            acct,
+            {
+                "schemaVersion": 1,
+                "listeningHistory": [
+                    {
+                        "id": "s-recover-2",
+                        "title": "找自己",
+                        "artist": "陶喆",
+                        "album": "I'm OK",
+                        "duration": 260,
+                        "playCount": 4,
+                        "lastPlayedAt": "2026-12-19T13:00:00Z",
+                    }
+                ],
+            },
+        )
+        # Corrupt the primary vault file on disk
+        primary_path = store._vault_path(acct)
+        primary_path.write_bytes(b"corrupted-garbage-not-gzip")
+
+        recovered_bytes = store.read_vault_json_bytes(acct)
+        self.assertIsNotNone(recovered_bytes)
+        recovered = json.loads(recovered_bytes.decode("utf-8"))
+        self.assertEqual({x["id"] for x in recovered["listeningHistory"]}, {"s-recover"})
+
 
 if __name__ == "__main__":
     unittest.main()
