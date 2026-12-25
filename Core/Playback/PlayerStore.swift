@@ -2881,14 +2881,10 @@ final class PlayerStore {
                 let rawOptions = notification.userInfo?[
                     AVAudioSessionInterruptionOptionKey
                 ] as? UInt
-                let wasSuspended = notification.userInfo?[
-                    AVAudioSessionInterruptionWasSuspendedKey
-                ] as? Bool ?? false
                 Task { @MainActor [weak self] in
                     self?.handleAudioInterruption(
                         rawType: rawType,
-                        rawOptions: rawOptions,
-                        wasSuspended: wasSuspended
+                        rawOptions: rawOptions
                     )
                 }
             }
@@ -2933,8 +2929,7 @@ final class PlayerStore {
 
     private func handleAudioInterruption(
         rawType: UInt?,
-        rawOptions: UInt?,
-        wasSuspended: Bool = false
+        rawOptions: UInt?
     ) {
         guard let rawType,
               let type = AVAudioSession.InterruptionType(
@@ -2944,7 +2939,6 @@ final class PlayerStore {
         }
         switch type {
         case .began:
-            if wasSuspended { return }
             ownsAudioSession = false
             let wasPlaying = isPlaying
             pause()

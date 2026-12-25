@@ -396,6 +396,22 @@ final class NASRouteAndIdentityTests: XCTestCase {
         XCTAssertTrue(ok)
         XCTAssertEqual(manualSession.status, .connected)
     }
+
+    func testLosslessFLACCacheRecognizesCoreAudioEOFAndEnforces95PercentIntegrity() {
+        let eofErr = NSError(domain: NSOSStatusErrorDomain, code: -39)
+        let otherErr = NSError(domain: NSOSStatusErrorDomain, code: -50)
+        XCTAssertTrue(LosslessFLACCache.isEndOfFileError(eofErr))
+        XCTAssertFalse(LosslessFLACCache.isEndOfFileError(otherErr))
+
+        // 99.8% complete FLAC hitting tail-block EOF is accepted
+        XCTAssertTrue(LosslessFLACCache.hasSufficientDecodedFrames(written: 10_980_000, expected: 11_000_000))
+        // Exactly 95% boundary is accepted; 94% or truncated downloads are still rejected
+        XCTAssertTrue(LosslessFLACCache.hasSufficientDecodedFrames(written: 950_000, expected: 1_000_000))
+        XCTAssertFalse(LosslessFLACCache.hasSufficientDecodedFrames(written: 940_000, expected: 1_000_000))
+        XCTAssertFalse(LosslessFLACCache.hasSufficientDecodedFrames(written: 0, expected: 1_000_000))
+        // Unknown header length (0) accepts non-empty decoded streams
+        XCTAssertTrue(LosslessFLACCache.hasSufficientDecodedFrames(written: 44_100, expected: 0))
+    }
 }
 
 @MainActor

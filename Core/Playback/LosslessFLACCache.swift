@@ -266,7 +266,18 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
             while inputFile.framePosition < inputFile.length {
                 try Task.checkCancellation()
                 buffer.frameLength = 0
-                try inputFile.read(into: buffer, frameCount: chunkCapacity)
+                do {
+                    try inputFile.read(into: buffer, frameCount: chunkCapacity)
+                } catch {
+                    if Self.isEndOfFileError(error) {
+                        if buffer.frameLength > 0 {
+                            try outputFile.write(from: buffer)
+                            totalWrittenFrames += AVAudioFramePosition(buffer.frameLength)
+                        }
+                        break
+                    }
+                    throw error
+                }
                 if buffer.frameLength == 0 {
                     break
                 }
@@ -276,8 +287,13 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
             outputFile.close()
         }
 
-        // Guard against premature EOF on a truncated download poisoning the cache permanently.
-        if totalWrittenFrames == 0 || (inputFile.length > 0 && totalWrittenFrames * 10 < inputFile.length * 9) {
+        // Guard against premature EOF on a truncated download poisoning the cache permanently,
+        // while tolerating Apple CoreAudio's benign `OSStatus -39` (`eofErr`) on the final block
+        // of otherwise complete real-world FLAC files (>= 95% of declared frames decoded).
+        guard Self.hasSufficientDecodedFrames(
+            written: totalWrittenFrames,
+            expected: inputFile.length
+        ) else {
             throw NSError(
                 domain: "LosslessFLACCache",
                 code: -2,
@@ -289,6 +305,21 @@ nonisolated final class LosslessFLACCache: @unchecked Sendable {
             try FileManager.default.removeItem(at: destinationURL)
         }
         try FileManager.default.moveItem(at: tempOutputURL, to: destinationURL)
+    }
+
+    nonisolated static func isEndOfFileError(_ error: Error) -> Bool {
+        (error as NSError).code == -39
+    }
+
+    nonisolated static func hasSufficientDecodedFrames(
+        written: AVAudioFramePosition,
+        expected: AVAudioFramePosition
+    ) -> Bool {
+        guard written > 0 else { return false }
+        if expected > 0 {
+            return written * 20 >= expected * 19
+        }
+        return true
     }
 
     /// Validates that a downloaded temporary audio file is non-empty and matches
