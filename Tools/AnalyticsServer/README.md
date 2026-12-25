@@ -18,12 +18,13 @@
 ## 3. 看板与常用接口
 
 - **可视化数据看板（浏览器直接打开）**：`http://<NAS_IP>:8787/dashboard`（访问根路径 `/` 同样进入看板）
-  - 含 5 个模块：听歌画像、推荐效果对照、播放健康与排障、曲库异常销项台、**AudioMuse 声学库**（上传/导入 AudioMuse 官方 `.sql` 备份，产出精简声学包供 App 离线同步）。
+  - 含 6 个模块：听歌画像、推荐效果对照、**影子模式评测**（逐轮对比现网与候选策略的替换曲目、声学顺滑度、自动反事实避坑/预言战绩与人工统一打分）、播放健康与排障、曲库异常销项台、**AudioMuse 声学库**（上传/导入 AudioMuse 官方 `.sql` 备份，产出精简声学包供 App 离线同步）。
   - 零外网 CDN 依赖，局域网离线秒开。
 - 聚合看板接口：`GET http://<NAS_IP>:8787/api/v1/dashboard?days=all&build=all`
+- 影子模式评测接口：`GET /api/v1/shadow?days=all&build=all&experiment=all`、`POST /api/v1/shadow/verdict`
 - AudioMuse 声学包接口：`GET /api/v1/muse/manifest`、`/tracks`、`/vectors`、`/search`、`/similar`；导入接口：`POST /api/v1/muse/import`
-- 个人数据保险箱（NAS 双向非破坏性备份与恢复）：`GET /api/v1/vault/manifest?accountHash=...`、`GET /api/v1/vault/download?accountHash=...`、`POST /api/v1/vault/sync`（压缩存储于 `data/vault/<hash>/vault.json.gz`，每次变更自动保留最近 10 份历史快照，不包含任何密码或 API Key）
+- 个人数据保险箱（NAS 双向非破坏性备份与恢复，支持内外网双通道账号槽位绑定与损坏自动从快照自愈）：`GET /api/v1/vault/manifest?accountHash=...&userSlotKey=...`、`GET /api/v1/vault/download?accountHash=...&userSlotKey=...`、`POST /api/v1/vault/sync`（压缩存储于 `data/vault/<hash>/vault.json.gz`，每次变更自动保留最近 10 份历史快照，不包含任何密码或 API Key）
 - 健康检查：`GET http://<NAS_IP>:8787/health`
 - 统计摘要：`GET http://<NAS_IP>:8787/api/v1/summary`
 - 异常待办：`GET http://<NAS_IP>:8787/api/v1/issues?status=open`
-- 数据落盘位置：`data/analytics.db`（SQLite）和 `data/logs/YYYY-MM-DD.jsonl`
+- 数据落盘与自维护：`data/analytics.db`（SQLite WAL 模式，自动定期截断压缩）和 `data/logs/YYYY-MM-DD.jsonl`（自动保留最近 30 天）
