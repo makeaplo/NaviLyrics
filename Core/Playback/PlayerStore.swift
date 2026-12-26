@@ -248,6 +248,12 @@ final class PlayerStore {
     // Passive context tails from All Songs / Album / Playlist are kept separate so
     // Heartbeat Mode can replace passive tails without losing manual inserts.
     @ObservationIgnored private var explicitManualEntryIDs: Set<UUID> = []
+    /// Per-entry recommendation provenance (source + engine + automatic/manual) persisted with the queue.
+    @ObservationIgnored private var entryAttributionByID: [UUID: QueueEntryAttribution] = [:]
+    var currentEntryAttribution: QueueEntryAttribution? {
+        guard let i = queueIndex, queueEntryIDs.indices.contains(i) else { return nil }
+        return entryAttributionByID[queueEntryIDs[i]]
+    }
     private var currentEntryWasRecommended: Bool {
         guard let i = queueIndex, queueEntryIDs.indices.contains(i) else { return false }
         return recommendedEntryIDs.contains(queueEntryIDs[i])
@@ -360,9 +366,18 @@ final class PlayerStore {
         currentSourceContext = source
         originalQueueEntries = []
         queue = [song]
-        queueEntryIDs = [UUID()]
-        recommendedEntryIDs = source == .heartbeatMode ? Set(queueEntryIDs) : []
+        let singleEntryID = UUID()
+        queueEntryIDs = [singleEntryID]
+        recommendedEntryIDs = source == .heartbeatMode ? [singleEntryID] : []
         explicitManualEntryIDs = []
+        entryAttributionByID = [:]
+        if source == .heartbeatMode {
+            entryAttributionByID[singleEntryID] = QueueEntryAttribution(
+                source: .heartbeatMode,
+                engine: activeRecommendationEngine,
+                automatic: true
+            )
+        }
         queueIndex = 0
         markQueueSnapshotDirty()
         loadCurrentSong(song, autoplay: autoplay)
@@ -373,7 +388,9 @@ final class PlayerStore {
         startingAt index: Int,
         autoplay: Bool = true,
         shuffle: Bool? = nil,
-        source: PlaybackSourceContext = .unknown
+        source: PlaybackSourceContext = .unknown,
+        recommendationEngine: String? = nil,
+        shelfID: String? = nil
     ) {
         guard queue.indices.contains(index) else { return }
         cancelHeartbeatBatch()
@@ -415,6 +432,34 @@ final class PlayerStore {
         }
         recommendedEntryIDs = source == .heartbeatMode ? Set(queueEntryIDs) : []
         explicitManualEntryIDs = []
+        entryAttributionByID = [:]
+        if source == .homeRecommend || source == .homeRediscover || source == .heartbeatMode {
+            let effectiveEngine: String
+            if let recommendationEngine, !recommendationEngine.isEmpty {
+                effectiveEngine = recommendationEngine
+            } else if source == .homeRecommend {
+                effectiveEngine = PersonalizedRecommendationEngine.forYouVersion
+            } else if source == .homeRediscover {
+                effectiveEngine = AppleReunionEngine.strategyVersion
+            } else {
+                effectiveEngine = activeRecommendationEngine
+            }
+            let selectedEntryID = entries[chosenStartIndex].entryID
+            let originalRankByID = Dictionary(
+                uniqueKeysWithValues: entries.enumerated().map { ($0.element.entryID, $0.offset + 1) }
+            )
+            for entryID in queueEntryIDs {
+                let isAutomatic = (source == .heartbeatMode) || (entryID != selectedEntryID)
+                entryAttributionByID[entryID] = QueueEntryAttribution(
+                    source: source,
+                    engine: effectiveEngine,
+                    automatic: isAutomatic,
+                    shelfID: shelfID,
+                    rank: originalRankByID[entryID],
+                    slotKind: nil
+                )
+            }
+        }
         markQueueSnapshotDirty()
         let shouldSeedAllSongsHeartbeat = source == .allSongs
             && !useShuffle
@@ -488,7 +533,11 @@ final class PlayerStore {
         )
     }
 
-    func playQueueItem(at index: Int) {
+    func playQueueItem(
+        at index: Int,
+        autoplay: Bool = true,
+        source: PlaybackSourceContext? = nil
+    ) {
         guard queue.indices.contains(index) else { return }
         guard queueIndex != index else {
             if playbackErrorMessage != nil { retryPlayback() }
@@ -498,10 +547,13 @@ final class PlayerStore {
         recordSkipIfNeeded()
         emitListeningSessionIfNeeded(wasSkipped: !hasCompletedCurrentPlay, wasCompleted: hasCompletedCurrentPlay)
         persistPlaybackState(force: true)
+        if let source {
+            currentSourceContext = source
+        }
         isRestoringPlayback = false
         restoreTimeoutTask?.cancel()
         queueIndex = index
-        loadCurrentSong(queue[index], autoplay: true)
+        loadCurrentSong(queue[index], autoplay: autoplay)
     }
 
     /// Adds songs after the current item or at the end of the queue.
@@ -509,13 +561,33 @@ final class PlayerStore {
     func enqueue(
         _ songs: [NowPlayingSong],
         afterCurrent: Bool,
-        recommended: Bool = false
+        recommended: Bool = false,
+        source: PlaybackSourceContext? = nil,
+        recommendationEngine: String? = nil,
+        rank: Int? = nil,
+        slotKind: String? = nil
     ) {
         guard !songs.isEmpty else { return }
         guard let currentIndex = queueIndex,
               currentSong != nil,
               queue.indices.contains(currentIndex) else {
-            load(queue: songs, startingAt: 0)
+            load(
+                queue: songs,
+                startingAt: 0,
+                source: source ?? (recommended ? .heartbeatMode : .unknown),
+                recommendationEngine: recommendationEngine
+            )
+            if let firstID = queueEntryIDs.first, let source,
+               source == .homeRediscover || source == .homeRecommend {
+                entryAttributionByID[firstID] = QueueEntryAttribution(
+                    source: source,
+                    engine: recommendationEngine ?? (source == .homeRediscover ? AppleReunionEngine.strategyVersion : PersonalizedRecommendationEngine.forYouVersion),
+                    automatic: recommended,
+                    shelfID: nil,
+                    rank: rank,
+                    slotKind: slotKind
+                )
+            }
             return
         }
 
@@ -526,8 +598,34 @@ final class PlayerStore {
         let newEntries = songs.map { (entryID: UUID(), song: $0) }
         if recommended {
             recommendedEntryIDs.formUnion(newEntries.map(\.entryID))
+            let engineName = recommendationEngine ?? activeRecommendationEngine
+            for entry in newEntries {
+                entryAttributionByID[entry.entryID] = QueueEntryAttribution(
+                    source: source ?? .heartbeatMode,
+                    engine: engineName,
+                    automatic: true,
+                    shelfID: nil,
+                    rank: rank,
+                    slotKind: slotKind
+                )
+            }
         } else {
             explicitManualEntryIDs.formUnion(newEntries.map(\.entryID))
+            if let source, source == .homeRediscover || source == .homeRecommend {
+                let engineName = recommendationEngine ?? (
+                    source == .homeRediscover ? AppleReunionEngine.strategyVersion : PersonalizedRecommendationEngine.forYouVersion
+                )
+                for entry in newEntries {
+                    entryAttributionByID[entry.entryID] = QueueEntryAttribution(
+                        source: source,
+                        engine: engineName,
+                        automatic: false,
+                        shelfID: nil,
+                        rank: rank,
+                        slotKind: slotKind
+                    )
+                }
+            }
             if heartbeatPausedAfterClear {
                 heartbeatPausedAfterClear = false
                 heartbeatStatusMessage = nil
@@ -552,6 +650,67 @@ final class PlayerStore {
         persistPlaybackState(force: true)
         syncPreloadedNextItem()
         updateRemoteCommandAvailability()
+    }
+
+    /// Inserts a single song immediately after the current track and jumps to play it
+    /// while preserving the rest of the existing queue and without starting Heartbeat Mode.
+    /// If nothing is playing yet, loads the single song cleanly.
+    func playInsertedNow(
+        _ song: NowPlayingSong,
+        autoplay: Bool = true,
+        source: PlaybackSourceContext,
+        recommendationEngine: String? = nil,
+        rank: Int? = nil,
+        slotKind: String? = nil
+    ) {
+        guard let currentIndex = queueIndex,
+              let current = currentSong,
+              queue.indices.contains(currentIndex) else {
+            load(
+                queue: [song],
+                startingAt: 0,
+                autoplay: autoplay,
+                shuffle: false,
+                source: source,
+                recommendationEngine: recommendationEngine
+            )
+            if let entryID = queueEntryIDs.first,
+               source == .homeRediscover || source == .homeRecommend {
+                entryAttributionByID[entryID] = QueueEntryAttribution(
+                    source: source,
+                    engine: recommendationEngine ?? (
+                        source == .homeRediscover ? AppleReunionEngine.strategyVersion : PersonalizedRecommendationEngine.forYouVersion
+                    ),
+                    automatic: false,
+                    shelfID: nil,
+                    rank: rank,
+                    slotKind: slotKind
+                )
+                markQueueSnapshotDirty()
+                persistPlaybackState(force: true)
+            }
+            return
+        }
+        if current.id == song.id {
+            if autoplay && !isPlaying {
+                play()
+            }
+            return
+        }
+        enqueue(
+            [song],
+            afterCurrent: true,
+            recommended: false,
+            source: source,
+            recommendationEngine: recommendationEngine,
+            rank: rank,
+            slotKind: slotKind
+        )
+        let insertedIndex = currentIndex + 1
+        guard queue.indices.contains(insertedIndex) else { return }
+        // Keep the surrounding queue's `currentSourceContext` intact (e.g., album or heartbeat);
+        // the inserted track carries its own per-entry `QueueEntryAttribution`.
+        playQueueItem(at: insertedIndex, autoplay: autoplay, source: nil)
     }
 
     private func loadCurrentSong(
@@ -742,6 +901,7 @@ final class PlayerStore {
         currentSourceContext = restored.source
         recommendedEntryIDs = restored.recommendedEntryIDs
         explicitManualEntryIDs = restored.explicitManualEntryIDs
+        entryAttributionByID = restored.entryAttributionByID
         heartbeatPausedAfterClear = isHeartbeatModeEnabled && restored.heartbeatPausedAfterClear
         queueIndex = restored.queueIndex
         queueRevision = restored.queueRevision
@@ -861,6 +1021,7 @@ final class PlayerStore {
                 source: currentSourceContext,
                 recommendedEntryIDs: recommendedEntryIDs,
                 explicitManualEntryIDs: explicitManualEntryIDs,
+                entryAttributionByID: entryAttributionByID,
                 heartbeatPausedAfterClear: heartbeatPausedAfterClear
             )
             isQueueSnapshotDirty = false
@@ -1103,6 +1264,7 @@ final class PlayerStore {
                 }
                 self.recommendedEntryIDs.subtract(removed)
                 self.explicitManualEntryIDs.subtract(removed)
+                for removedID in removed { self.entryAttributionByID.removeValue(forKey: removedID) }
                 self.originalQueueEntries.removeAll { removed.contains($0.entryID) }
             }
             self.heartbeatRecentIDs.append(contentsOf: toEnqueue.map(\.id))
@@ -1287,6 +1449,7 @@ final class PlayerStore {
         }.count
         recommendedEntryIDs.subtract(removedEntryIDs)
         explicitManualEntryIDs.subtract(removedEntryIDs)
+        for removedID in removedEntryIDs { entryAttributionByID.removeValue(forKey: removedID) }
         queueIndex = currentIndex - removedBeforeCurrent
         markQueueSnapshotDirty()
         persistPlaybackState(force: true)
@@ -1358,6 +1521,7 @@ final class PlayerStore {
         let removedEntryIDs = Set(queueEntryIDs.dropFirst(currentIndex + 1))
         recommendedEntryIDs.subtract(removedEntryIDs)
         explicitManualEntryIDs.subtract(removedEntryIDs)
+        for removedID in removedEntryIDs { entryAttributionByID.removeValue(forKey: removedID) }
         queue = Array(queue.prefix(currentIndex + 1))
         queueEntryIDs = Array(queueEntryIDs.prefix(currentIndex + 1))
         if !originalQueueEntries.isEmpty {
@@ -1530,6 +1694,7 @@ final class PlayerStore {
         queueEntryIDs = []
         recommendedEntryIDs.removeAll()
         explicitManualEntryIDs.removeAll()
+        entryAttributionByID.removeAll()
         recentQualifiedSongs.removeAll()
         activeRecommendationEngine = RadioContext.version
         heartbeatPausedAfterClear = false
@@ -2558,11 +2723,28 @@ final class PlayerStore {
         emitPlaybackEvent(.qualified)
     }
 
+    /// Attribution metadata for the active queue entry when it originated from
+    /// Heartbeat Mode, Home "为你推荐", or Apple Reunion ("久违重逢").
     var recommendationAttribution: [String: String]? {
         guard let index = queueIndex, queueEntryIDs.indices.contains(index) else { return nil }
         let entry = queueEntryIDs[index]
+        if let attr = entryAttributionByID[entry] {
+            var fields: [String: String] = [
+                "entryID": entry.uuidString,
+                "source": attr.source.rawValue,
+                "engine": attr.engine,
+                "automatic": "\(attr.automatic)",
+                "position": "\(index)",
+                "playedSeconds": "\(Int(accumulatedPlaybackTime))",
+            ]
+            if let shelfID = attr.shelfID { fields["shelfID"] = shelfID }
+            if let rank = attr.rank { fields["rank"] = "\(rank)" }
+            if let slotKind = attr.slotKind { fields["slotKind"] = slotKind }
+            return fields
+        }
         guard recommendedEntryIDs.contains(entry) || currentSourceContext == .homeRecommend else { return nil }
         return ["entryID": entry.uuidString, "source": currentSourceContext.rawValue,
+                "engine": activeRecommendationEngine,
                 "automatic": "\(recommendedEntryIDs.contains(entry))",
                 "position": "\(index)", "playedSeconds": "\(Int(accumulatedPlaybackTime))"]
     }
@@ -2582,7 +2764,9 @@ final class PlayerStore {
         }
         fields["songID"] = songID
         fields["action"] = action
-        fields["engine"] = activeRecommendationEngine
+        if fields["engine"] == nil {
+            fields["engine"] = activeRecommendationEngine
+        }
         return fields
     }
 
@@ -2705,6 +2889,11 @@ final class PlayerStore {
         hasEmittedSessionForCurrentTrack = true
         let observedRate = Double(player?.rate ?? 0)
         let effectiveRate = observedRate > 0 ? observedRate : 1.0
+        let entryAttr = currentEntryAttribution
+        let resolvedSource = entryAttr?.source
+            ?? (currentEntryWasRecommended ? .heartbeatMode : currentSourceContext)
+        let resolvedIsHeartbeat = (entryAttr?.source == .heartbeatMode)
+            || (entryAttr == nil && (currentEntryWasRecommended || currentSourceContext == .heartbeatMode))
         let record = ListeningSessionRecord(
             startedAt: currentSessionStartedAt,
             endedAt: Date(),
@@ -2714,7 +2903,7 @@ final class PlayerStore {
             album: song.album,
             durationSeconds: duration > 0 ? duration : song.duration,
             playedSeconds: accumulatedPlaybackTime,
-            sourceContext: currentEntryWasRecommended ? .heartbeatMode : currentSourceContext,
+            sourceContext: resolvedSource,
             wasSkipped: wasSkipped,
             wasCompleted: wasCompleted,
             networkType: activeStreamWasCellular ? "cellular" : "wifi",
@@ -2730,7 +2919,7 @@ final class PlayerStore {
             seekCount: currentTrackSeekCount,
             pauseCount: currentTrackPauseCount,
             skipPositionSeconds: wasSkipped ? progress : nil,
-            isHeartbeatMode: currentEntryWasRecommended || currentSourceContext == .heartbeatMode
+            isHeartbeatMode: resolvedIsHeartbeat
         )
         onListeningSessionFinished?(record)
     }

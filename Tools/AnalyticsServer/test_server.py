@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import io
 import json
 import os
@@ -967,6 +968,163 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         self.assertIsNotNone(sim_clash)
         self.assertGreater(sim_twins, 0.90)
         self.assertLess(sim_clash, 0.10)
+
+    def test_apple_reunion_zip_import_cleaning_and_clear(self) -> None:
+        import zipfile
+
+        # Nested ZIP matching Apple Privacy Part 1 structure
+        csv_text = "\n".join([
+            "Country,Track Identifier,Media type,Date Played,Hours,Play Duration Milliseconds,End Reason Type,Source Type,Play Count,Skip Count,Ignore For Recommendations,Track Reference,Track Description",
+            # Video row must be skipped
+            "China,100,VIDEO,20240101,10,180000,NATURAL_END_OF_TRACK,IPHONE,5,0,false,100,Singer - Video Song",
+            # Traditional Chinese song played across 3 distinct days >90d ago -> kept & normalized to Simplified!
+            "China,201,AUDIO,20210410,10,200000,NATURAL_END_OF_TRACK,IPHONE,2,0,false,201,林俊傑 - 心牆",
+            "China,201,AUDIO,20210412,11,200000,NATURAL_END_OF_TRACK,IPHONE,1,0,false,201,林俊傑 - 心牆",
+            "China,202,AUDIO,20210425,12,200000,NATURAL_END_OF_TRACK,IPHONE,3,0,false,202,林俊傑 - 心牆",
+            # Ignore For Recommendations == true on ANY row excludes entire song
+            "China,301,AUDIO,20230101,10,200000,NATURAL_END_OF_TRACK,IPHONE,5,0,false,301,Artist X - Ignored Song",
+            "China,301,AUDIO,20230102,10,200000,NATURAL_END_OF_TRACK,IPHONE,5,0,false,301,Artist X - Ignored Song",
+            "China,301,AUDIO,20230103,10,200000,NATURAL_END_OF_TRACK,IPHONE,5,0,true,301,Artist X - Ignored Song",
+            # Played within last 90 days (max date = 20261211) -> excluded as recent
+            "China,401,AUDIO,20261101,10,200000,NATURAL_END_OF_TRACK,IPHONE,4,0,false,401,Artist Y - Recent Hit",
+            "China,401,AUDIO,20261110,10,200000,NATURAL_END_OF_TRACK,IPHONE,4,0,false,401,Artist Y - Recent Hit",
+            "China,401,AUDIO,20261211,10,200000,NATURAL_END_OF_TRACK,IPHONE,4,0,false,401,Artist Y - Recent Hit",
+            # Single-day binge (100 plays in 1 day) -> excluded (< 3 distinct days)
+            "China,501,AUDIO,20220501,10,200000,NATURAL_END_OF_TRACK,IPHONE,100,0,false,501,Artist Z - One Day Binge",
+        ]).encode("utf-8")
+
+        inner_buf = io.BytesIO()
+        with zipfile.ZipFile(inner_buf, "w", zipfile.ZIP_DEFLATED) as izf:
+            izf.writestr("Apple_Media_Services/Apple Music Activity/Apple Music - Play History Daily Tracks.csv", csv_text)
+        outer_buf = io.BytesIO()
+        with zipfile.ZipFile(outer_buf, "w", zipfile.ZIP_DEFLATED) as ozf:
+            ozf.writestr("Part1/Apple_Media_Services.zip", inner_buf.getvalue())
+
+        code, body = _dispatch(
+            self.srv.AnalyticsHandler,
+            "POST",
+            "/api/v1/reunion/import?filename=part1.zip",
+            outer_buf.getvalue(),
+        )
+        self.assertEqual(code, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["status"], "ok")
+        self.assertEqual(manifest["entryCount"], 1)
+        self.assertEqual(manifest["stats"]["skippedNonAudio"], 1)
+
+        code, entries_body = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/reunion/entries")
+        self.assertEqual(code, 200)
+        entries = json.loads(entries_body)["entries"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["normArtist"], "林俊杰")
+        self.assertEqual(entries[0]["normTitle"], "心墙")
+        self.assertEqual(entries[0]["qualifyingDays"], 3)
+        self.assertEqual(entries[0]["qualifyingPlays"], 6)
+        self.assertEqual(entries[0]["qualifyingDates"], ["2021-04-10", "2021-04-12", "2021-04-25"])
+        self.assertEqual(entries[0]["lastQualifyingDate"], "2021-04-25")
+
+        # Part-2 ZIP without Daily CSV must return 400 and leave existing data untouched
+        bad_buf = io.BytesIO()
+        with zipfile.ZipFile(bad_buf, "w") as bzf:
+            bzf.writestr("GameCenter/scores.csv", "a,b\n1,2\n")
+        code, _ = _dispatch(self.srv.AnalyticsHandler, "POST", "/api/v1/reunion/import?filename=part2.zip", bad_buf.getvalue())
+        self.assertEqual(code, 400)
+        code, after_bad = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/reunion/manifest")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(after_bad)["entryCount"], 1)
+
+        # Clear wipes cleanly
+        code, clr_body = _dispatch(self.srv.AnalyticsHandler, "POST", "/api/v1/reunion/clear", b"{}")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(clr_body)["status"], "empty")
+        code, after_clr = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/reunion/manifest")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(after_clr)["status"], "empty")
+
+    def test_reunion_seven_day_organic_replay_telemetry(self) -> None:
+        now = dt.datetime.now(dt.timezone.utc)
+        d10 = (now - dt.timedelta(days=10)).replace(microsecond=0)
+        d8 = (now - dt.timedelta(days=8)).replace(microsecond=0)
+
+        def _iso(t: dt.datetime) -> str:
+            return t.isoformat().replace("+00:00", "Z")
+
+        batch = {
+            "schemaVersion": 1,
+            "sentAt": _iso(now),
+            "appVersion": "0.9.1",
+            "buildNumber": "33",
+            "deviceID": "dev-reunion-test",
+            "deviceModel": "iPhone",
+            "osVersion": "18.0",
+            "trigger": "manual",
+            "uiEvents": [
+                {"id": "u1", "timestamp": _iso(d10), "name": "reunion_impression", "screen": "home",
+                 "properties": {"songID": "s_hit", "engine": "apple-reunion-actr-2plus1-v1"}},
+                {"id": "u2", "timestamp": _iso(d10), "name": "reunion_click", "screen": "home",
+                 "properties": {"songID": "s_hit", "engine": "apple-reunion-actr-2plus1-v1"}},
+                {"id": "u3", "timestamp": _iso(d10), "name": "reunion_wrong_match", "screen": "home",
+                 "properties": {"songID": "s_bad", "engine": "apple-reunion-actr-2plus1-v1"}},
+            ],
+            "listeningSessions": [
+                # Song A: discovered via reunion 10d ago, then actively searched 2 days later -> ORGANIC REPLAY HIT!
+                {"id": "r1", "startedAt": _iso(d10), "endedAt": _iso(d10 + dt.timedelta(seconds=200)),
+                 "songID": "s_hit", "title": "发如雪", "artist": "周杰伦", "album": "十一月的萧邦",
+                 "durationSeconds": 240, "playedSeconds": 200, "completionRatio": 0.83,
+                 "hourOfDay": 20, "dayOfWeek": 3, "isWeekend": False,
+                 "sourceContext": "home_rediscover", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False},
+                {"id": "r2", "startedAt": _iso(d8), "endedAt": _iso(d8 + dt.timedelta(seconds=220)),
+                 "songID": "s_hit", "title": "发如雪", "artist": "周杰伦", "album": "十一月的萧邦",
+                 "durationSeconds": 240, "playedSeconds": 220, "completionRatio": 0.92,
+                 "hourOfDay": 21, "dayOfWeek": 5, "isWeekend": False,
+                 "sourceContext": "search", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False},
+                # Song B: discovered via reunion 10d ago, only replayed SAME DAY + via heartbeat later -> NOT organic replay
+                {"id": "r3", "startedAt": _iso(d10), "endedAt": _iso(d10 + dt.timedelta(seconds=180)),
+                 "songID": "s_hb", "title": "心墙", "artist": "林俊杰", "album": "A",
+                 "durationSeconds": 200, "playedSeconds": 180, "completionRatio": 0.9,
+                 "hourOfDay": 20, "dayOfWeek": 3, "isWeekend": False,
+                 "sourceContext": "home_rediscover", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False},
+                {"id": "r4", "startedAt": _iso(d10 + dt.timedelta(minutes=5)), "endedAt": _iso(d10 + dt.timedelta(minutes=8)),
+                 "songID": "s_hb", "title": "心墙", "artist": "林俊杰", "album": "A",
+                 "durationSeconds": 200, "playedSeconds": 180, "completionRatio": 0.9,
+                 "hourOfDay": 20, "dayOfWeek": 3, "isWeekend": False,
+                 "sourceContext": "search", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False},
+                {"id": "r5", "startedAt": _iso(d8), "endedAt": _iso(d8 + dt.timedelta(seconds=180)),
+                 "songID": "s_hb", "title": "心墙", "artist": "林俊杰", "album": "A",
+                 "durationSeconds": 200, "playedSeconds": 180, "completionRatio": 0.9,
+                 "hourOfDay": 21, "dayOfWeek": 5, "isWeekend": False,
+                 "sourceContext": "heartbeat_mode", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": True},
+                # Song C: discovered via reunion 10d ago, never replayed -> denominator only
+                {"id": "r6", "startedAt": _iso(d10), "endedAt": _iso(d10 + dt.timedelta(seconds=160)),
+                 "songID": "s_miss", "title": "Galway Girl", "artist": "Ed Sheeran", "album": "Divide",
+                 "durationSeconds": 170, "playedSeconds": 160, "completionRatio": 0.94,
+                 "hourOfDay": 20, "dayOfWeek": 3, "isWeekend": False,
+                 "sourceContext": "home_rediscover", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False},
+            ],
+            "diagnosticLogs": [],
+        }
+
+        code, _ = _dispatch(self.srv.AnalyticsHandler, "POST", "/api/v1/ingest", json.dumps(batch).encode("utf-8"))
+        self.assertEqual(code, 200)
+        code, dash_raw = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/dashboard?days=all&build=all")
+        self.assertEqual(code, 200)
+        dash = json.loads(dash_raw)
+        tel = dash["reunion"]["telemetry"]
+        self.assertEqual(tel["impressions"], 1)
+        self.assertEqual(tel["clicks"], 1)
+        self.assertEqual(tel["wrongMatches"], 1)
+        self.assertEqual(tel["qualifiedTracks"], 3)
+        self.assertEqual(tel["observed7dTracks"], 3)
+        self.assertEqual(tel["organicReplayed7dTracks"], 1)
+        self.assertAlmostEqual(tel["organicReplayRate7d"], 0.333, places=3)
+        self.assertEqual(tel["replayedSongs"][0]["songID"], "s_hit")
+        self.assertEqual(tel["replayedSongs"][0]["organicSource"], "search")
 
 
 if __name__ == "__main__":

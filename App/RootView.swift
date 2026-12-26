@@ -122,6 +122,7 @@ struct RootView: View {
                 catalog.activate(serverURL: libraryIdentifier)
                 scrobbleSync.activate(accountKey: libraryIdentifier)
                 MuseFeatureStore.shared.activate(account: libraryIdentifier)
+                AppleReunionStore.shared.activate(account: libraryIdentifier)
                 if !session.isDemoMode,
                    let client = session.client {
                     player.restoreLastPlayback(
@@ -141,6 +142,12 @@ struct RootView: View {
                             trigger: "auto_launch"
                         )
                         _ = await MuseFeatureStore.shared.syncIfEligible(
+                            settings: settings,
+                            activeServerURL: client.baseURL.absoluteString,
+                            account: libraryIdentifier,
+                            isDemoMode: session.isDemoMode
+                        )
+                        _ = await AppleReunionStore.shared.syncIfEligible(
                             settings: settings,
                             activeServerURL: client.baseURL.absoluteString,
                             account: libraryIdentifier,
@@ -167,6 +174,7 @@ struct RootView: View {
                 recommendationCache.deactivate()
                 catalog.deactivate()
                 MuseFeatureStore.shared.deactivate()
+                AppleReunionStore.shared.deactivate()
                 isPlayerPresented = false
                 isPlayerMounted = false
                 isPlayerExpanded = false
@@ -208,6 +216,12 @@ struct RootView: View {
                             trigger: "auto_foreground"
                         )
                         _ = await MuseFeatureStore.shared.syncIfEligible(
+                            settings: settings,
+                            activeServerURL: client.baseURL.absoluteString,
+                            account: account,
+                            isDemoMode: session.isDemoMode
+                        )
+                        _ = await AppleReunionStore.shared.syncIfEligible(
                             settings: settings,
                             activeServerURL: client.baseURL.absoluteString,
                             account: account,

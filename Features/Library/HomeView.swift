@@ -26,7 +26,10 @@ struct HomeView: View {
     @State private var recommendationAccount = ""
     @State private var shelfID = UUID()
     @State private var visibleImpressions = Set<String>()
+    @State private var dailyReunionPicks: [AppleReunionPick] = []
+    @State private var visibleReunionImpressions = Set<String>()
     @State private var isLoadingRecommendations = false
+    private var reunionStore: AppleReunionStore { AppleReunionStore.shared }
     @State private var recommendationErrorMessage: String?
     @State private var recommendationReloadRevision = 0
     @State private var handledReloadRevision = 0
@@ -90,6 +93,9 @@ struct HomeView: View {
                 .task(id: recommendationRequest) {
                     await loadRecommendations(using: client)
                 }
+                .task(id: reunionRefreshKey) {
+                    await refreshDailyReunionPicks(using: client)
+                }
                 .task(id: favorites.activeServerURL) {
                     guard !favorites.activeServerURL.isEmpty else { return }
                     await favorites.refresh(using: client)
@@ -99,6 +105,7 @@ struct HomeView: View {
                     await favorites.refresh(using: client)
                     recommendationRefreshSalt &+= 1
                     await loadRecommendations(using: client, force: true, forceCatalogReload: true)
+                    await refreshDailyReunionPicks(using: client)
                 }
             } else {
                 ProgressView("正在连接音乐库…")
@@ -252,7 +259,8 @@ struct HomeView: View {
     @ViewBuilder
     private func forYouSection(client: SubsonicClient) -> some View {
         let displayedPicks = Array(visibleRecommendations.prefix(6))
-        if !displayedPicks.isEmpty || isLoadingRecommendations || recommendationErrorMessage != nil {
+        let reunionPicks = settings.appleReunionEnabled && !session.isDemoMode ? dailyReunionPicks : []
+        if !displayedPicks.isEmpty || !reunionPicks.isEmpty || isLoadingRecommendations || recommendationErrorMessage != nil {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text("为你推荐")
@@ -266,25 +274,27 @@ struct HomeView: View {
 
                     Spacer(minLength: 8)
 
-                    Button {
-                        recommendationRefreshSalt &+= 1
-                        recommendationReloadRevision &+= 1
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "arrow.trianglehead.2.clockwise")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text("换一组")
-                                .font(.subheadline.weight(.medium))
+                    if !displayedPicks.isEmpty || isLoadingRecommendations {
+                        Button {
+                            recommendationRefreshSalt &+= 1
+                            recommendationReloadRevision &+= 1
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.trianglehead.2.clockwise")
+                                    .font(.system(size: 11, weight: .semibold))
+                                Text("换一组")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .foregroundStyle(accent)
                         }
-                        .foregroundStyle(accent)
+                        .buttonStyle(.plain)
+                        .disabled(isLoadingRecommendations)
+                        .opacity(isLoadingRecommendations ? 0.45 : 1)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(isLoadingRecommendations)
-                    .opacity(isLoadingRecommendations ? 0.45 : 1)
                 }
                 .padding(.horizontal, 20)
 
-                if isLoadingRecommendations && displayedPicks.isEmpty {
+                if isLoadingRecommendations && displayedPicks.isEmpty && reunionPicks.isEmpty {
                     HStack {
                         Spacer()
                         ProgressView("正在挑选此刻合拍的歌…")
@@ -293,7 +303,7 @@ struct HomeView: View {
                         Spacer()
                     }
                     .frame(height: 112)
-                } else if let recommendationErrorMessage, displayedPicks.isEmpty {
+                } else if let recommendationErrorMessage, displayedPicks.isEmpty && reunionPicks.isEmpty {
                     HStack(spacing: 10) {
                         Image(systemName: "wifi.exclamationmark")
                             .foregroundStyle(.orange)
@@ -313,6 +323,54 @@ struct HomeView: View {
                         in: RoundedRectangle(cornerRadius: 12, style: .continuous)
                     )
                     .padding(.horizontal, 20)
+                } else if !reunionPicks.isEmpty {
+                    let pageOne = Array(displayedPicks.prefix(3))
+                    if pageOne.isEmpty {
+                        VStack(alignment: .leading, spacing: 0) {
+                            reunionPageEyebrow
+                                .padding(.bottom, 4)
+                            ForEach(Array(reunionPicks.enumerated()), id: \.element.id) { rowIndex, pick in
+                                reunionRow(pick, index: rowIndex, client: client)
+                                if rowIndex < reunionPicks.count - 1 {
+                                    rowDivider(leadingInset: 62)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    } else {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(alignment: .top, spacing: 14) {
+                                VStack(alignment: .leading, spacing: 0) {
+                                    Text("此刻合拍")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.bottom, 4)
+                                    ForEach(Array(pageOne.enumerated()), id: \.element.id) { rowIndex, rec in
+                                        recommendationRow(rec, index: rowIndex, client: client)
+                                        if rowIndex < pageOne.count - 1 {
+                                            rowDivider(leadingInset: 62)
+                                        }
+                                    }
+                                }
+                                .frame(width: forYouPageWidth, alignment: .leading)
+
+                                VStack(alignment: .leading, spacing: 0) {
+                                    reunionPageEyebrow
+                                        .padding(.bottom, 4)
+                                    ForEach(Array(reunionPicks.enumerated()), id: \.element.id) { rowIndex, pick in
+                                        reunionRow(pick, index: rowIndex, client: client)
+                                        if rowIndex < reunionPicks.count - 1 {
+                                            rowDivider(leadingInset: 62)
+                                        }
+                                    }
+                                }
+                                .frame(width: forYouPageWidth, alignment: .leading)
+                            }
+                            .padding(.horizontal, 20)
+                            .scrollTargetLayout()
+                        }
+                        .scrollTargetBehavior(.viewAligned)
+                    }
                 } else {
                     let pages = recommendationPages(from: displayedPicks)
                     if pages.count == 1, let singlePage = pages.first {
@@ -430,7 +488,9 @@ struct HomeView: View {
                 player.load(
                     queue: queue,
                     startingAt: selected,
-                    source: .homeRecommend
+                    source: .homeRecommend,
+                    recommendationEngine: recommendationEngine,
+                    shelfID: shelfID.uuidString
                 )
                 playerPresentation.wrappedValue = true
             } label: {
@@ -501,7 +561,13 @@ struct HomeView: View {
         client: SubsonicClient
     ) -> some View {
         Button {
-            player.enqueue([client.makeNowPlayingSong(from: recommendation.song)], afterCurrent: true)
+            player.enqueue(
+                [client.makeNowPlayingSong(from: recommendation.song)],
+                afterCurrent: true,
+                source: .homeRecommend,
+                recommendationEngine: recommendationEngine,
+                rank: index + 1
+            )
         } label: {
             Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
         }
@@ -517,6 +583,138 @@ struct HomeView: View {
             trackRecommendation("recommendation_snooze", songID: recommendation.id, index: index)
         } label: {
             Label("30 天内不推荐这首歌", systemImage: "moon.zzz")
+        }
+    }
+
+    private var reunionPageEyebrow: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(accent)
+            Text("久违重逢")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(accent)
+            Text("· 每日旧爱")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private func reunionRow(
+        _ pick: AppleReunionPick,
+        index: Int,
+        client: SubsonicClient
+    ) -> some View {
+        let isCurrent = player.currentSong?.id == pick.id
+        let artistName = pick.song.artist.isEmpty ? "未知音乐人" : pick.song.artist
+
+        return HStack(spacing: 4) {
+            Button {
+                let song = client.makeNowPlayingSong(from: pick.song)
+                player.playInsertedNow(
+                    song,
+                    source: .homeRediscover,
+                    recommendationEngine: AppleReunionEngine.strategyVersion,
+                    rank: index + 1,
+                    slotKind: pick.slotKind.rawValue
+                )
+                trackReunion("reunion_click", pick: pick, index: index)
+                playerPresentation.wrappedValue = true
+            } label: {
+                HStack(spacing: 12) {
+                    LibraryArtwork(
+                        url: client.coverURL(coverArt: pick.song.coverArt, size: 200),
+                        size: 50
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 50 * 0.13)
+                            .strokeBorder(NaviTheme.hairlineBorder(for: colorScheme), lineWidth: 0.5)
+                    )
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(pick.song.title)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(isCurrent ? accent : primaryInk)
+                            .lineLimit(1)
+
+                        Text(artistName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+
+                        Text(pick.reasonText)
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .padding(.vertical, 8)
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                reunionMenuItems(pick, index: index, client: client)
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.75))
+                    .frame(width: 30, height: 36)
+                    .contentShape(.rect)
+            }
+            .accessibilityLabel("更多操作")
+        }
+        .onAppear {
+            reunionStore.recordExposure(songID: pick.id)
+            if visibleReunionImpressions.insert(pick.id).inserted {
+                trackReunion("reunion_impression", pick: pick, index: index)
+            }
+        }
+        .contextMenu {
+            reunionMenuItems(pick, index: index, client: client)
+        }
+    }
+
+    @ViewBuilder
+    private func reunionMenuItems(
+        _ pick: AppleReunionPick,
+        index: Int,
+        client: SubsonicClient
+    ) -> some View {
+        Button {
+            player.enqueue(
+                [client.makeNowPlayingSong(from: pick.song)],
+                afterCurrent: true,
+                source: .homeRediscover,
+                recommendationEngine: AppleReunionEngine.strategyVersion,
+                rank: index + 1,
+                slotKind: pick.slotKind.rawValue
+            )
+            trackReunion("reunion_play_next", pick: pick, index: index)
+        } label: {
+            Label("下一首播放", systemImage: "text.line.first.and.arrowtriangle.forward")
+        }
+        Button {
+            playlistSongsToAdd = [pick.song]
+            trackReunion("reunion_add_playlist", pick: pick, index: index)
+        } label: {
+            Label("加入歌单", systemImage: "text.badge.plus")
+        }
+        Divider()
+        Button {
+            behavior.setSnoozed(true, songID: pick.id)
+            player.removeAutomaticUpcoming(songID: pick.id)
+            trackReunion("reunion_snooze", pick: pick, index: index)
+        } label: {
+            Label("30 天内不推荐这首歌", systemImage: "moon.zzz")
+        }
+        Button(role: .destructive) {
+            reunionStore.markWrongMatch(songID: pick.id)
+            trackReunion("reunion_wrong_match", pick: pick, index: index)
+        } label: {
+            Label("标记匹配错了", systemImage: "exclamationmark.triangle")
         }
     }
 
@@ -821,6 +1019,76 @@ struct HomeView: View {
     }
 
     // MARK: - Recommendations
+
+    private func trackReunion(_ event: String, pick: AppleReunionPick, index: Int) {
+        guard !session.isDemoMode else { return }
+        AnalyticsEventStore.shared.trackUI(
+            event,
+            screen: "home",
+            properties: [
+                "songID": pick.id,
+                "rank": "\(index + 1)",
+                "slotKind": pick.slotKind.rawValue,
+                "engine": AppleReunionEngine.strategyVersion,
+                "qualifyingDays": "\(pick.entry.qualifyingDays)",
+                "lastQualifyingDate": pick.entry.lastQualifyingDate,
+            ]
+        )
+    }
+
+    private var reunionRefreshKey: String {
+        let account = session.activeLibraryIdentifier
+        let dayKey = AppleReunionEngine.localDayKey(for: Date())
+        let snapshotID = reunionStore.activeAccount == account ? (reunionStore.payload?.snapshotID ?? "") : ""
+        let muted = behavior.mutedIDs().sorted().joined(separator: ",")
+        return [
+            settings.appleReunionEnabled ? "1" : "0",
+            session.isDemoMode ? "demo" : "live",
+            account,
+            dayKey,
+            snapshotID,
+            "\(reunionStore.stateRevision)",
+            "\(catalog.availableSongs(for: account).count)",
+            "\(history.items.count)",
+            "\(AnalyticsEventStore.shared.archivedListeningSessions.count)",
+            muted,
+        ].joined(separator: "|")
+    }
+
+    private func refreshDailyReunionPicks(using client: SubsonicClient) async {
+        let account = session.activeLibraryIdentifier
+        guard settings.appleReunionEnabled,
+              !session.isDemoMode,
+              !account.isEmpty,
+              session.isCurrentClient(client) else {
+            dailyReunionPicks = []
+            return
+        }
+        reunionStore.activate(account: account)
+        guard reunionStore.hasImportedData else {
+            dailyReunionPicks = []
+            return
+        }
+        var librarySongs = catalog.availableSongs(for: account)
+        if librarySongs.isEmpty, !session.albums.isEmpty {
+            if let loaded = try? await catalog.songs(for: session.albums, using: client, force: false, onProgress: { _, _ in }) {
+                librarySongs = loaded
+            }
+        }
+        guard !Task.isCancelled, session.isCurrentClient(client) else { return }
+        let localPlayed = Set(AnalyticsEventStore.shared.archivedListeningSessions.map(\.songID))
+        let resolved = reunionStore.resolveDailyPicks(
+            catalogSongs: librarySongs,
+            localPlayedSongIDs: localPlayed,
+            historyItems: history.items,
+            excludedSongIDs: behavior.mutedIDs(),
+            limit: 3
+        )
+        if resolved.map(\.id) != dailyReunionPicks.map(\.id) {
+            visibleReunionImpressions = []
+        }
+        dailyReunionPicks = resolved
+    }
 
     private func trackRecommendation(_ event: String, songID: String, index: Int) {
         guard !session.isDemoMode else { return }

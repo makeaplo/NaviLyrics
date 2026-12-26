@@ -14,6 +14,7 @@ final class PlaybackPersistenceStore {
         let source: PlaybackSourceContext
         let recommendedEntryIDs: Set<UUID>
         let explicitManualEntryIDs: Set<UUID>
+        let entryAttributionByID: [UUID: QueueEntryAttribution]
         let heartbeatPausedAfterClear: Bool
     }
 
@@ -92,6 +93,7 @@ final class PlaybackPersistenceStore {
         let source: String?
         let recommendedEntryIDs: Set<UUID>?
         let explicitManualEntryIDs: Set<UUID>?
+        let entryAttributionByID: [String: QueueEntryAttribution]?
         let heartbeatPausedAfterClear: Bool?
     }
 
@@ -209,6 +211,15 @@ final class PlaybackPersistenceStore {
             }
             return []
         }()
+        let restoredEntrySet = Set(restoredEntryIDs)
+        var restoredAttribution: [UUID: QueueEntryAttribution] = [:]
+        if let rawAttr = state.entryAttributionByID {
+            for (key, value) in rawAttr {
+                if let uuid = UUID(uuidString: key), restoredEntrySet.contains(uuid) {
+                    restoredAttribution[uuid] = value
+                }
+            }
+        }
         return RestoredSnapshot(
             queue: restoredQueue,
             queueEntryIDs: restoredEntryIDs,
@@ -219,6 +230,7 @@ final class PlaybackPersistenceStore {
             source: resolvedSource,
             recommendedEntryIDs: restoredRecommended,
             explicitManualEntryIDs: restoredExplicitManual,
+            entryAttributionByID: restoredAttribution,
             heartbeatPausedAfterClear: state.heartbeatPausedAfterClear ?? false
         )
     }
@@ -235,6 +247,7 @@ final class PlaybackPersistenceStore {
         source: PlaybackSourceContext = .restore,
         recommendedEntryIDs: Set<UUID> = [],
         explicitManualEntryIDs: Set<UUID> = [],
+        entryAttributionByID: [UUID: QueueEntryAttribution] = [:],
         heartbeatPausedAfterClear: Bool = false
     ) {
         let persistedOriginal: [PersistedSong]? = originalQueue.isEmpty
@@ -243,6 +256,11 @@ final class PlaybackPersistenceStore {
         let persistedOriginalIDs: [UUID]? = originalQueue.isEmpty
             ? nil
             : originalQueue.map(\.entryID)
+        let persistedAttribution: [String: QueueEntryAttribution]? = entryAttributionByID.isEmpty
+            ? nil
+            : Dictionary(
+                uniqueKeysWithValues: entryAttributionByID.map { ($0.key.uuidString, $0.value) }
+            )
         let state = PersistedPlaybackState(
             serverURL: account,
             queue: queue.enumerated().map { index, song in
@@ -260,6 +278,7 @@ final class PlaybackPersistenceStore {
             source: source.rawValue,
             recommendedEntryIDs: recommendedEntryIDs,
             explicitManualEntryIDs: explicitManualEntryIDs,
+            entryAttributionByID: persistedAttribution,
             heartbeatPausedAfterClear: heartbeatPausedAfterClear
         )
         guard let data = try? JSONEncoder().encode(state) else { return }

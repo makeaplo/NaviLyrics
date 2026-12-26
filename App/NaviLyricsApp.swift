@@ -111,7 +111,9 @@ struct NaviLyricsApp: App {
             if !session.isDemoMode, var fields = player?.recommendationAttribution {
                 fields["songID"] = event.song.id
                 fields["outcome"] = event.kind.rawValue
-                fields["engine"] = player?.activeRecommendationEngine ?? RadioContext.version
+                if fields["engine"] == nil {
+                    fields["engine"] = player?.activeRecommendationEngine ?? RadioContext.version
+                }
                 AnalyticsEventStore.shared.trackUI("recommendation_outcome", screen: "player", properties: fields)
             }
             if event.kind == .qualified,

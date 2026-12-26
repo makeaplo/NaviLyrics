@@ -331,6 +331,12 @@ final class AppSettings {
             defaults.set(museAcousticRadioEnabled, forKey: "muse.acousticRadioEnabled")
         }
     }
+    var appleReunionEnabled = false {
+        didSet {
+            guard !isLoadingAIPreferences else { return }
+            defaults.set(appleReunionEnabled, forKey: "reunion.appleHistoryEnabled")
+        }
+    }
     var appearancePreference: AppAppearancePreference = .system {
         didSet {
             guard !isLoadingPlaybackPreferences else { return }
@@ -740,6 +746,7 @@ final class AppSettings {
         }
         loadBoolean("ai.radioAnalysis", into: &aiRadioAnalysis)
         loadBoolean("muse.acousticRadioEnabled", into: &museAcousticRadioEnabled)
+        loadBoolean("reunion.appleHistoryEnabled", into: &appleReunionEnabled)
         loadBoolean("ai.autoTranslateLyrics", into: &aiAutoTranslateLyrics)
         loadBoolean("ai.autoSongInsight", into: &aiAutoSongInsight)
         loadBoolean("ai.autoAlbumInsight", into: &aiAutoAlbumInsight)

@@ -643,6 +643,22 @@
         </div>
         <div id="feedback-list" class="table-wrap"></div>
       </div>
+
+      <div class="card" style="margin-top:14px;">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">旧歌重逢 · Apple Music 历史导入（独立存储，不污染本机记录）</h2>
+            <div class="card-sub">上传 Apple 隐私导出第 1 卷 .zip 或 Play History Daily Tracks.csv，按“跨日听歌 ≥ 3 天且 ≥ 90 天未听”筛选昔日真爱，供手机首页「为你推荐」第二页展示</div>
+          </div>
+          <div class="controls">
+            <input id="reunion-file-input" type="file" accept=".zip,.csv,text/csv,application/zip" style="max-width:240px;" />
+            <button id="btn-reunion-upload" type="button" class="btn btn-primary">上传并解析</button>
+            <button id="btn-reunion-clear" type="button" class="btn btn-warn hidden">清空导入</button>
+          </div>
+        </div>
+        <div id="reunion-status-body" style="margin-bottom:10px;"></div>
+        <div id="reunion-preview-table" class="table-wrap"></div>
+      </div>
     </section>
 
     <!-- TAB 2.5: SHADOW MODE EVALUATION -->
@@ -999,6 +1015,7 @@
       renderKPIs(d.overview);
       renderPortrait(d.portrait);
       renderRecommendations(d.recommendations);
+      renderReunion(d.reunion);
       renderShadow(d.shadow);
       renderHealth(d.health);
       renderIssues(d.issues);
@@ -2164,6 +2181,117 @@
     });
     document.querySelectorAll('.tab-btn[data-tab="muse"]').forEach(btn => {
       btn.addEventListener('click', () => setTimeout(drawMuseMap, 60));
+    });
+
+    function renderReunion(r) {
+      const body = document.getElementById('reunion-status-body');
+      const tbl = document.getElementById('reunion-preview-table');
+      const clearBtn = document.getElementById('btn-reunion-clear');
+      if (!body || !tbl) return;
+      if (!r || r.status !== 'ok') {
+        if (clearBtn) clearBtn.classList.add('hidden');
+        body.innerHTML = '<div class="card-sub">尚未导入 Apple Music 播放日表。仅在本地 NAS 清洗曲名与听歌天数，不保存原始压缩包，也不改写本机播放数与周报。</div>';
+        tbl.innerHTML = '';
+        return;
+      }
+      if (clearBtn) clearBtn.classList.remove('hidden');
+      const st = r.stats || {};
+      const dr = r.dateRange || {};
+      const lp = r.libraryPreview;
+      const tel = r.telemetry || {};
+      const replayRateText = tel.observed7dTracks > 0 && tel.organicReplayRate7d != null
+        ? `${(tel.organicReplayRate7d * 100).toFixed(1)}% (${tel.organicReplayed7dTracks}/${tel.observed7dTracks})`
+        : (tel.organicReplayed7dTracks > 0 ? `已主动找回 ${tel.organicReplayed7dTracks} 首（未满 7 天观察期）` : '样本积累中');
+      const todaySample = (lp && lp.todaySample) || [];
+      const todayHtml = todaySample.length ? `
+        <div class="shadow-metrics-strip" style="margin-top:8px; background:rgba(217,119,87,0.08); border-color:rgba(217,119,87,0.22);">
+          <span><strong>今日 2+1 重逢预览：</strong></span>
+          ${todaySample.map((c, idx) => `
+            <span>${idx + 1}. <strong>${esc(c.title)}</strong>（${esc(c.artist)}）<span class="badge ${c.slot === 'recent_cooldown' ? 'b-info' : 'b-accent'}">${c.slot === 'recent_cooldown' ? '刚过冷却期' : '记忆衰减'}</span></span>
+          `).join('')}
+        </div>
+      ` : '';
+      const replayedHtml = (tel.replayedSongs && tel.replayedSongs.length) ? `
+        <div class="card-sub" style="margin-top:6px;">
+          7 天内自己找回来再听的旧歌：${tel.replayedSongs.map(s => `<strong>${esc(s.title)}</strong>（${esc(s.artist)} · ${esc(s.organicReplayDate)}）`).join('、')}
+        </div>
+      ` : '';
+      body.innerHTML = `
+        <div class="shadow-metrics-strip">
+          <span>覆盖时间：<strong>${esc(dr.min || '—')} 至 ${esc(dr.max || '—')}</strong></span>
+          <span>音频日表行：<strong>${st.audioRows ?? 0}</strong>（已过滤视频 ${st.skippedNonAudio ?? 0}）</span>
+          <span>符合跨日旧爱：<strong>${r.entryCount ?? 0} 首</strong></span>
+          ${lp ? `<span>匹配当前 NAS 未播：<strong>${lp.unplayedReady} 首</strong>（共命中 ${lp.matchedInLibrary} 首）</span>` : ''}
+        </div>
+        <div class="shadow-metrics-strip" style="margin-top:8px;">
+          <span>策略：<strong>2+1 ACT-R 记忆衰减</strong></span>
+          <span>首页曝光 / 点播：<strong>${tel.impressions ?? 0} / ${tel.clicks ?? 0}</strong></span>
+          <span>重逢有效播放：<strong>${tel.qualifiedTracks ?? 0} 首</strong></span>
+          <span>7 天主动复听率：<strong>${esc(replayRateText)}</strong></span>
+          <span>标记错配：<strong>${tel.wrongMatches ?? 0}</strong></span>
+        </div>
+        ${todayHtml}
+        ${replayedHtml}
+      `;
+      const cands = (lp && lp.topCandidates) || [];
+      if (!cands.length) {
+        tbl.innerHTML = '<div class="card-sub">已生成旧歌重逢摘要；打开手机「个人中心 → 推荐与心动」开启开关即可按当前 Navidrome 曲库每日推荐 3 首。</div>';
+        return;
+      }
+      tbl.innerHTML = `
+        <table>
+          <thead><tr><th>#</th><th>歌曲 / 歌手</th><th>专辑</th><th class="num">ACT-R 记忆分</th><th class="num">跨日天数</th><th class="num">上次记录</th></tr></thead>
+          <tbody>
+            ${cands.map((c, idx) => `
+              <tr>
+                <td class="mono">${idx + 1}</td>
+                <td><strong>${esc(c.title)}</strong> <span class="card-sub">— ${esc(c.artist)}</span></td>
+                <td class="card-sub">${esc(c.album || '—')}</td>
+                <td class="num mono">${c.memoryScore != null ? Number(c.memoryScore).toFixed(3) : '—'}</td>
+                <td class="num"><span class="badge b-accent mono">${c.qualifyingDays} 天</span> <span class="card-sub mono">(${c.qualifyingPlays}次)</span></td>
+                <td class="num mono card-sub">${esc((c.lastQualifyingDate || '').slice(0, 7))}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    document.getElementById('btn-reunion-upload').addEventListener('click', async () => {
+      const input = document.getElementById('reunion-file-input');
+      const file = input.files && input.files[0];
+      if (!file) { toast('请先选择 Apple 导出的 .zip 或 .csv 文件'); return; }
+      const btn = document.getElementById('btn-reunion-upload');
+      btn.disabled = true;
+      btn.textContent = '解析中…';
+      try {
+        const res = await fetch('/api/v1/reunion/import?filename=' + encodeURIComponent(file.name), {
+          method: 'POST',
+          headers: { ...authHeaders(), 'Content-Type': 'application/octet-stream' },
+          body: file
+        });
+        const j = await res.json();
+        if (!res.ok) throw new Error(j.message || ('HTTP ' + res.status));
+        toast(`已导入 ${j.entryCount} 首 Apple 旧歌摘要 ✓`);
+        await loadDashboard();
+      } catch (err) {
+        toast('导入失败：' + (err.message || err));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '上传并解析';
+      }
+    });
+
+    document.getElementById('btn-reunion-clear').addEventListener('click', async () => {
+      if (!confirm('确认清空 NAS 上保存的 Apple Music 旧歌重逢摘要？不影响任何本机播放记录或音乐文件。')) return;
+      try {
+        const res = await fetch('/api/v1/reunion/clear', { method: 'POST', headers: authHeaders() });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        toast('已清空 Apple 旧歌重逢数据');
+        await loadDashboard();
+      } catch (err) {
+        toast('清空失败：' + (err.message || err));
+      }
     });
 
     loadDashboard();

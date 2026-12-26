@@ -608,12 +608,16 @@ private struct RecommendationSettingsView: View {
     @Environment(AppSettings.self) private var settings
     @Environment(NavidromeSession.self) private var session
     @Environment(LibrarySongCatalogStore.self) private var catalog
+    @Environment(ListeningHistoryStore.self) private var history
     @Environment(PlaybackBehaviorStore.self) private var behavior
     @Environment(PersonalizedRecommendationCache.self) private var recommendationCache
 
     @State private var museMatchSummary: String?
+    @State private var reunionMatchedCount: Int?
+    @State private var showClearReunionConfirm = false
     @State private var resetRecommendationToast: String?
     private var museStore: MuseFeatureStore { MuseFeatureStore.shared }
+    private var reunionStore: AppleReunionStore { AppleReunionStore.shared }
 
     var body: some View {
         @Bindable var settings = settings
@@ -688,6 +692,78 @@ private struct RecommendationSettingsView: View {
             }
 
             Section {
+                Toggle("开启旧歌重逢", isOn: $settings.appleReunionEnabled)
+                    .disabled(session.isDemoMode)
+
+                if !session.isDemoMode {
+                    let account = session.activeLibraryIdentifier
+                    let activePayload = reunionStore.activeAccount == account ? reunionStore.payload : nil
+                    if let activePayload, !(activePayload.entries ?? []).isEmpty {
+                        if let matched = reunionMatchedCount {
+                            LabeledContent("可重逢旧歌", value: "\(matched) 首未在本地播过")
+                        } else {
+                            LabeledContent("已导入摘要", value: "\(activePayload.entries?.count ?? 0) 首")
+                        }
+                        if let minD = activePayload.dateRange?.min,
+                           let maxD = activePayload.dateRange?.max {
+                            LabeledContent("记录时间跨度", value: "\(minD) ~ \(maxD)")
+                        }
+                        if let syncedAt = reunionStore.lastSyncedAt {
+                            LabeledContent(
+                                "上次同步",
+                                value: syncedAt.formatted(date: .abbreviated, time: .shortened)
+                            )
+                        }
+                    } else {
+                        LabeledContent("历史名单状态", value: "尚未同步")
+                    }
+
+                    Button {
+                        Task {
+                            _ = await reunionStore.syncIfEligible(
+                                settings: settings,
+                                activeServerURL: session.client?.baseURL.absoluteString,
+                                account: account,
+                                isDemoMode: session.isDemoMode,
+                                force: true
+                            )
+                        }
+                    } label: {
+                        HStack {
+                            Text("从 NAS 同步旧歌名单")
+                            Spacer()
+                            if reunionStore.isSyncing {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                    }
+                    .disabled(reunionStore.isSyncing || account.isEmpty)
+
+                    if activePayload != nil {
+                        Button("清除本机导入数据", role: .destructive) {
+                            showClearReunionConfirm = true
+                        }
+                        .disabled(reunionStore.isSyncing)
+                    }
+
+                    if let statusMsg = reunionStore.lastStatusMessage {
+                        Text(statusMsg)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    if let errorMsg = reunionStore.lastErrorMessage {
+                        Label(errorMsg, systemImage: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            } header: {
+                Text("旧歌重逢（Apple Music 历史）")
+            } footer: {
+                Text("在 NAS 数据看板上传 Apple Music 播放历史后，开启开关即可在首页「为你推荐」第二页每天邂逅 3 首许久未听的旧爱。导入记录完全隔离，不修改本机播放次数、本周回顾与最常循环。")
+            }
+
+            Section {
                 NavigationLink {
                     SnoozedTracksManagementView()
                 } label: {
@@ -750,6 +826,70 @@ private struct RecommendationSettingsView: View {
                     isDemoMode: session.isDemoMode
                 )
             }
+        }
+        .task(id: "\(session.activeLibraryIdentifier)|\(reunionStore.payload?.snapshotID ?? "")|\(reunionStore.stateRevision)|\(catalog.availableSongs(for: session.activeLibraryIdentifier).count)|\(history.items.count)") {
+            guard !session.isDemoMode else {
+                reunionMatchedCount = nil
+                return
+            }
+            let account = session.activeLibraryIdentifier
+            reunionStore.activate(account: account)
+            guard let entries = reunionStore.payload?.entries, !entries.isEmpty else {
+                reunionMatchedCount = nil
+                return
+            }
+            let librarySongs = catalog.availableSongs(for: account)
+            guard !librarySongs.isEmpty else {
+                reunionMatchedCount = nil
+                return
+            }
+            let localPlayed = Set(AnalyticsEventStore.shared.archivedListeningSessions.map(\.songID))
+            let historyDates = Dictionary(
+                history.items.map { ($0.id, $0.lastPlayedAt) },
+                uniquingKeysWith: max
+            )
+            let importMaxDate = reunionStore.payload?.dateRange?.max
+            let muted = behavior.mutedIDs()
+            let rejected = reunionStore.rejectedSongIDs
+            let count = await Task.detached(priority: .utility) {
+                AppleReunionEngine.matchCandidates(
+                    entries: entries,
+                    catalogSongs: librarySongs,
+                    localPlayedSongIDs: localPlayed,
+                    historyLastPlayedDates: historyDates,
+                    importMaxDate: importMaxDate,
+                    excludedSongIDs: muted,
+                    rejectedSongIDs: rejected
+                ).count
+            }.value
+            reunionMatchedCount = count
+        }
+        .onChange(of: settings.appleReunionEnabled) { _, enabled in
+            guard enabled, !session.isDemoMode else { return }
+            let account = session.activeLibraryIdentifier
+            Task {
+                _ = await reunionStore.syncIfEligible(
+                    settings: settings,
+                    activeServerURL: session.client?.baseURL.absoluteString,
+                    account: account,
+                    isDemoMode: session.isDemoMode,
+                    force: !reunionStore.hasImportedData
+                )
+            }
+        }
+        .confirmationDialog(
+            "清除本机导入的 Apple 历史？",
+            isPresented: $showClearReunionConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("确认清除", role: .destructive) {
+                reunionStore.clear(for: session.activeLibraryIdentifier)
+                settings.appleReunionEnabled = false
+                reunionMatchedCount = nil
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("仅清除导入的旧歌名单与匹配状态，保留全部本机播放记录、收藏、歌单与 NAS 中的文件。")
         }
     }
 }

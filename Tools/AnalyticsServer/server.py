@@ -31,6 +31,7 @@ _SERVER_DIR = str(Path(__file__).resolve().parent)
 if _SERVER_DIR not in sys.path:
     sys.path.insert(0, _SERVER_DIR)
 
+from apple_history import AppleReunionStore  # noqa: E402
 from muse_pack import MusePackStore  # noqa: E402
 from vault_store import PersonalVaultStore  # noqa: E402
 
@@ -53,6 +54,7 @@ CAPABILITIES = [
     "vault_backup_v1",
     "vault_user_slots_v2",
     "shadow_eval_v1",
+    "apple_reunion_v1",
 ]
 DASHBOARD_HTML_PATH = Path(__file__).resolve().with_name("dashboard.html")
 
@@ -64,6 +66,10 @@ _VAULT_STORE_LOCK = threading.Lock()
 _VAULT_STORE_INSTANCE: PersonalVaultStore | None = None
 _VAULT_STORE_DIR: Path | None = None
 
+_REUNION_STORE_LOCK = threading.Lock()
+_REUNION_STORE_INSTANCE: AppleReunionStore | None = None
+_REUNION_STORE_DIR: Path | None = None
+
 
 def get_muse_store() -> MusePackStore:
     global _MUSE_STORE_INSTANCE, _MUSE_STORE_DIR
@@ -72,6 +78,41 @@ def get_muse_store() -> MusePackStore:
             _MUSE_STORE_INSTANCE = MusePackStore(DATA_DIR)
             _MUSE_STORE_DIR = DATA_DIR
         return _MUSE_STORE_INSTANCE
+
+
+def get_reunion_store() -> AppleReunionStore:
+    global _REUNION_STORE_INSTANCE, _REUNION_STORE_DIR
+    with _REUNION_STORE_LOCK:
+        if _REUNION_STORE_INSTANCE is None or _REUNION_STORE_DIR != DATA_DIR:
+            _REUNION_STORE_INSTANCE = AppleReunionStore(DATA_DIR)
+            _REUNION_STORE_DIR = DATA_DIR
+        return _REUNION_STORE_INSTANCE
+
+
+def _current_session_play_counts() -> dict[str, int]:
+    play_counts: dict[str, int] = {}
+    try:
+        with DB_LOCK:
+            for sid, cnt in DB_CONN.execute(
+                "SELECT song_id, COUNT(*) FROM listening_sessions WHERE song_id != '' GROUP BY song_id"
+            ):
+                if sid:
+                    play_counts[str(sid)] = int(cnt)
+    except Exception:
+        pass
+    return play_counts
+
+
+def _current_muse_tracks() -> list[dict[str, Any]] | None:
+    try:
+        raw = get_muse_store().read_tracks_bytes()
+        if raw:
+            parsed = json.loads(raw.decode("utf-8"))
+            if isinstance(parsed, list):
+                return parsed
+    except Exception:
+        pass
+    return None
 
 
 def get_vault_store() -> PersonalVaultStore:
@@ -1500,10 +1541,12 @@ def build_dashboard(days_param: str = "all", build_param: str = "all") -> dict[s
         except Exception:
             props = {}
 
-        if name == "recommendation_impression":
-            _eng(str(props.get("engine") or "legacy"))["impressions"] += 1
-        elif name == "recommendation_click":
-            _eng(str(props.get("engine") or "legacy"))["clicks"] += 1
+        if name in ("recommendation_impression", "reunion_impression"):
+            default_eng = "apple-reunion-actr-2plus1-v1" if name == "reunion_impression" else "legacy"
+            _eng(str(props.get("engine") or default_eng))["impressions"] += 1
+        elif name in ("recommendation_click", "reunion_click", "reunion_play_next"):
+            default_eng = "apple-reunion-actr-2plus1-v1" if name.startswith("reunion_") else "legacy"
+            _eng(str(props.get("engine") or default_eng))["clicks"] += 1
         elif name == "recommendation_outcome":
             e = _eng(str(props.get("engine") or "legacy"))
             outcome = str(props.get("outcome") or "")
@@ -1519,9 +1562,10 @@ def build_dashboard(days_param: str = "all", build_param: str = "all") -> dict[s
                         e["earlySkipped"] += 1
                 except Exception:
                     pass
-        elif name in ("recommendation_feedback", "recommendation_snooze"):
-            action = "snooze_30d" if name == "recommendation_snooze" else str(props.get("action") or "unknown")
-            engine_name = str(props.get("engine") or "legacy")
+        elif name in ("recommendation_feedback", "recommendation_snooze", "reunion_snooze"):
+            action = "snooze_30d" if name in ("recommendation_snooze", "reunion_snooze") else str(props.get("action") or "unknown")
+            default_eng = "apple-reunion-actr-2plus1-v1" if name == "reunion_snooze" else "legacy"
+            engine_name = str(props.get("engine") or default_eng)
             src_name = str(props.get("source") or "unattributed")
             auto_flag = str(props.get("automatic") or "unattributed")
             feedback_counts[(action, src_name, auto_flag)] = feedback_counts.get((action, src_name, auto_flag), 0) + 1
@@ -1648,6 +1692,12 @@ def build_dashboard(days_param: str = "all", build_param: str = "all") -> dict[s
     lyrics_total = lyrics_loaded + lyrics_empty
     all_issues = list_track_issues("all")["issues"]
 
+    reunion_manifest = get_reunion_store().get_manifest(
+        muse_tracks=_current_muse_tracks(),
+        local_play_counts=_current_session_play_counts(),
+    )
+    reunion_manifest["telemetry"] = _build_reunion_telemetry()
+
     return {
         "status": "ok",
         "meta": {
@@ -1730,6 +1780,133 @@ def build_dashboard(days_param: str = "all", build_param: str = "all") -> dict[s
         "issues": all_issues,
         "muse": get_muse_store().get_manifest(),
         "shadow": build_shadow_report(days_param=days_param, build_param=build_param),
+        "reunion": reunion_manifest,
+    }
+
+
+ORGANIC_REPLAY_SOURCES = frozenset(
+    {
+        "search",
+        "album",
+        "artist",
+        "playlist",
+        "favorites",
+        "all_songs",
+        "home_recent",
+        "home_heavy_rotation",
+    }
+)
+
+
+def _parse_iso_dt(ts: str | None) -> dt.datetime | None:
+    if not ts:
+        return None
+    raw = str(ts).strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
+def _build_reunion_telemetry() -> dict[str, Any]:
+    """Computes reunion engagement and 7-day organic replay rate across all stored sessions."""
+    impressions = 0
+    clicks = 0
+    wrong_matches = 0
+    snoozes = 0
+    first_rediscover: dict[str, dict[str, Any]] = {}
+    organic_replays: dict[str, dict[str, Any]] = {}
+
+    with DB_LOCK:
+        ui_counts = DB_CONN.execute(
+            """
+            SELECT name, COUNT(*)
+            FROM ui_events
+            WHERE name IN ('reunion_impression', 'reunion_click', 'reunion_play_next', 'reunion_wrong_match', 'reunion_snooze')
+            GROUP BY name
+            """
+        ).fetchall()
+        for name, cnt in ui_counts:
+            if name == "reunion_impression":
+                impressions = int(cnt)
+            elif name in ("reunion_click", "reunion_play_next"):
+                clicks += int(cnt)
+            elif name == "reunion_wrong_match":
+                wrong_matches = int(cnt)
+            elif name == "reunion_snooze":
+                snoozes = int(cnt)
+
+        rows = DB_CONN.execute(
+            """
+            SELECT song_id, title, artist, started_at, played_seconds, was_completed, source_context, is_heartbeat_mode
+            FROM listening_sessions
+            WHERE played_seconds >= 30 OR was_completed = 1
+            ORDER BY started_at ASC
+            """
+        ).fetchall()
+
+    now_utc = dt.datetime.now(dt.timezone.utc)
+    for song_id, title, artist, started_at, played_sec, was_completed, src, is_hb in rows:
+        sid = str(song_id or "").strip()
+        if not sid:
+            continue
+        ts = _parse_iso_dt(started_at)
+        if ts is None:
+            continue
+        src_s = str(src or "")
+        if src_s == "home_rediscover":
+            if sid not in first_rediscover:
+                first_rediscover[sid] = {
+                    "songID": sid,
+                    "title": title or sid,
+                    "artist": artist or "",
+                    "firstAt": ts,
+                    "firstDay": ts.date().isoformat(),
+                }
+            continue
+
+        if sid in first_rediscover and sid not in organic_replays:
+            if src_s in ORGANIC_REPLAY_SOURCES and not bool(is_hb):
+                entry = first_rediscover[sid]
+                delta_sec = (ts - entry["firstAt"]).total_seconds()
+                if 0 < delta_sec <= 7 * 86400 and ts.date().isoformat() != entry["firstDay"]:
+                    organic_replays[sid] = {
+                        "songID": sid,
+                        "title": title or entry["title"],
+                        "artist": artist or entry["artist"],
+                        "firstReunionDate": entry["firstDay"],
+                        "organicReplayDate": ts.date().isoformat(),
+                        "organicSource": src_s,
+                    }
+
+    observed_7d = 0
+    replayed_in_observed = 0
+    for sid, entry in first_rediscover.items():
+        if (now_utc - entry["firstAt"]).total_seconds() >= 7 * 86400:
+            observed_7d += 1
+            if sid in organic_replays:
+                replayed_in_observed += 1
+
+    replayed_list = sorted(
+        organic_replays.values(),
+        key=lambda x: x["organicReplayDate"],
+        reverse=True,
+    )
+    return {
+        "impressions": impressions,
+        "clicks": clicks,
+        "wrongMatches": wrong_matches,
+        "snoozes": snoozes,
+        "qualifiedTracks": len(first_rediscover),
+        "observed7dTracks": observed_7d,
+        "organicReplayed7dTracks": len(organic_replays),
+        "organicReplayRate7d": round(replayed_in_observed / observed_7d, 3) if observed_7d > 0 else None,
+        "replayedSongs": replayed_list[:12],
     }
 
 
@@ -1886,17 +2063,31 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             if not self._is_authorized():
                 self._send_json(401, {"status": "error", "message": "Unauthorized"})
                 return
-            play_counts: dict[str, int] = {}
-            try:
-                with DB_LOCK:
-                    for sid, cnt in DB_CONN.execute(
-                        "SELECT song_id, COUNT(*) FROM listening_sessions WHERE song_id != '' GROUP BY song_id"
-                    ):
-                        if sid:
-                            play_counts[str(sid)] = int(cnt)
-            except Exception:
-                pass
-            self._send_json(200, get_muse_store().get_map_points(play_counts=play_counts))
+            self._send_json(200, get_muse_store().get_map_points(play_counts=_current_session_play_counts()))
+            return
+
+        if path == "/api/v1/reunion/manifest":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            self._send_json(
+                200,
+                get_reunion_store().get_manifest(
+                    muse_tracks=_current_muse_tracks(),
+                    local_play_counts=_current_session_play_counts(),
+                ),
+            )
+            return
+
+        if path == "/api/v1/reunion/entries":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            payload = get_reunion_store().read_payload()
+            if payload is None:
+                self._send_json(404, {"status": "empty", "message": "尚未导入 Apple Music 播放历史"})
+                return
+            self._send_json(200, payload)
             return
 
         if path == "/api/v1/muse/search":
@@ -2103,6 +2294,29 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self._send_json(500, {"status": "error", "message": str(exc)})
 
+    def _handle_reunion_import(self, qs: dict[str, list[str]]) -> None:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(400, {"status": "error", "message": "Invalid Content-Length"})
+            return
+        if length <= 0 or length > MAX_MUSE_IMPORT_BYTES:
+            self._send_json(413, {"status": "error", "message": "上传文件为空或超过 128 MB 限制"})
+            return
+        raw_body = self.rfile.read(length)
+        source_name = (qs.get("filename") or [""])[0].strip() or "Apple Music Play History"
+        try:
+            get_reunion_store().import_bytes(raw_body, source_name=source_name)
+            manifest = get_reunion_store().get_manifest(
+                muse_tracks=_current_muse_tracks(),
+                local_play_counts=_current_session_play_counts(),
+            )
+            self._send_json(200, manifest)
+        except ValueError as exc:
+            self._send_json(400, {"status": "error", "message": str(exc)})
+        except Exception as exc:
+            self._send_json(500, {"status": "error", "message": str(exc)})
+
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -2112,6 +2326,8 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             "/api/v1/issues/resolve",
             "/api/v1/shadow/verdict",
             "/api/v1/muse/import",
+            "/api/v1/reunion/import",
+            "/api/v1/reunion/clear",
             "/api/v1/vault/sync",
         ):
             self._send_json(404, {"status": "error", "message": "Not Found"})
@@ -2123,6 +2339,14 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
 
         if path == "/api/v1/muse/import":
             self._handle_muse_import(qs)
+            return
+
+        if path == "/api/v1/reunion/import":
+            self._handle_reunion_import(qs)
+            return
+
+        if path == "/api/v1/reunion/clear":
+            self._send_json(200, get_reunion_store().clear())
             return
 
         if path == "/api/v1/vault/sync":

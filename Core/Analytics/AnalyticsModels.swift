@@ -20,6 +20,34 @@ nonisolated enum PlaybackSourceContext: String, Codable, Sendable {
     case unknown = "unknown"
 }
 
+/// Immutable per-queue-entry provenance attached when a track enters the playback queue
+/// from a recommendation surface (For You, Heartbeat Mode, or Apple Reunion).
+/// Persisted alongside the queue so switching queues or restarting the app never misattributes outcomes.
+nonisolated struct QueueEntryAttribution: Codable, Hashable, Sendable {
+    let source: PlaybackSourceContext
+    let engine: String
+    let automatic: Bool
+    let shelfID: String?
+    let rank: Int?
+    let slotKind: String?
+
+    init(
+        source: PlaybackSourceContext,
+        engine: String,
+        automatic: Bool,
+        shelfID: String? = nil,
+        rank: Int? = nil,
+        slotKind: String? = nil
+    ) {
+        self.source = source
+        self.engine = engine
+        self.automatic = automatic
+        self.shelfID = shelfID
+        self.rank = rank
+        self.slotKind = slotKind
+    }
+}
+
 nonisolated struct UIInteractionEvent: Codable, Sendable, Identifiable, Equatable {
     let id: String
     let timestamp: Date
