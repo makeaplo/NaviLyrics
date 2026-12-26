@@ -104,6 +104,7 @@ nonisolated struct ListeningSessionRecord: Codable, Sendable, Identifiable, Equa
     let pauseCount: Int
     let skipPositionSeconds: Double?
     let isHeartbeatMode: Bool
+    let isAutoAdvanced: Bool?
 
     init(
         id: String = UUID().uuidString,
@@ -132,6 +133,7 @@ nonisolated struct ListeningSessionRecord: Codable, Sendable, Identifiable, Equa
         pauseCount: Int = 0,
         skipPositionSeconds: Double? = nil,
         isHeartbeatMode: Bool = false,
+        isAutoAdvanced: Bool? = nil,
         calendar: Calendar = .current
     ) {
         self.id = id
@@ -174,6 +176,7 @@ nonisolated struct ListeningSessionRecord: Codable, Sendable, Identifiable, Equa
         self.pauseCount = max(pauseCount, 0)
         self.skipPositionSeconds = skipPositionSeconds.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
         self.isHeartbeatMode = isHeartbeatMode
+        self.isAutoAdvanced = isAutoAdvanced
     }
 
     init(from decoder: any Decoder) throws {
@@ -208,6 +211,7 @@ nonisolated struct ListeningSessionRecord: Codable, Sendable, Identifiable, Equa
         pauseCount = try c.decodeIfPresent(Int.self, forKey: .pauseCount) ?? 0
         skipPositionSeconds = try c.decodeIfPresent(Double.self, forKey: .skipPositionSeconds)
         isHeartbeatMode = try c.decodeIfPresent(Bool.self, forKey: .isHeartbeatMode) ?? false
+        isAutoAdvanced = try c.decodeIfPresent(Bool.self, forKey: .isAutoAdvanced)
     }
 }
 

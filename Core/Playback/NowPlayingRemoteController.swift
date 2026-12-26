@@ -15,7 +15,7 @@ final class NowPlayingRemoteController {
         let seek: @MainActor (TimeInterval) -> Void
         let setRepeatMode: @MainActor (RepeatMode) -> Void
         let setShuffleEnabled: @MainActor (Bool) -> Void
-        let toggleFavorite: @MainActor () -> Void
+        let setFavorite: @MainActor (Bool) -> Void
     }
 
     struct CommandAvailability {
@@ -114,11 +114,19 @@ final class NowPlayingRemoteController {
         center.bookmarkCommand.isEnabled = false
         remoteCommandHandlers.append((
             center.likeCommand,
-            center.likeCommand.addTarget { _ in
-                Task { @MainActor in handlers.toggleFavorite() }
+            center.likeCommand.addTarget { event in
+                guard let feedbackEvent = event as? MPFeedbackCommandEvent else {
+                    return .commandFailed
+                }
+                let targetFavorite = Self.targetFavoriteState(forIsNegative: feedbackEvent.isNegative)
+                Task { @MainActor in handlers.setFavorite(targetFavorite) }
                 return .success
             }
         ))
+    }
+
+    nonisolated static func targetFavoriteState(forIsNegative isNegative: Bool) -> Bool {
+        !isNegative
     }
 
     func updateAvailability(_ state: CommandAvailability) {

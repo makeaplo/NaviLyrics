@@ -1042,6 +1042,10 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         self.assertEqual(json.loads(after_clr)["status"], "empty")
 
     def test_reunion_seven_day_organic_replay_telemetry(self) -> None:
+        with self.srv.DB_LOCK:
+            self.srv.DB_CONN.execute("DELETE FROM ui_events")
+            self.srv.DB_CONN.execute("DELETE FROM listening_sessions")
+            self.srv.DB_CONN.commit()
         now = dt.datetime.now(dt.timezone.utc)
         d10 = (now - dt.timedelta(days=10)).replace(microsecond=0)
         d8 = (now - dt.timedelta(days=8)).replace(microsecond=0)
@@ -1121,10 +1125,105 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         self.assertEqual(tel["wrongMatches"], 1)
         self.assertEqual(tel["qualifiedTracks"], 3)
         self.assertEqual(tel["observed7dTracks"], 3)
+        self.assertEqual(tel["observed7dReplayedTracks"], 1)
         self.assertEqual(tel["organicReplayed7dTracks"], 1)
+        self.assertEqual(tel["inProgressTracks"], 0)
+        self.assertEqual(tel["inProgressReplayedTracks"], 0)
         self.assertAlmostEqual(tel["organicReplayRate7d"], 0.333, places=3)
         self.assertEqual(tel["replayedSongs"][0]["songID"], "s_hit")
         self.assertEqual(tel["replayedSongs"][0]["organicSource"], "search")
+
+    def test_reunion_seven_day_cohort_excludes_in_progress_and_auto_advance_and_tracks_favorites(self) -> None:
+        with self.srv.DB_LOCK:
+            self.srv.DB_CONN.execute("DELETE FROM ui_events")
+            self.srv.DB_CONN.execute("DELETE FROM listening_sessions")
+            self.srv.DB_CONN.commit()
+        now = dt.datetime.now(dt.timezone.utc)
+        d9 = (now - dt.timedelta(days=9)).replace(microsecond=0)
+        d7 = (now - dt.timedelta(days=7)).replace(microsecond=0)
+        d3 = (now - dt.timedelta(days=3)).replace(microsecond=0)
+        d1 = (now - dt.timedelta(days=1)).replace(microsecond=0)
+
+        def _iso(t: dt.datetime) -> str:
+            return t.isoformat().replace("+00:00", "Z")
+
+        batch = {
+            "schemaVersion": 1,
+            "sentAt": _iso(now),
+            "appVersion": "0.9.1",
+            "buildNumber": "36",
+            "deviceID": "dev-cohort-test",
+            "deviceModel": "iPhone",
+            "osVersion": "18.0",
+            "trigger": "manual",
+            "uiEvents": [
+                {"id": "c1", "timestamp": _iso(d9), "name": "reunion_click", "screen": "home",
+                 "properties": {"songID": "song_a", "engine": "apple-reunion-actr-2plus1-v1"}},
+                {"id": "c2", "timestamp": _iso(d9), "name": "reunion_click", "screen": "home",
+                 "properties": {"songID": "song_c", "engine": "apple-reunion-actr-2plus1-v1"}},
+                {"id": "c3", "timestamp": _iso(d3), "name": "reunion_click", "screen": "home",
+                 "properties": {"songID": "song_b", "engine": "apple-reunion-actr-2plus1-v1"}},
+                # Lock-screen favorite on reunited song_b
+                {"id": "f1", "timestamp": _iso(d3), "name": "recommendation_feedback", "screen": "lock_screen",
+                 "properties": {"songID": "song_b", "source": "home_rediscover", "action": "favorite", "engine": "apple-reunion-actr-2plus1-v1"}},
+            ],
+            "listeningSessions": [
+                # Song A: 9d ago rediscovered, never replayed -> observed=1, hit=0
+                {"id": "sa1", "startedAt": _iso(d9), "endedAt": _iso(d9 + dt.timedelta(seconds=200)),
+                 "songID": "song_a", "title": "Song A", "artist": "Art A", "album": "Alb",
+                 "durationSeconds": 200, "playedSeconds": 200, "completionRatio": 1.0,
+                 "hourOfDay": 20, "dayOfWeek": 2, "isWeekend": False,
+                 "sourceContext": "home_rediscover", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False, "isAutoAdvanced": False},
+                # Song C: 9d ago rediscovered, auto-advanced in album 2 days later -> MUST NOT count as organic replay!
+                {"id": "sc1", "startedAt": _iso(d9), "endedAt": _iso(d9 + dt.timedelta(seconds=200)),
+                 "songID": "song_c", "title": "Song C", "artist": "Art C", "album": "Alb",
+                 "durationSeconds": 200, "playedSeconds": 200, "completionRatio": 1.0,
+                 "hourOfDay": 20, "dayOfWeek": 2, "isWeekend": False,
+                 "sourceContext": "home_rediscover", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False, "isAutoAdvanced": False},
+                {"id": "sc2", "startedAt": _iso(d7), "endedAt": _iso(d7 + dt.timedelta(seconds=200)),
+                 "songID": "song_c", "title": "Song C", "artist": "Art C", "album": "Alb",
+                 "durationSeconds": 200, "playedSeconds": 200, "completionRatio": 1.0,
+                 "hourOfDay": 20, "dayOfWeek": 4, "isWeekend": False,
+                 "sourceContext": "album", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False, "isAutoAdvanced": True},
+                # Song B: 3d ago rediscovered, actively replayed yesterday -> inProgress=1, inProgressReplayed=1, NOT in observed7d!
+                {"id": "sb1", "startedAt": _iso(d3), "endedAt": _iso(d3 + dt.timedelta(seconds=200)),
+                 "songID": "song_b", "title": "Song B", "artist": "Art B", "album": "Alb",
+                 "durationSeconds": 200, "playedSeconds": 200, "completionRatio": 1.0,
+                 "hourOfDay": 20, "dayOfWeek": 1, "isWeekend": False,
+                 "sourceContext": "home_rediscover", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False, "isAutoAdvanced": False},
+                {"id": "sb2", "startedAt": _iso(d1), "endedAt": _iso(d1 + dt.timedelta(seconds=200)),
+                 "songID": "song_b", "title": "Song B", "artist": "Art B", "album": "Alb",
+                 "durationSeconds": 200, "playedSeconds": 200, "completionRatio": 1.0,
+                 "hourOfDay": 21, "dayOfWeek": 3, "isWeekend": False,
+                 "sourceContext": "search", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False, "isAutoAdvanced": False},
+            ],
+            "diagnosticLogs": [],
+        }
+
+        code, _ = _dispatch(self.srv.AnalyticsHandler, "POST", "/api/v1/ingest", json.dumps(batch).encode("utf-8"))
+        self.assertEqual(code, 200)
+        code, dash_raw = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/dashboard?days=all&build=all")
+        self.assertEqual(code, 200)
+        tel = json.loads(dash_raw)["reunion"]["telemetry"]
+        # Strictly 0.0% (0/2) for matured cohort, plus 1 in-progress (1 already replayed) — never 0.0% (1/1)!
+        self.assertEqual(tel["observed7dTracks"], 2)
+        self.assertEqual(tel["observed7dReplayedTracks"], 0)
+        self.assertEqual(tel["organicReplayed7dTracks"], 0)
+        self.assertEqual(tel["organicReplayRate7d"], 0.0)
+        self.assertEqual(tel["inProgressTracks"], 1)
+        self.assertEqual(tel["inProgressReplayedTracks"], 1)
+        self.assertEqual(tel["qualifiedTracks"], 3)
+        self.assertEqual(tel["qualifiedRate"], 1.0)
+        self.assertEqual(tel["favoritedTracks"], 1)
+        self.assertAlmostEqual(tel["favoriteRate"], 0.333, places=3)
+        self.assertEqual(len(tel["replayedSongs"]), 1)
+        self.assertEqual(tel["replayedSongs"][0]["songID"], "song_b")
+        self.assertFalse(tel["replayedSongs"][0]["withinObservedCohort"])
 
 
 if __name__ == "__main__":

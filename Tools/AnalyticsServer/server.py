@@ -317,6 +317,7 @@ def init_storage() -> sqlite3.Connection:
         ("pause_count", "INTEGER NOT NULL DEFAULT 0"),
         ("skip_position_seconds", "REAL"),
         ("is_heartbeat_mode", "INTEGER NOT NULL DEFAULT 0"),
+        ("is_auto_advanced", "INTEGER NOT NULL DEFAULT 0"),
     ]
     for col_name, col_type in session_migrations:
         if col_name not in existing_cols:
@@ -542,8 +543,9 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
                     source_context, was_skipped, was_completed, network_type,
                     crossfade_used, bpm, bit_rate, sampling_rate, bit_depth,
                     suffix, genre, year, playback_rate, seek_count,
-                    pause_count, skip_position_seconds, is_heartbeat_mode
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pause_count, skip_position_seconds, is_heartbeat_mode,
+                    is_auto_advanced
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     str(s.get("id") or ""),
@@ -578,6 +580,7 @@ def ingest_batch(payload: dict[str, Any]) -> dict[str, Any]:
                     max(int(s.get("pauseCount") or 0), 0),
                     _opt_float(s.get("skipPositionSeconds")),
                     1 if s.get("isHeartbeatMode") else 0,
+                    1 if s.get("isAutoAdvanced") else 0,
                 ),
             )
 
@@ -1814,11 +1817,13 @@ def _parse_iso_dt(ts: str | None) -> dt.datetime | None:
 
 
 def _build_reunion_telemetry() -> dict[str, Any]:
-    """Computes reunion engagement and 7-day organic replay rate across all stored sessions."""
+    """Computes reunion funnel metrics (qualified play rate, favorite rate, and
+    strictly cohort-aligned 7-day organic replay rate) across all stored sessions."""
     impressions = 0
     clicks = 0
     wrong_matches = 0
     snoozes = 0
+    reunion_favorited_ids: set[str] = set()
     first_rediscover: dict[str, dict[str, Any]] = {}
     organic_replays: dict[str, dict[str, Any]] = {}
 
@@ -1841,9 +1846,36 @@ def _build_reunion_telemetry() -> dict[str, Any]:
             elif name == "reunion_snooze":
                 snoozes = int(cnt)
 
+        feedback_rows = DB_CONN.execute(
+            """
+            SELECT properties_json
+            FROM ui_events
+            WHERE name = 'recommendation_feedback'
+            ORDER BY timestamp ASC
+            """
+        ).fetchall()
+        for (props_raw,) in feedback_rows:
+            try:
+                props = json.loads(props_raw or "{}")
+            except Exception:
+                continue
+            if not isinstance(props, dict):
+                continue
+            if str(props.get("source") or "") != "home_rediscover":
+                continue
+            sid = str(props.get("songID") or "").strip()
+            action = str(props.get("action") or "")
+            if not sid:
+                continue
+            if action == "favorite":
+                reunion_favorited_ids.add(sid)
+            elif action == "unfavorite":
+                reunion_favorited_ids.discard(sid)
+
         rows = DB_CONN.execute(
             """
-            SELECT song_id, title, artist, started_at, played_seconds, was_completed, source_context, is_heartbeat_mode
+            SELECT song_id, title, artist, started_at, played_seconds, was_completed,
+                   source_context, is_heartbeat_mode, is_auto_advanced
             FROM listening_sessions
             WHERE played_seconds >= 30 OR was_completed = 1
             ORDER BY started_at ASC
@@ -1851,7 +1883,7 @@ def _build_reunion_telemetry() -> dict[str, Any]:
         ).fetchall()
 
     now_utc = dt.datetime.now(dt.timezone.utc)
-    for song_id, title, artist, started_at, played_sec, was_completed, src, is_hb in rows:
+    for song_id, title, artist, started_at, played_sec, was_completed, src, is_hb, is_auto_adv in rows:
         sid = str(song_id or "").strip()
         if not sid:
             continue
@@ -1870,8 +1902,10 @@ def _build_reunion_telemetry() -> dict[str, Any]:
                 }
             continue
 
+        # Only manual user-initiated replays on a subsequent calendar day within 7 days count
+        # (excludes Heartbeat Mode AND automatic sequential album/playlist advances).
         if sid in first_rediscover and sid not in organic_replays:
-            if src_s in ORGANIC_REPLAY_SOURCES and not bool(is_hb):
+            if src_s in ORGANIC_REPLAY_SOURCES and not bool(is_hb) and not bool(is_auto_adv):
                 entry = first_rediscover[sid]
                 delta_sec = (ts - entry["firstAt"]).total_seconds()
                 if 0 < delta_sec <= 7 * 86400 and ts.date().isoformat() != entry["firstDay"]:
@@ -1885,13 +1919,25 @@ def _build_reunion_telemetry() -> dict[str, Any]:
                     }
 
     observed_7d = 0
-    replayed_in_observed = 0
+    observed_7d_replayed = 0
+    in_progress = 0
+    in_progress_replayed = 0
     for sid, entry in first_rediscover.items():
-        if (now_utc - entry["firstAt"]).total_seconds() >= 7 * 86400:
+        matured = (now_utc - entry["firstAt"]).total_seconds() >= 7 * 86400
+        did_replay = sid in organic_replays
+        if matured:
             observed_7d += 1
-            if sid in organic_replays:
-                replayed_in_observed += 1
+            if did_replay:
+                observed_7d_replayed += 1
+        else:
+            in_progress += 1
+            if did_replay:
+                in_progress_replayed += 1
+        if did_replay:
+            organic_replays[sid]["withinObservedCohort"] = matured
 
+    qualified_count = len(first_rediscover)
+    favorited_count = len(reunion_favorited_ids)
     replayed_list = sorted(
         organic_replays.values(),
         key=lambda x: x["organicReplayDate"],
@@ -1902,10 +1948,17 @@ def _build_reunion_telemetry() -> dict[str, Any]:
         "clicks": clicks,
         "wrongMatches": wrong_matches,
         "snoozes": snoozes,
-        "qualifiedTracks": len(first_rediscover),
+        "qualifiedTracks": qualified_count,
+        "qualifiedRate": round(min(qualified_count / clicks, 1.0), 3) if clicks > 0 else None,
+        "favoritedTracks": favorited_count,
+        "favoriteRate": round(min(favorited_count / qualified_count, 1.0), 3) if qualified_count > 0 else None,
         "observed7dTracks": observed_7d,
-        "organicReplayed7dTracks": len(organic_replays),
-        "organicReplayRate7d": round(replayed_in_observed / observed_7d, 3) if observed_7d > 0 else None,
+        "observed7dReplayedTracks": observed_7d_replayed,
+        "inProgressTracks": in_progress,
+        "inProgressReplayedTracks": in_progress_replayed,
+        # Strictly cohort-aligned numerator & denominator (only tracks observed >= 7 days)
+        "organicReplayed7dTracks": observed_7d_replayed,
+        "organicReplayRate7d": round(observed_7d_replayed / observed_7d, 3) if observed_7d > 0 else None,
         "replayedSongs": replayed_list[:12],
     }
 

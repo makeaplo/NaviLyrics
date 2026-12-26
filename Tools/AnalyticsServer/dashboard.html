@@ -2199,9 +2199,22 @@
       const dr = r.dateRange || {};
       const lp = r.libraryPreview;
       const tel = r.telemetry || {};
-      const replayRateText = tel.observed7dTracks > 0 && tel.organicReplayRate7d != null
-        ? `${(tel.organicReplayRate7d * 100).toFixed(1)}% (${tel.organicReplayed7dTracks}/${tel.observed7dTracks})`
-        : (tel.organicReplayed7dTracks > 0 ? `已主动找回 ${tel.organicReplayed7dTracks} 首（未满 7 天观察期）` : '样本积累中');
+      const obsN = tel.observed7dTracks ?? 0;
+      const obsHit = tel.observed7dReplayedTracks ?? tel.organicReplayed7dTracks ?? 0;
+      const progN = tel.inProgressTracks ?? 0;
+      const progHit = tel.inProgressReplayedTracks ?? 0;
+      const progNote = progN > 0
+        ? ` · 另有 ${progN} 首观察中${progHit > 0 ? `（${progHit} 首已复听）` : ''}`
+        : '';
+      const replayRateText = obsN > 0 && tel.organicReplayRate7d != null
+        ? `${(tel.organicReplayRate7d * 100).toFixed(1)}% (${obsHit}/${obsN})${progNote}`
+        : (progN > 0 ? `观察期未满（${progN} 首观察中${progHit > 0 ? `，${progHit} 首已复听` : ''}）` : '样本积累中');
+      const qualRateText = tel.qualifiedRate != null
+        ? `${(tel.qualifiedRate * 100).toFixed(1)}% (${tel.qualifiedTracks ?? 0}/${tel.clicks ?? 0})`
+        : `${tel.qualifiedTracks ?? 0} 首`;
+      const favRateText = tel.favoriteRate != null
+        ? `${(tel.favoriteRate * 100).toFixed(1)}% (${tel.favoritedTracks ?? 0}/${tel.qualifiedTracks ?? 0})`
+        : `${tel.favoritedTracks ?? 0} 首`;
       const todaySample = (lp && lp.todaySample) || [];
       const todayHtml = todaySample.length ? `
         <div class="shadow-metrics-strip" style="margin-top:8px; background:rgba(217,119,87,0.08); border-color:rgba(217,119,87,0.22);">
@@ -2213,7 +2226,7 @@
       ` : '';
       const replayedHtml = (tel.replayedSongs && tel.replayedSongs.length) ? `
         <div class="card-sub" style="margin-top:6px;">
-          7 天内自己找回来再听的旧歌：${tel.replayedSongs.map(s => `<strong>${esc(s.title)}</strong>（${esc(s.artist)} · ${esc(s.organicReplayDate)}）`).join('、')}
+          7 天内主动找回来再听的旧歌：${tel.replayedSongs.map(s => `<strong>${esc(s.title)}</strong>（${esc(s.artist)} · ${esc(s.organicReplayDate)}${s.withinObservedCohort === false ? ' · 观察中' : ''}）`).join('、')}
         </div>
       ` : '';
       body.innerHTML = `
@@ -2221,12 +2234,13 @@
           <span>覆盖时间：<strong>${esc(dr.min || '—')} 至 ${esc(dr.max || '—')}</strong></span>
           <span>音频日表行：<strong>${st.audioRows ?? 0}</strong>（已过滤视频 ${st.skippedNonAudio ?? 0}）</span>
           <span>符合跨日旧爱：<strong>${r.entryCount ?? 0} 首</strong></span>
-          ${lp ? `<span>匹配当前 NAS 未播：<strong>${lp.unplayedReady} 首</strong>（共命中 ${lp.matchedInLibrary} 首）</span>` : ''}
+          ${lp ? `<span>匹配当前 NAS 未播：<strong>${lp.unplayedReady} 首</strong>（高置信单 ID ${lp.highConfidenceReady ?? lp.unplayedReady} 首 · 补充分级 ${Math.max(0, (lp.unplayedReady ?? 0) - (lp.highConfidenceReady ?? lp.unplayedReady ?? 0))} 首）</span>` : ''}
         </div>
         <div class="shadow-metrics-strip" style="margin-top:8px;">
-          <span>行为试点策略：<strong>2+1 ACT-R 记忆衰减（7 天冷却）</strong></span>
-          <span>有效可见曝光 / 点播：<strong>${tel.impressions ?? 0} / ${tel.clicks ?? 0}</strong></span>
-          <span>重逢有效播放：<strong>${tel.qualifiedTracks ?? 0} 首</strong></span>
+          <span>行为试点策略：<strong>2+1 ACT-R（高置信优先 · 7 天冷却）</strong></span>
+          <span>逐行可见曝光 / 点播：<strong>${tel.impressions ?? 0} / ${tel.clicks ?? 0}</strong></span>
+          <span>重逢有效播放率：<strong>${esc(qualRateText)}</strong></span>
+          <span>重逢收藏率：<strong>${esc(favRateText)}</strong></span>
           <span>行为观察 · 7 天主动复听率：<strong>${esc(replayRateText)}</strong></span>
           <span>标记错配：<strong>${tel.wrongMatches ?? 0}</strong></span>
         </div>
@@ -2240,13 +2254,14 @@
       }
       tbl.innerHTML = `
         <table>
-          <thead><tr><th>#</th><th>歌曲 / 歌手</th><th>专辑</th><th class="num">ACT-R 记忆分</th><th class="num">跨日天数</th><th class="num">上次记录</th></tr></thead>
+          <thead><tr><th>#</th><th>歌曲 / 歌手</th><th>专辑</th><th>置信度</th><th class="num">ACT-R 记忆分</th><th class="num">跨日天数</th><th class="num">上次记录</th></tr></thead>
           <tbody>
             ${cands.map((c, idx) => `
               <tr>
                 <td class="mono">${idx + 1}</td>
                 <td><strong>${esc(c.title)}</strong> <span class="card-sub">— ${esc(c.artist)}</span></td>
                 <td class="card-sub">${esc(c.album || '—')}</td>
+                <td><span class="badge ${c.matchConfidence === 'multi_id' ? 'b-warn' : 'b-ok'}">${c.matchConfidence === 'multi_id' ? `多ID(${c.appleTrackIDCount || 2})` : '高置信'}</span></td>
                 <td class="num mono">${c.memoryScore != null ? Number(c.memoryScore).toFixed(3) : '—'}</td>
                 <td class="num"><span class="badge b-accent mono">${c.qualifyingDays} 天</span> <span class="card-sub mono">(${c.qualifyingPlays}次)</span></td>
                 <td class="num mono card-sub">${esc((c.lastQualifyingDate || '').slice(0, 7))}</td>

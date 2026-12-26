@@ -37,7 +37,7 @@ final class PlayerStore {
     @ObservationIgnored var onNowPlayingStarted: ((NowPlayingSong) -> Void)?
     @ObservationIgnored var onCurrentSongChanged: ((NowPlayingSong?) -> Void)?
     @ObservationIgnored var isFavoriteProvider: ((String) -> Bool)?
-    @ObservationIgnored var onToggleFavoriteRequested: ((NowPlayingSong) -> Void)?
+    @ObservationIgnored var onSetFavoriteRequested: ((NowPlayingSong, Bool) -> Void)?
     @ObservationIgnored var lockScreenLyricSubtitleProvider: ((NowPlayingSong, TimeInterval) -> String?)?
     @ObservationIgnored var shouldPauseOnTrackEnd: (() -> Bool)?
     @ObservationIgnored var isEndOfTrackSleepTimerActive: (() -> Bool)?
@@ -246,6 +246,7 @@ final class PlayerStore {
     private var hasTriggeredCrossfadeForCurrentTrack = false
     private var currentTrackSeekCount = 0
     private var currentTrackPauseCount = 0
+    private var currentTrackWasAutoAdvanced = false
     @ObservationIgnored private(set) var heartbeatReplenishTask: Task<Void, Never>?
     // A batch belongs to the queue, while an advance belongs to the track
     // that reached its end (which may be later than the prefetch seed).
@@ -732,7 +733,8 @@ final class PlayerStore {
         preparedPlayer: AVQueuePlayer? = nil,
         transitionID: String? = nil,
         skipInitialHeartbeatCheck: Bool = false,
-        preservingAutoRetryState: Bool = false
+        preservingAutoRetryState: Bool = false,
+        isAutoAdvance: Bool = false
     ) {
         playbackIntentRevision &+= 1
         pendingHeartbeatAdvance = nil
@@ -766,6 +768,7 @@ final class PlayerStore {
         hasTriggeredCrossfadeForCurrentTrack = false
         currentTrackSeekCount = 0
         currentTrackPauseCount = 0
+        currentTrackWasAutoAdvanced = isAutoAdvance
         isPlayingLocalALAC = false
         remoteController.prepareArtwork(
             for: song,
@@ -2121,7 +2124,8 @@ final class PlayerStore {
             outgoingPlayer: outgoing,
             fadeDuration: actualFade,
             preparedPlayer: incoming,
-            transitionID: transitionID
+            transitionID: transitionID,
+            isAutoAdvance: true
         )
     }
 
@@ -2452,7 +2456,8 @@ final class PlayerStore {
     private func adoptPreloadedItem(
         _ item: AVPlayerItem,
         at index: Int,
-        autoplay: Bool
+        autoplay: Bool,
+        isAutoAdvance: Bool = false
     ) {
         guard queue.indices.contains(index) else { return }
         playbackIntentRevision &+= 1
@@ -2470,6 +2475,7 @@ final class PlayerStore {
         currentSessionStartedAt = Date()
         hasEmittedSessionForCurrentTrack = false
         currentTrackUsedCrossfade = false
+        currentTrackWasAutoAdvanced = isAutoAdvance
         hasTriggeredCrossfadeForCurrentTrack = false
         currentTrackSeekCount = 0
         currentTrackPauseCount = 0
@@ -2858,13 +2864,13 @@ final class PlayerStore {
                 player.advanceToNextItem()
             }
             if player.currentItem === preloaded {
-                adoptPreloadedItem(preloaded, at: nextIndex, autoplay: true)
+                adoptPreloadedItem(preloaded, at: nextIndex, autoplay: true, isAutoAdvance: true)
                 return
             }
         }
         let standby = takePreparedPlayer(for: queue[nextIndex])
         self.queueIndex = nextIndex
-        loadCurrentSong(queue[nextIndex], autoplay: true, preparedPlayer: standby)
+        loadCurrentSong(queue[nextIndex], autoplay: true, preparedPlayer: standby, isAutoAdvance: true)
     }
 
     private func replayCurrentSong() {
@@ -2873,6 +2879,7 @@ final class PlayerStore {
             accumulatedPlaybackTime = 0
             hasQualifiedCurrentPlay = false
             hasCompletedCurrentPlay = false
+            currentTrackWasAutoAdvanced = true
             seek(to: 0)
             isPlaying = true
             isBuffering = false
@@ -2882,7 +2889,7 @@ final class PlayerStore {
         } else {
             // Reload a fresh AVPlayerItem at 0:00 instead of seeking an ended AVQueuePlayer item;
             // prevents infinite buffering on 1-song queues and FLAC stream seek-offset drift.
-            loadCurrentSong(currentSong, autoplay: true)
+            loadCurrentSong(currentSong, autoplay: true, isAutoAdvance: true)
         }
     }
 
@@ -2929,7 +2936,8 @@ final class PlayerStore {
             seekCount: currentTrackSeekCount,
             pauseCount: currentTrackPauseCount,
             skipPositionSeconds: wasSkipped ? progress : nil,
-            isHeartbeatMode: resolvedIsHeartbeat
+            isHeartbeatMode: resolvedIsHeartbeat,
+            isAutoAdvanced: currentTrackWasAutoAdvanced
         )
         onListeningSessionFinished?(record)
     }
@@ -3278,7 +3286,7 @@ final class PlayerStore {
             duration: duration,
             repeatMode: repeatMode,
             isShuffleEnabled: isShuffleEnabled,
-            canToggleFavorite: activeSong != nil && onToggleFavoriteRequested != nil,
+            canToggleFavorite: activeSong != nil && onSetFavoriteRequested != nil,
             isFavorite: activeSong.map { isFavoriteProvider?($0.id) ?? false } ?? false
         )
     }
@@ -3294,9 +3302,9 @@ final class PlayerStore {
                 seek: { [weak self] position in self?.seekFromRemote(to: position) },
                 setRepeatMode: { [weak self] mode in self?.setRepeatMode(mode) },
                 setShuffleEnabled: { [weak self] enabled in self?.setShuffleEnabled(enabled) },
-                toggleFavorite: { [weak self] in
+                setFavorite: { [weak self] shouldFavorite in
                     guard let self, let song = self.currentSong else { return }
-                    self.onToggleFavoriteRequested?(song)
+                    self.onSetFavoriteRequested?(song, shouldFavorite)
                 }
             )
         )

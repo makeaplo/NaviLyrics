@@ -184,10 +184,14 @@ final class LockScreenNowPlayingTests: XCTestCase {
             observedSongIDs.append(song?.id)
         }
         player.isFavoriteProvider = { $0 == "s1" }
-        player.onToggleFavoriteRequested = { _ in }
+        player.onSetFavoriteRequested = { _, _ in }
         player.lockScreenLyricSubtitleProvider = { song, elapsed in
             coordinator.subtitle(for: song.id, at: elapsed, enabled: true)
         }
+
+        // Verify explicit isNegative semantics on MPFeedbackCommandEvent
+        XCTAssertTrue(NowPlayingRemoteController.targetFavoriteState(forIsNegative: false))
+        XCTAssertFalse(NowPlayingRemoteController.targetFavoriteState(forIsNegative: true))
 
         let song = makeSong(id: "s1")
         player.load(song: song, autoplay: false)
@@ -204,5 +208,38 @@ final class LockScreenNowPlayingTests: XCTestCase {
         coordinator.applyExternalLyricsUpdate(songID: "s1", lines: lines)
         XCTAssertEqual(coordinator.subtitle(for: "s1", at: 1.5, enabled: true), "Thank u, next")
         XCTAssertNil(coordinator.subtitle(for: "s1", at: 1.5, enabled: false))
+
+        // Restoring server lyrics with empty result MUST clear lock-screen lyric residue immediately!
+        coordinator.applyExternalLyricsUpdate(songID: "s1", lines: [])
+        XCTAssertNil(coordinator.subtitle(for: "s1", at: 1.5, enabled: true))
+    }
+
+    @MainActor
+    func testFavoritesStoreSetFavoriteIsIdempotentAndDoesNotUnfavoriteOnDuplicateLike() async throws {
+        let client = SubsonicClient.demo()
+        let store = FavoritesStore()
+        store.activate(serverURL: client.accountIdentity)
+        await store.refresh(using: client)
+
+        let song = try XCTUnwrap(client.demoPreviewSongs().first)
+        var changeCalls = 0
+        store.onChange = { changeCalls += 1 }
+
+        // Explicitly set favorite = true
+        let first = await store.setFavorite(song: song, isFavorite: true, using: client)
+        XCTAssertEqual(first, true)
+        XCTAssertTrue(store.isFavorite(songID: song.id))
+
+        // Repeating explicit favorite = true (e.g. CarPlay/Siri duplicate command) MUST stay true!
+        let callsBefore = changeCalls
+        let second = await store.setFavorite(song: song, isFavorite: true, using: client)
+        XCTAssertEqual(second, true)
+        XCTAssertTrue(store.isFavorite(songID: song.id))
+        XCTAssertGreaterThan(changeCalls, callsBefore)
+
+        // Explicit favorite = false unfavorites cleanly
+        let third = await store.setFavorite(song: song, isFavorite: false, using: client)
+        XCTAssertEqual(third, false)
+        XCTAssertFalse(store.isFavorite(songID: song.id))
     }
 }

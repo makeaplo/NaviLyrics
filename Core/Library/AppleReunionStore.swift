@@ -20,6 +20,12 @@ nonisolated struct AppleReunionEntry: Codable, Sendable, Equatable, Hashable {
     let lastPlayedDate: String
     let appleTrackIDCount: Int?
 
+    /// True when Apple history contains only a single Track Identifier for this artist+title
+    /// (zero cross-edition merge ambiguity). Multi-ID entries remain available as supplements.
+    var isHighConfidenceMatch: Bool {
+        (appleTrackIDCount ?? 1) <= 1
+    }
+
     init(
         normArtist: String,
         normTitle: String,
@@ -335,7 +341,12 @@ nonisolated enum AppleReunionEngine {
             ($0.id, memoryScore(for: $0.entry, referenceDate: now, calendar: calendar))
         })
 
+        // Confidence-tiered ranking: prefer single-Apple-ID (high confidence) tracks first,
+        // keeping multi-Apple-ID tracks in the pool as supplements so zero gems are lost.
         let memoryRanked = fresh.sorted { lhs, rhs in
+            if lhs.entry.isHighConfidenceMatch != rhs.entry.isHighConfidenceMatch {
+                return lhs.entry.isHighConfidenceMatch
+            }
             let sL = scoresByID[lhs.id] ?? 0
             let sR = scoresByID[rhs.id] ?? 0
             if abs(sL - sR) > 1e-9 { return sL > sR }
@@ -349,6 +360,9 @@ nonisolated enum AppleReunionEngine {
         }
 
         let recentCooldownRanked = fresh.sorted { lhs, rhs in
+            if lhs.entry.isHighConfidenceMatch != rhs.entry.isHighConfidenceMatch {
+                return lhs.entry.isHighConfidenceMatch
+            }
             if lhs.entry.lastQualifyingDate != rhs.entry.lastQualifyingDate {
                 return lhs.entry.lastQualifyingDate > rhs.entry.lastQualifyingDate
             }

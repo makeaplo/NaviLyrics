@@ -29,8 +29,8 @@ struct HomeView: View {
     @State private var visibleImpressions = Set<String>()
     @State private var dailyReunionPicks: [AppleReunionPick] = []
     @State private var visibleReunionImpressions = Set<String>()
-    @State private var isReunionPageVisible = false
-    @State private var reunionDwellTask: Task<Void, Never>?
+    @State private var visibleReunionRowIDs = Set<String>()
+    @State private var reunionRowDwellTasks: [String: Task<Void, Never>] = [:]
     @State private var isLoadingRecommendations = false
     private var reunionStore: AppleReunionStore { AppleReunionStore.shared }
     @State private var recommendationErrorMessage: String?
@@ -101,16 +101,14 @@ struct HomeView: View {
                 }
                 .onChange(of: scenePhase) { _, phase in
                     if phase == .active {
-                        updateReunionDwellTracking()
+                        syncAllVisibleReunionRowDwells()
                     } else {
-                        reunionDwellTask?.cancel()
-                        reunionDwellTask = nil
+                        cancelAllReunionRowDwells()
                     }
                 }
                 .onDisappear {
-                    isReunionPageVisible = false
-                    reunionDwellTask?.cancel()
-                    reunionDwellTask = nil
+                    visibleReunionRowIDs.removeAll()
+                    cancelAllReunionRowDwells()
                 }
                 .task(id: favorites.activeServerURL) {
                     guard !favorites.activeServerURL.isEmpty else { return }
@@ -598,39 +596,67 @@ struct HomeView: View {
                 }
             }
         }
-        // Only count real impressions & 7-day exposure cooldown when >=50% of the
-        // Reunion page is actually scrolled into view in the foreground for >=1s.
-        .onScrollVisibilityChange(threshold: 0.5) { visible in
-            isReunionPageVisible = visible
-            updateReunionDwellTracking()
+    }
+
+    private func cancelAllReunionRowDwells() {
+        for task in reunionRowDwellTasks.values {
+            task.cancel()
+        }
+        reunionRowDwellTasks.removeAll()
+    }
+
+    private func syncAllVisibleReunionRowDwells() {
+        let activeIDs = Set(dailyReunionPicks.map(\.id))
+        visibleReunionRowIDs.formIntersection(activeIDs)
+        for id in Array(reunionRowDwellTasks.keys) where !visibleReunionRowIDs.contains(id) {
+            reunionRowDwellTasks[id]?.cancel()
+            reunionRowDwellTasks.removeValue(forKey: id)
+        }
+        for (index, pick) in dailyReunionPicks.enumerated() where visibleReunionRowIDs.contains(pick.id) {
+            scheduleReunionRowDwell(for: pick, index: index)
         }
     }
 
-    private func updateReunionDwellTracking() {
-        reunionDwellTask?.cancel()
-        reunionDwellTask = nil
-        guard isReunionPageVisible,
-              scenePhase == .active,
+    private func handleReunionRowVisibilityChange(
+        _ visible: Bool,
+        for pick: AppleReunionPick,
+        index: Int
+    ) {
+        if visible {
+            visibleReunionRowIDs.insert(pick.id)
+            scheduleReunionRowDwell(for: pick, index: index)
+        } else {
+            visibleReunionRowIDs.remove(pick.id)
+            reunionRowDwellTasks[pick.id]?.cancel()
+            reunionRowDwellTasks.removeValue(forKey: pick.id)
+        }
+    }
+
+    private func scheduleReunionRowDwell(
+        for pick: AppleReunionPick,
+        index: Int
+    ) {
+        guard scenePhase == .active,
               settings.appleReunionEnabled,
               !session.isDemoMode,
-              !dailyReunionPicks.isEmpty else {
+              visibleReunionRowIDs.contains(pick.id),
+              !visibleReunionImpressions.contains(pick.id),
+              reunionRowDwellTasks[pick.id] == nil else {
             return
         }
-        let snapshot = dailyReunionPicks
-        let snapshotIDs = snapshot.map(\.id)
-        reunionDwellTask = Task { @MainActor in
+        let targetID = pick.id
+        reunionRowDwellTasks[targetID] = Task { @MainActor in
+            defer { reunionRowDwellTasks.removeValue(forKey: targetID) }
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled,
-                  isReunionPageVisible,
                   scenePhase == .active,
-                  dailyReunionPicks.map(\.id) == snapshotIDs else {
+                  visibleReunionRowIDs.contains(targetID),
+                  dailyReunionPicks.contains(where: { $0.id == targetID }) else {
                 return
             }
-            for (index, pick) in snapshot.enumerated() {
-                reunionStore.recordExposure(songID: pick.id)
-                if visibleReunionImpressions.insert(pick.id).inserted {
-                    trackReunion("reunion_impression", pick: pick, index: index)
-                }
+            reunionStore.recordExposure(songID: targetID)
+            if visibleReunionImpressions.insert(targetID).inserted {
+                trackReunion("reunion_impression", pick: pick, index: index)
             }
         }
     }
@@ -714,6 +740,11 @@ struct HomeView: View {
                     .contentShape(.rect)
             }
             .accessibilityLabel("更多操作")
+        }
+        // Per-row visibility guard: only count exposure & 7-day cooldown for a specific track
+        // once that individual row stays >=50% visible in the foreground for >=1s.
+        .onScrollVisibilityChange(threshold: 0.5) { visible in
+            handleReunionRowVisibilityChange(visible, for: pick, index: index)
         }
         .contextMenu {
             reunionMenuItems(pick, index: index, client: client)
@@ -1131,9 +1162,10 @@ struct HomeView: View {
         )
         if resolved.map(\.id) != dailyReunionPicks.map(\.id) {
             visibleReunionImpressions = []
+            cancelAllReunionRowDwells()
         }
         dailyReunionPicks = resolved
-        updateReunionDwellTracking()
+        syncAllVisibleReunionRowDwells()
     }
 
     private func trackRecommendation(_ event: String, songID: String, index: Int) {

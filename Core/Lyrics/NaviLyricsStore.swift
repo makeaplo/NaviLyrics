@@ -772,6 +772,7 @@ final class NaviLyricsStore {
             exportableLRC = nil
             loadedFromLocalCache = false
             errorMessage = message
+            Self.onLyricsLoaded?(songID, [])
             PlaybackDiagnosticsLog.shared.record(
                 category: "Lyrics",
                 event: "empty",

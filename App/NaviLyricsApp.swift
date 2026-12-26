@@ -105,24 +105,32 @@ struct NaviLyricsApp: App {
         player.isFavoriteProvider = { [weak favorites] songID in
             favorites?.isFavorite(songID: songID) ?? false
         }
-        player.onToggleFavoriteRequested = { [weak player, weak session, weak favorites] song in
+        player.onSetFavoriteRequested = { [weak player, weak session, weak favorites] song, shouldFavorite in
             guard let session,
                   session.status == .connected,
                   let client = session.client,
-                  let favorites else { return }
+                  let favorites else {
+                player?.syncFavoriteRemoteState()
+                return
+            }
+            let wasFavorite = favorites.isFavorite(songID: song.id)
             Task { @MainActor in
-                if let liked = await favorites.toggle(nowPlayingSong: song, using: client) {
-                    player?.syncFavoriteRemoteState()
-                    if !session.isDemoMode, let player {
-                        AnalyticsEventStore.shared.trackUI(
-                            "recommendation_feedback",
-                            screen: "lock_screen",
-                            properties: player.recommendationFeedbackProperties(
-                                songID: song.id,
-                                action: liked ? "favorite" : "unfavorite"
-                            )
+                let result = await favorites.setFavorite(
+                    nowPlayingSong: song,
+                    isFavorite: shouldFavorite,
+                    using: client
+                )
+                // Always sync remote state back (reverts lock-screen button if network failed).
+                player?.syncFavoriteRemoteState()
+                if let liked = result, liked != wasFavorite, !session.isDemoMode, let player {
+                    AnalyticsEventStore.shared.trackUI(
+                        "recommendation_feedback",
+                        screen: "lock_screen",
+                        properties: player.recommendationFeedbackProperties(
+                            songID: song.id,
+                            action: liked ? "favorite" : "unfavorite"
                         )
-                    }
+                    )
                 }
             }
         }

@@ -494,6 +494,7 @@ class AppleReunionStore:
                     continue
                 matched_unplayed += 1
                 mscore = _memory_score(e)
+                id_count = int(e.get("appleTrackIDCount") or 1)
                 matched_rows.append(
                     {
                         "songID": track["id"],
@@ -506,12 +507,15 @@ class AppleReunionStore:
                         "qualifyingPlays": e["qualifyingPlays"],
                         "lastQualifyingDate": e["lastQualifyingDate"],
                         "memoryScore": round(mscore, 4),
-                        "appleTrackIDCount": e.get("appleTrackIDCount", 1),
+                        "appleTrackIDCount": id_count,
+                        "matchConfidence": "high" if id_count <= 1 else "multi_id",
                     }
                 )
 
+        high_conf_ready = sum(1 for c in matched_rows if c["matchConfidence"] == "high")
         matched_rows.sort(
             key=lambda c: (
+                0 if c["matchConfidence"] == "high" else 1,
                 -c["memoryScore"],
                 -int(str(c["lastQualifyingDate"]).replace("-", "") or "0"),
                 c["normArtist"],
@@ -519,7 +523,8 @@ class AppleReunionStore:
             )
         )
 
-        # Build the exact 2+1 daily preview: 2 ACT-R memory-decay slots + 1 most-recently cooled-down slot
+        # Build the exact confidence-tiered 2+1 daily preview:
+        # High-confidence single-ID tracks prioritized first, multi-ID kept as supplements.
         today_sample: list[dict[str, Any]] = []
         used_artists: set[str] = set()
         used_ids: set[str] = set()
@@ -537,6 +542,7 @@ class AppleReunionStore:
         recent_sorted = sorted(
             matched_rows,
             key=lambda c: (
+                0 if c["matchConfidence"] == "high" else 1,
                 -int(str(c["lastQualifyingDate"]).replace("-", "") or "0"),
                 -c["memoryScore"],
                 c["normArtist"],
@@ -573,6 +579,7 @@ class AppleReunionStore:
             "libraryPreview": {
                 "matchedInLibrary": matched_total,
                 "unplayedReady": matched_unplayed,
+                "highConfidenceReady": high_conf_ready,
                 "todaySample": today_sample,
                 "topCandidates": matched_preview,
             }

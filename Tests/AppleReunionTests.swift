@@ -46,7 +46,8 @@ final class AppleReunionTests: XCTestCase {
         title: String,
         qualifyingDays: Int = 6,
         qualifyingDates: [String]? = nil,
-        lastQualifyingDate: String = "2024-06-15"
+        lastQualifyingDate: String = "2024-06-15",
+        appleTrackIDCount: Int = 1
     ) -> AppleReunionEntry {
         AppleReunionEntry(
             normArtist: AppleReunionEngine.normalizeText(artist),
@@ -60,7 +61,7 @@ final class AppleReunionTests: XCTestCase {
             totalPlays: qualifyingDays * 2,
             lastQualifyingDate: lastQualifyingDate,
             lastPlayedDate: lastQualifyingDate,
-            appleTrackIDCount: 1
+            appleTrackIDCount: appleTrackIDCount
         )
     }
 
@@ -484,5 +485,35 @@ final class AppleReunionTests: XCTestCase {
         let restored = try XCTUnwrap(persistence.loadRestoredState(for: "https://demo.local|user", using: client))
         XCTAssertEqual(restored.entryAttributionByID[idA], attrMap[idA])
         XCTAssertEqual(restored.entryAttributionByID[idB], attrMap[idB])
+    }
+
+    // MARK: - 7. Confidence Tiering (High-Confidence Single-ID First, Multi-ID Supplement)
+
+    func testConfidenceTieringPrefersSingleAppleIDBeforeMultiIDSupplements() {
+        let day = isoDate("2026-12-26")
+        let candidates = [
+            AppleReunionPick(
+                song: makeSong(id: "multi-huge", artist: "Taylor Swift", title: "Bejeweled"),
+                entry: makeEntry(artist: "Taylor Swift", title: "Bejeweled", qualifyingDays: 40, lastQualifyingDate: "2026-09-01", appleTrackIDCount: 3)
+            ),
+            AppleReunionPick(
+                song: makeSong(id: "single-1", artist: "Stalking Gia", title: "Second Nature"),
+                entry: makeEntry(artist: "Stalking Gia", title: "Second Nature", qualifyingDays: 20, lastQualifyingDate: "2026-04-11", appleTrackIDCount: 1)
+            ),
+            AppleReunionPick(
+                song: makeSong(id: "single-2", artist: "蔡健雅", title: "十万毫升泪水"),
+                entry: makeEntry(artist: "蔡健雅", title: "十万毫升泪水", qualifyingDays: 10, lastQualifyingDate: "2026-08-24", appleTrackIDCount: 1)
+            ),
+        ]
+
+        // Slots 1 & 2 prefer single-ID tracks ("single-1", "single-2"), and multi-ID ("multi-huge") supplements Slot 3!
+        let picks = AppleReunionEngine.selectDailyPicks(
+            candidates: candidates,
+            lockedSongIDsForToday: [],
+            exposedDatesBySongID: [:],
+            limit: 3,
+            now: day
+        )
+        XCTAssertEqual(picks.map(\.id), ["single-1", "single-2", "multi-huge"])
     }
 }

@@ -133,6 +133,20 @@ final class FavoritesStore {
         nowPlayingSong song: NowPlayingSong,
         using client: SubsonicClient
     ) async -> Bool? {
+        let shouldFavorite = !isFavorite(songID: song.id)
+        return await setFavorite(
+            nowPlayingSong: song,
+            isFavorite: shouldFavorite,
+            using: client
+        )
+    }
+
+    @discardableResult
+    func setFavorite(
+        nowPlayingSong song: NowPlayingSong,
+        isFavorite shouldFavorite: Bool,
+        using client: SubsonicClient
+    ) async -> Bool? {
         let subsonicSong = SubsonicSong(
             id: song.id,
             title: song.title,
@@ -150,12 +164,25 @@ final class FavoritesStore {
             bitDepth: song.bitDepth,
             channelCount: song.channelCount
         )
-        return await toggle(song: subsonicSong, using: client)
+        return await setFavorite(song: subsonicSong, isFavorite: shouldFavorite, using: client)
     }
 
     @discardableResult
     func toggle(
         song: SubsonicSong,
+        using client: SubsonicClient
+    ) async -> Bool? {
+        let currentlyFavorite = isFavorite(
+            songID: song.id,
+            fallback: song.isStarred
+        )
+        return await setFavorite(song: song, isFavorite: !currentlyFavorite, using: client)
+    }
+
+    @discardableResult
+    func setFavorite(
+        song: SubsonicSong,
+        isFavorite shouldFavorite: Bool,
         using client: SubsonicClient
     ) async -> Bool? {
         guard activeServerURL == client.accountIdentity,
@@ -171,7 +198,12 @@ final class FavoritesStore {
             songID: song.id,
             fallback: song.isStarred
         )
-        let shouldFavorite = !currentlyFavorite
+        // Idempotent guard: an explicit remote command (e.g. Lock Screen / CarPlay / Siri
+        // requesting "favorite" when already favorited) must never accidentally unfavorite.
+        if currentlyFavorite == shouldFavorite {
+            onChange?()
+            return shouldFavorite
+        }
 
         do {
             try await client.setFavorite(
@@ -196,10 +228,12 @@ final class FavoritesStore {
             return shouldFavorite
         } catch {
             if error.isRequestCancellation {
+                onChange?()
                 return nil
             }
             guard revision == requestRevision else { return nil }
             errorMessage = "收藏操作失败：\(error.localizedDescription)"
+            onChange?()
             return nil
         }
     }
