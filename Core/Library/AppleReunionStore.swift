@@ -117,7 +117,9 @@ nonisolated struct AppleReunionPick: Identifiable, Sendable, Equatable {
 /// Pure, side-effect-free matching and daily selection engine for "久违重逢".
 nonisolated enum AppleReunionEngine {
     static let strategyVersion = "apple-reunion-actr-2plus1-v1"
-    static let exposureCooldownDays: Int = 14
+    /// 7-day exposure cooldown aligned with the PRD pilot spec so seen tracks rotate
+    /// briskly across the week without prematurely exhausting medium-sized catalogs.
+    static let exposureCooldownDays: Int = 7
 
     /// Normalizes text consistently with `Tools/AnalyticsServer/apple_history.py`:
     /// NFKC + smart quotes + Traditional-to-Simplified + whitespace collapse + lowercase.
@@ -275,12 +277,14 @@ nonisolated enum AppleReunionEngine {
     /// - Slots 1 & 2: highest ACT-R memory-decay score (distinct primary artists)
     /// - Slot 3: most recently played track that cleared the 90-day cooldown (another artist,
     ///   surfacing mid-frequency favorites buried below all-time play-count charts)
-    /// Preserves today's locked picks while enforcing a 14-day exposure cooldown across days.
+    /// Preserves today's locked picks while enforcing a 7-day exposure cooldown across days
+    /// and excluding any track already playing in the player from freshly entering the shelf.
     static func selectDailyPicks(
         candidates: [AppleReunionPick],
         lockedSongIDsForToday: [String],
         lockedSlotKindsBySongID: [String: AppleReunionPick.SlotKind] = [:],
         exposedDatesBySongID: [String: Date],
+        currentlyPlayingSongID: String? = nil,
         limit: Int = 3,
         now: Date = Date(),
         calendar: Calendar = .current
@@ -303,7 +307,8 @@ nonisolated enum AppleReunionEngine {
             return true
         }
 
-        // 1. Preserve still-eligible locked picks for today so the shelf never jumps mid-day.
+        // 1. Preserve still-eligible locked picks for today so the shelf never jumps mid-day
+        // (including if the user just tapped one of today's picks to play it).
         for (idx, id) in lockedSongIDsForToday.enumerated() {
             if let pick = byID[id] {
                 let kind = lockedSlotKindsBySongID[id]
@@ -313,9 +318,12 @@ nonisolated enum AppleReunionEngine {
         }
         guard chosen.count < limit else { return chosen }
 
-        // 2. Gather fresh candidates not exposed in the last 14 days.
+        // 2. Gather fresh candidates not currently playing and not exposed in the last 7 days.
         let fresh = candidates.filter { pick in
             guard !chosenIDs.contains(pick.id) else { return false }
+            if let currentlyPlayingSongID, pick.id == currentlyPlayingSongID {
+                return false
+            }
             if let lastExposed = exposedDatesBySongID[pick.id], lastExposed > cooldownCutoff {
                 return false
             }
@@ -504,6 +512,7 @@ final class AppleReunionStore {
         localPlayedSongIDs: Set<String>,
         historyItems: [ListeningHistoryItem],
         excludedSongIDs: Set<String>,
+        currentlyPlayingSongID: String? = nil,
         limit: Int = 3,
         now: Date = Date()
     ) -> [AppleReunionPick] {
@@ -535,6 +544,7 @@ final class AppleReunionStore {
             lockedSongIDsForToday: lockedForToday,
             lockedSlotKindsBySongID: lockedKinds,
             exposedDatesBySongID: exposedDatesBySongID,
+            currentlyPlayingSongID: currentlyPlayingSongID,
             limit: limit,
             now: now
         )

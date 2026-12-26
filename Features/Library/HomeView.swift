@@ -17,6 +17,7 @@ struct HomeView: View {
     @Environment(\.playerPresentation) private var playerPresentation
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.bottomBarClearance) private var bottomBarClearance
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var showRecap = false
     @State private var showAIMoodPlaylist = false
@@ -28,6 +29,8 @@ struct HomeView: View {
     @State private var visibleImpressions = Set<String>()
     @State private var dailyReunionPicks: [AppleReunionPick] = []
     @State private var visibleReunionImpressions = Set<String>()
+    @State private var isReunionPageVisible = false
+    @State private var reunionDwellTask: Task<Void, Never>?
     @State private var isLoadingRecommendations = false
     private var reunionStore: AppleReunionStore { AppleReunionStore.shared }
     @State private var recommendationErrorMessage: String?
@@ -95,6 +98,19 @@ struct HomeView: View {
                 }
                 .task(id: reunionRefreshKey) {
                     await refreshDailyReunionPicks(using: client)
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active {
+                        updateReunionDwellTracking()
+                    } else {
+                        reunionDwellTask?.cancel()
+                        reunionDwellTask = nil
+                    }
+                }
+                .onDisappear {
+                    isReunionPageVisible = false
+                    reunionDwellTask?.cancel()
+                    reunionDwellTask = nil
                 }
                 .task(id: favorites.activeServerURL) {
                     guard !favorites.activeServerURL.isEmpty else { return }
@@ -326,17 +342,8 @@ struct HomeView: View {
                 } else if !reunionPicks.isEmpty {
                     let pageOne = Array(displayedPicks.prefix(3))
                     if pageOne.isEmpty {
-                        VStack(alignment: .leading, spacing: 0) {
-                            reunionPageEyebrow
-                                .padding(.bottom, 4)
-                            ForEach(Array(reunionPicks.enumerated()), id: \.element.id) { rowIndex, pick in
-                                reunionRow(pick, index: rowIndex, client: client)
-                                if rowIndex < reunionPicks.count - 1 {
-                                    rowDivider(leadingInset: 62)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 20)
+                        reunionPageContent(reunionPicks, client: client)
+                            .padding(.horizontal, 20)
                     } else {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(alignment: .top, spacing: 14) {
@@ -354,17 +361,8 @@ struct HomeView: View {
                                 }
                                 .frame(width: forYouPageWidth, alignment: .leading)
 
-                                VStack(alignment: .leading, spacing: 0) {
-                                    reunionPageEyebrow
-                                        .padding(.bottom, 4)
-                                    ForEach(Array(reunionPicks.enumerated()), id: \.element.id) { rowIndex, pick in
-                                        reunionRow(pick, index: rowIndex, client: client)
-                                        if rowIndex < reunionPicks.count - 1 {
-                                            rowDivider(leadingInset: 62)
-                                        }
-                                    }
-                                }
-                                .frame(width: forYouPageWidth, alignment: .leading)
+                                reunionPageContent(reunionPicks, client: client)
+                                    .frame(width: forYouPageWidth, alignment: .leading)
                             }
                             .padding(.horizontal, 20)
                             .scrollTargetLayout()
@@ -586,6 +584,57 @@ struct HomeView: View {
         }
     }
 
+    private func reunionPageContent(
+        _ picks: [AppleReunionPick],
+        client: SubsonicClient
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            reunionPageEyebrow
+                .padding(.bottom, 4)
+            ForEach(Array(picks.enumerated()), id: \.element.id) { rowIndex, pick in
+                reunionRow(pick, index: rowIndex, client: client)
+                if rowIndex < picks.count - 1 {
+                    rowDivider(leadingInset: 62)
+                }
+            }
+        }
+        // Only count real impressions & 7-day exposure cooldown when >=50% of the
+        // Reunion page is actually scrolled into view in the foreground for >=1s.
+        .onScrollVisibilityChange(threshold: 0.5) { visible in
+            isReunionPageVisible = visible
+            updateReunionDwellTracking()
+        }
+    }
+
+    private func updateReunionDwellTracking() {
+        reunionDwellTask?.cancel()
+        reunionDwellTask = nil
+        guard isReunionPageVisible,
+              scenePhase == .active,
+              settings.appleReunionEnabled,
+              !session.isDemoMode,
+              !dailyReunionPicks.isEmpty else {
+            return
+        }
+        let snapshot = dailyReunionPicks
+        let snapshotIDs = snapshot.map(\.id)
+        reunionDwellTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled,
+                  isReunionPageVisible,
+                  scenePhase == .active,
+                  dailyReunionPicks.map(\.id) == snapshotIDs else {
+                return
+            }
+            for (index, pick) in snapshot.enumerated() {
+                reunionStore.recordExposure(songID: pick.id)
+                if visibleReunionImpressions.insert(pick.id).inserted {
+                    trackReunion("reunion_impression", pick: pick, index: index)
+                }
+            }
+        }
+    }
+
     private var reunionPageEyebrow: some View {
         HStack(spacing: 5) {
             Image(systemName: "clock.arrow.trianglehead.counterclockwise.rotate.90")
@@ -665,12 +714,6 @@ struct HomeView: View {
                     .contentShape(.rect)
             }
             .accessibilityLabel("更多操作")
-        }
-        .onAppear {
-            reunionStore.recordExposure(songID: pick.id)
-            if visibleReunionImpressions.insert(pick.id).inserted {
-                trackReunion("reunion_impression", pick: pick, index: index)
-            }
         }
         .contextMenu {
             reunionMenuItems(pick, index: index, client: client)
@@ -1051,6 +1094,7 @@ struct HomeView: View {
             "\(catalog.availableSongs(for: account).count)",
             "\(history.items.count)",
             "\(AnalyticsEventStore.shared.archivedListeningSessions.count)",
+            player.currentSong?.id ?? "",
             muted,
         ].joined(separator: "|")
     }
@@ -1082,12 +1126,14 @@ struct HomeView: View {
             localPlayedSongIDs: localPlayed,
             historyItems: history.items,
             excludedSongIDs: behavior.mutedIDs(),
+            currentlyPlayingSongID: player.currentSong?.id,
             limit: 3
         )
         if resolved.map(\.id) != dailyReunionPicks.map(\.id) {
             visibleReunionImpressions = []
         }
         dailyReunionPicks = resolved
+        updateReunionDwellTracking()
     }
 
     private func trackRecommendation(_ event: String, songID: String, index: Int) {

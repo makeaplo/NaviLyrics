@@ -263,7 +263,7 @@ final class AppleReunionTests: XCTestCase {
         XCTAssertEqual(picksAfterWrongMatch.map(\.id), ["j1", "dt", "syz"])
         store.recordExposure(songID: "syz", at: day1)
 
-        // Next day: tracks exposed yesterday enter 14-day cooldown -> completely fresh 2+1 batch!
+        // Next day: tracks exposed yesterday enter 7-day cooldown -> completely fresh 2+1 batch!
         let day2 = day1.addingTimeInterval(86_400)
         let picksDay2 = store.resolveDailyPicks(
             catalogSongs: catalog,
@@ -275,6 +275,34 @@ final class AppleReunionTests: XCTestCase {
         )
         XCTAssertEqual(picksDay2.map(\.id), ["j2", "eason", "faye"])
         XCTAssertEqual(picksDay2.map(\.slotKind), [.memoryDecay, .memoryDecay, .recentlyCooledDown])
+
+        // Day 8 (after 7-day cooldown expires): day-1 tracks become eligible again,
+        // while a currently playing track ("j1") is excluded from fresh selection!
+        let day8 = day1.addingTimeInterval(8 * 86_400)
+        let picksDay8WhilePlayingJ1 = store.resolveDailyPicks(
+            catalogSongs: catalog,
+            localPlayedSongIDs: [],
+            historyItems: [],
+            excludedSongIDs: [],
+            currentlyPlayingSongID: "j1",
+            limit: 3,
+            now: day8
+        )
+        XCTAssertFalse(picksDay8WhilePlayingJ1.map(\.id).contains("j1"))
+        XCTAssertEqual(picksDay8WhilePlayingJ1.count, 3)
+
+        // Once today's shelf is locked, tapping one of its tracks to play keeps it locked (no jump under finger)
+        let tappedLockedID = try XCTUnwrap(picksDay8WhilePlayingJ1.first?.id)
+        let picksDay8AfterTap = store.resolveDailyPicks(
+            catalogSongs: catalog,
+            localPlayedSongIDs: [],
+            historyItems: [],
+            excludedSongIDs: [],
+            currentlyPlayingSongID: tappedLockedID,
+            limit: 3,
+            now: day8
+        )
+        XCTAssertEqual(picksDay8AfterTap.map(\.id), picksDay8WhilePlayingJ1.map(\.id))
 
         // Persistence across restart & one-tap clear
         let reloaded = AppleReunionStore(rootDirectory: tempDir, transport: transport, defaults: defaults)

@@ -2224,10 +2224,10 @@
           ${lp ? `<span>匹配当前 NAS 未播：<strong>${lp.unplayedReady} 首</strong>（共命中 ${lp.matchedInLibrary} 首）</span>` : ''}
         </div>
         <div class="shadow-metrics-strip" style="margin-top:8px;">
-          <span>策略：<strong>2+1 ACT-R 记忆衰减</strong></span>
-          <span>首页曝光 / 点播：<strong>${tel.impressions ?? 0} / ${tel.clicks ?? 0}</strong></span>
+          <span>行为试点策略：<strong>2+1 ACT-R 记忆衰减（7 天冷却）</strong></span>
+          <span>有效可见曝光 / 点播：<strong>${tel.impressions ?? 0} / ${tel.clicks ?? 0}</strong></span>
           <span>重逢有效播放：<strong>${tel.qualifiedTracks ?? 0} 首</strong></span>
-          <span>7 天主动复听率：<strong>${esc(replayRateText)}</strong></span>
+          <span>行为观察 · 7 天主动复听率：<strong>${esc(replayRateText)}</strong></span>
           <span>标记错配：<strong>${tel.wrongMatches ?? 0}</strong></span>
         </div>
         ${todayHtml}
