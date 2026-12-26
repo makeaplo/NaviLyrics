@@ -10,6 +10,7 @@ final class FavoritesStore {
     private(set) var hasLoaded = false
     private(set) var errorMessage: String?
     private(set) var updatingSongIDs: Set<String> = []
+    @ObservationIgnored var onChange: (() -> Void)?
 
     private var revision = UUID()
     private var refreshTask: Task<Void, Never>?
@@ -37,6 +38,7 @@ final class FavoritesStore {
         mutations = [:]
         favoriteIDs = []
         mutationVersion = 0
+        onChange?()
     }
 
     func deactivate() {
@@ -52,6 +54,7 @@ final class FavoritesStore {
         mutations = [:]
         favoriteIDs = []
         mutationVersion = 0
+        onChange?()
     }
 
     func refresh(using client: SubsonicClient) async {
@@ -98,6 +101,7 @@ final class FavoritesStore {
                 self.favoriteIDs = Set(snapshot.map(\.id))
                 self.mutations = newerMutations
                 self.hasLoaded = true
+                self.onChange?()
             } catch {
                 if error.isRequestCancellation {
                     return
@@ -123,6 +127,31 @@ final class FavoritesStore {
     }
 
     func dismissError() { errorMessage = nil }
+
+    @discardableResult
+    func toggle(
+        nowPlayingSong song: NowPlayingSong,
+        using client: SubsonicClient
+    ) async -> Bool? {
+        let subsonicSong = SubsonicSong(
+            id: song.id,
+            title: song.title,
+            artist: song.artist,
+            album: song.album,
+            duration: song.duration,
+            suffix: song.suffix,
+            bitRate: song.bitRate,
+            coverArt: song.artworkIdentifier,
+            isStarred: isFavorite(songID: song.id),
+            bpm: song.bpm,
+            genre: song.genre,
+            year: song.year,
+            samplingRate: song.samplingRate,
+            bitDepth: song.bitDepth,
+            channelCount: song.channelCount
+        )
+        return await toggle(song: subsonicSong, using: client)
+    }
 
     @discardableResult
     func toggle(
@@ -163,6 +192,7 @@ final class FavoritesStore {
                 favoriteIDs.remove(song.id)
             }
             errorMessage = nil
+            onChange?()
             return shouldFavorite
         } catch {
             if error.isRequestCancellation {

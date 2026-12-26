@@ -9,6 +9,7 @@ final class NaviLyricsStore {
     nonisolated static let maximumLyricLineCount = 2_000
     nonisolated static let maximumSyllableCountPerLine = 1_000
     nonisolated static let maximumRawLyricCharacterCount = 2_000_000
+    static var onLyricsLoaded: ((_ songID: String, _ lines: [LyricLine]) -> Void)?
 
     private struct CacheKey: Hashable {
         let connectionID: UUID
@@ -750,6 +751,7 @@ final class NaviLyricsStore {
             exportableLRC = lrc
             loadedFromLocalCache = fromLocalCache
             errorMessage = nil
+            Self.onLyricsLoaded?(songID, loadedLyrics)
             PlaybackDiagnosticsLog.shared.record(
                 category: "Lyrics",
                 event: "loaded",

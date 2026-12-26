@@ -361,6 +361,14 @@ final class AppSettings {
             defaults.set(coverVinylSpinEnabled, forKey: "player.coverVinylSpinEnabled")
         }
     }
+    var lockScreenLyricsEnabled: Bool = true {
+        didSet {
+            guard !isLoadingPlaybackPreferences else { return }
+            defaults.set(lockScreenLyricsEnabled, forKey: "player.lockScreenLyricsEnabled")
+            onLockScreenLyricsChanged?()
+        }
+    }
+    @ObservationIgnored var onLockScreenLyricsChanged: (() -> Void)?
 
     var aiAutoTranslateLyrics: Bool = true {
         didSet {
@@ -724,6 +732,7 @@ final class AppSettings {
         }
         loadBoolean("player.lastUsedCoverFocus", into: &playerLastUsedCoverFocus)
         loadBoolean("player.coverVinylSpinEnabled", into: &coverVinylSpinEnabled)
+        loadBoolean("player.lockScreenLyricsEnabled", into: &lockScreenLyricsEnabled)
     }
 
     private func loadAIPreferences() {

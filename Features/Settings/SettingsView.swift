@@ -591,10 +591,12 @@ private struct AppearanceAndPlayerSettingsView: View {
                 }
 
                 Toggle("封面聚焦黑胶转盘动效", isOn: $settings.coverVinylSpinEnabled)
+
+                Toggle("锁屏与车载显示当前歌词", isOn: $settings.lockScreenLyricsEnabled)
             } header: {
                 Text("播放器体验")
             } footer: {
-                Text("选择「始终封面聚焦」时不会在 15 秒后自动切回歌词；关闭黑胶转盘动效可获得更克制、省电的静态唱片套呈现。")
+                Text("选择「始终封面聚焦」时不会在 15 秒后自动切回歌词；开启锁屏与车载歌词后，有同步歌词时锁屏副标题会实时显示当前这一句，间奏或无歌词时自动恢复显示歌手名。")
             }
         }
         .navigationTitle("外观与播放器")

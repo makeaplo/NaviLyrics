@@ -92,11 +92,77 @@ struct NaviLyricsApp: App {
                 )
             }
         }
+        let lockScreenLyrics = LockScreenLyricsCoordinator.shared
+        lockScreenLyrics.onLyricsReady = { [weak player] in
+            player?.refreshNowPlayingInfo()
+        }
+        NaviLyricsStore.onLyricsLoaded = { songID, lines in
+            lockScreenLyrics.applyExternalLyricsUpdate(songID: songID, lines: lines)
+        }
+        favorites.onChange = { [weak player] in
+            player?.syncFavoriteRemoteState()
+        }
+        player.isFavoriteProvider = { [weak favorites] songID in
+            favorites?.isFavorite(songID: songID) ?? false
+        }
+        player.onToggleFavoriteRequested = { [weak player, weak session, weak favorites] song in
+            guard let session,
+                  session.status == .connected,
+                  let client = session.client,
+                  let favorites else { return }
+            Task { @MainActor in
+                if let liked = await favorites.toggle(nowPlayingSong: song, using: client) {
+                    player?.syncFavoriteRemoteState()
+                    if !session.isDemoMode, let player {
+                        AnalyticsEventStore.shared.trackUI(
+                            "recommendation_feedback",
+                            screen: "lock_screen",
+                            properties: player.recommendationFeedbackProperties(
+                                songID: song.id,
+                                action: liked ? "favorite" : "unfavorite"
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        player.lockScreenLyricSubtitleProvider = { [weak settings] song, elapsed in
+            lockScreenLyrics.subtitle(
+                for: song.id,
+                at: elapsed,
+                enabled: settings?.lockScreenLyricsEnabled ?? false,
+                advanceTime: settings?.effectiveLyricsAdvanceTime ?? 0
+            )
+        }
+        player.onCurrentSongChanged = { [weak session, weak settings, weak player] song in
+            player?.syncFavoriteRemoteState()
+            lockScreenLyrics.updateTrack(
+                song,
+                client: session?.client,
+                enabled: settings?.lockScreenLyricsEnabled ?? false,
+                allowsExternalFallback: settings?.onlineLyricsFallbackEnabled ?? true
+            )
+        }
+        settings.onLockScreenLyricsChanged = { [weak session, weak settings, weak player] in
+            lockScreenLyrics.updateTrack(
+                player?.currentSong,
+                client: session?.client,
+                enabled: settings?.lockScreenLyricsEnabled ?? false,
+                allowsExternalFallback: settings?.onlineLyricsFallbackEnabled ?? true
+            )
+            player?.refreshNowPlayingInfo()
+        }
         player.onNowPlayingStarted = { [weak session, weak settings, weak scrobbleSync] song in
             guard let session,
                   session.status == .connected,
                   let client = session.client,
                   let settings else { return }
+            lockScreenLyrics.updateTrack(
+                song,
+                client: client,
+                enabled: settings.lockScreenLyricsEnabled,
+                allowsExternalFallback: settings.onlineLyricsFallbackEnabled
+            )
             scrobbleSync?.reportNowPlaying(
                 songID: song.id,
                 using: client,

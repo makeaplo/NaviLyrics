@@ -168,6 +168,7 @@ struct RootView: View {
                 ArtworkImageRepository.shared.removeAll()
                 ArtworkPaletteCache.shared.removeAll()
                 NaviLyricsStore.clearSharedCache()
+                LockScreenLyricsCoordinator.shared.reset()
                 history.deactivate()
                 behavior.deactivate()
                 favorites.deactivate()

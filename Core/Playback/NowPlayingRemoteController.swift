@@ -15,6 +15,7 @@ final class NowPlayingRemoteController {
         let seek: @MainActor (TimeInterval) -> Void
         let setRepeatMode: @MainActor (RepeatMode) -> Void
         let setShuffleEnabled: @MainActor (Bool) -> Void
+        let toggleFavorite: @MainActor () -> Void
     }
 
     struct CommandAvailability {
@@ -25,12 +26,16 @@ final class NowPlayingRemoteController {
         let duration: TimeInterval
         let repeatMode: RepeatMode
         let isShuffleEnabled: Bool
+        let canToggleFavorite: Bool
+        let isFavorite: Bool
     }
 
     private var remoteCommandHandlers: [(command: MPRemoteCommand, token: Any)] = []
     private var artworkTask: Task<Void, Never>?
     private var nowPlayingArtwork: MPMediaItemArtwork?
     private var lastReportedProgress: TimeInterval = -.infinity
+    private var lastReportedSongID: String?
+    private var lastReportedSubtitle: String?
 
     func configureRemoteCommands(handlers: CommandHandlers) {
         let center = MPRemoteCommandCenter.shared()
@@ -103,6 +108,17 @@ final class NowPlayingRemoteController {
                 return .success
             }
         ))
+        center.likeCommand.localizedTitle = "收藏"
+        center.likeCommand.localizedShortTitle = "收藏"
+        center.dislikeCommand.isEnabled = false
+        center.bookmarkCommand.isEnabled = false
+        remoteCommandHandlers.append((
+            center.likeCommand,
+            center.likeCommand.addTarget { _ in
+                Task { @MainActor in handlers.toggleFavorite() }
+                return .success
+            }
+        ))
     }
 
     func updateAvailability(_ state: CommandAvailability) {
@@ -120,6 +136,10 @@ final class NowPlayingRemoteController {
         center.changeShuffleModeCommand.isEnabled = true
         center.changeShuffleModeCommand.currentShuffleType =
             state.isShuffleEnabled ? .items : .off
+        center.likeCommand.isEnabled = state.canToggleFavorite
+        center.likeCommand.isActive = state.isFavorite
+        center.dislikeCommand.isEnabled = false
+        center.bookmarkCommand.isEnabled = false
     }
 
     func prepareArtwork(
@@ -156,15 +176,19 @@ final class NowPlayingRemoteController {
         duration: TimeInterval,
         isPlaying: Bool,
         availability: CommandAvailability,
+        lyricSubtitle: String? = nil,
         force: Bool
     ) {
-        guard force || abs(elapsed - lastReportedProgress) >= 1 else {
+        let effectiveSubtitle = (lyricSubtitle?.isEmpty == false) ? lyricSubtitle! : song.artist
+        let subtitleChanged = (lastReportedSongID != song.id) || (lastReportedSubtitle != effectiveSubtitle)
+
+        guard force || subtitleChanged || abs(elapsed - lastReportedProgress) >= 1 else {
             return
         }
 
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: song.title,
-            MPMediaItemPropertyArtist: song.artist,
+            MPMediaItemPropertyArtist: effectiveSubtitle,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
@@ -183,6 +207,8 @@ final class NowPlayingRemoteController {
         MPNowPlayingInfoCenter.default().playbackState =
             isPlaying ? .playing : .paused
         lastReportedProgress = elapsed
+        lastReportedSongID = song.id
+        lastReportedSubtitle = effectiveSubtitle
         updateAvailability(availability)
     }
 
@@ -191,6 +217,8 @@ final class NowPlayingRemoteController {
         artworkTask = nil
         nowPlayingArtwork = nil
         lastReportedProgress = -.infinity
+        lastReportedSongID = nil
+        lastReportedSubtitle = nil
         updateAvailability(availability)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         MPNowPlayingInfoCenter.default().playbackState = .stopped

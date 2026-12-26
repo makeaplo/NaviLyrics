@@ -15,7 +15,13 @@ final class PlayerStore {
     private(set) var playbackErrorMessage: String?
     private(set) var duration: TimeInterval = 0
     private(set) var seekRevision = 0
-    private(set) var currentSong: NowPlayingSong?
+    private(set) var currentSong: NowPlayingSong? {
+        didSet {
+            if oldValue?.id != currentSong?.id {
+                onCurrentSongChanged?(currentSong)
+            }
+        }
+    }
     private(set) var queue: [NowPlayingSong] = []
     private(set) var queueIndex: Int?
     private(set) var repeatMode: RepeatMode = .off
@@ -29,6 +35,10 @@ final class PlayerStore {
     private(set) var qualifiedPlayEvent: PlaybackHistoryEvent?
     @ObservationIgnored var onPlaybackEvent: ((PlaybackHistoryEvent) -> Void)?
     @ObservationIgnored var onNowPlayingStarted: ((NowPlayingSong) -> Void)?
+    @ObservationIgnored var onCurrentSongChanged: ((NowPlayingSong?) -> Void)?
+    @ObservationIgnored var isFavoriteProvider: ((String) -> Bool)?
+    @ObservationIgnored var onToggleFavoriteRequested: ((NowPlayingSong) -> Void)?
+    @ObservationIgnored var lockScreenLyricSubtitleProvider: ((NowPlayingSong, TimeInterval) -> String?)?
     @ObservationIgnored var shouldPauseOnTrackEnd: (() -> Bool)?
     @ObservationIgnored var isEndOfTrackSleepTimerActive: (() -> Bool)?
     @ObservationIgnored var streamingPolicyProvider: (() -> (isCellular: Bool, quality: CellularStreamingQuality, pauseFLACPrefetchOnCellular: Bool))?
@@ -3254,15 +3264,22 @@ final class PlayerStore {
         updateNowPlayingInfo(force: true)
     }
 
+    func syncFavoriteRemoteState() {
+        updateRemoteCommandAvailability()
+    }
+
     private var commandAvailability: NowPlayingRemoteController.CommandAvailability {
-        NowPlayingRemoteController.CommandAvailability(
+        let activeSong = currentSong
+        return NowPlayingRemoteController.CommandAvailability(
             canTogglePlayback: canTogglePlayback,
             isPlaying: isPlaying,
             canPlayPrevious: canPlayPrevious,
             canPlayNext: canPlayNext,
             duration: duration,
             repeatMode: repeatMode,
-            isShuffleEnabled: isShuffleEnabled
+            isShuffleEnabled: isShuffleEnabled,
+            canToggleFavorite: activeSong != nil && onToggleFavoriteRequested != nil,
+            isFavorite: activeSong.map { isFavoriteProvider?($0.id) ?? false } ?? false
         )
     }
 
@@ -3276,7 +3293,11 @@ final class PlayerStore {
                 nextTrack: { [weak self] in self?.playNext() },
                 seek: { [weak self] position in self?.seekFromRemote(to: position) },
                 setRepeatMode: { [weak self] mode in self?.setRepeatMode(mode) },
-                setShuffleEnabled: { [weak self] enabled in self?.setShuffleEnabled(enabled) }
+                setShuffleEnabled: { [weak self] enabled in self?.setShuffleEnabled(enabled) },
+                toggleFavorite: { [weak self] in
+                    guard let self, let song = self.currentSong else { return }
+                    self.onToggleFavoriteRequested?(song)
+                }
             )
         )
         updateRemoteCommandAvailability()
@@ -3290,12 +3311,15 @@ final class PlayerStore {
         force: Bool = false
     ) {
         guard let song = currentSong else { return }
+        let elapsed = estimatedProgress()
+        let lyricSubtitle = lockScreenLyricSubtitleProvider?(song, elapsed)
         remoteController.updateNowPlayingInfo(
             song: song,
-            elapsed: estimatedProgress(),
+            elapsed: elapsed,
             duration: duration,
             isPlaying: isPlaying,
             availability: commandAvailability,
+            lyricSubtitle: lyricSubtitle,
             force: force
         )
     }
