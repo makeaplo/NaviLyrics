@@ -1054,14 +1054,17 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
             return t.isoformat().replace("+00:00", "Z")
 
         batch = {
+            "batchID": "batch-reunion-33",
             "schemaVersion": 1,
             "sentAt": _iso(now),
-            "appVersion": "0.9.1",
-            "buildNumber": "33",
-            "deviceID": "dev-reunion-test",
-            "deviceModel": "iPhone",
-            "osVersion": "18.0",
             "trigger": "manual",
+            "device": {
+                "deviceID": "dev-reunion-test",
+                "appVersion": "0.9.1",
+                "buildNumber": "33",
+                "osVersion": "18.0",
+                "deviceModel": "iPhone",
+            },
             "uiEvents": [
                 {"id": "u1", "timestamp": _iso(d10), "name": "reunion_impression", "screen": "home",
                  "properties": {"songID": "s_hit", "engine": "apple-reunion-actr-2plus1-v1"}},
@@ -1147,15 +1150,48 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         def _iso(t: dt.datetime) -> str:
             return t.isoformat().replace("+00:00", "Z")
 
+        # Legacy Build 19 home_rediscover session + local-v3 favorite MUST be ignored!
+        legacy_batch = {
+            "batchID": "batch-legacy-19",
+            "schemaVersion": 1,
+            "sentAt": _iso(d9),
+            "trigger": "manual",
+            "device": {
+                "deviceID": "dev-cohort-test",
+                "appVersion": "0.8.2",
+                "buildNumber": "19",
+                "osVersion": "18.0",
+                "deviceModel": "iPhone",
+            },
+            "uiEvents": [
+                {"id": "leg_f1", "timestamp": _iso(d9), "name": "recommendation_feedback", "screen": "player",
+                 "properties": {"songID": "legacy_song", "source": "home_rediscover", "action": "favorite", "engine": "local-v3"}},
+            ],
+            "listeningSessions": [
+                {"id": "leg_s1", "startedAt": _iso(d9), "endedAt": _iso(d9 + dt.timedelta(seconds=200)),
+                 "songID": "legacy_song", "title": "Legacy", "artist": "Old", "album": "Old",
+                 "durationSeconds": 200, "playedSeconds": 200, "completionRatio": 1.0,
+                 "hourOfDay": 20, "dayOfWeek": 2, "isWeekend": False,
+                 "sourceContext": "home_rediscover", "wasSkipped": False, "wasCompleted": True,
+                 "networkType": "wifi", "crossfadeUsed": False, "isHeartbeatMode": False},
+            ],
+            "diagnosticLogs": [],
+        }
+        code, _ = _dispatch(self.srv.AnalyticsHandler, "POST", "/api/v1/ingest", json.dumps(legacy_batch).encode("utf-8"))
+        self.assertEqual(code, 200)
+
         batch = {
+            "batchID": "batch-cohort-36",
             "schemaVersion": 1,
             "sentAt": _iso(now),
-            "appVersion": "0.9.1",
-            "buildNumber": "36",
-            "deviceID": "dev-cohort-test",
-            "deviceModel": "iPhone",
-            "osVersion": "18.0",
             "trigger": "manual",
+            "device": {
+                "deviceID": "dev-cohort-test",
+                "appVersion": "0.9.1",
+                "buildNumber": "36",
+                "osVersion": "18.0",
+                "deviceModel": "iPhone",
+            },
             "uiEvents": [
                 {"id": "c1", "timestamp": _iso(d9), "name": "reunion_click", "screen": "home",
                  "properties": {"songID": "song_a", "engine": "apple-reunion-actr-2plus1-v1"}},

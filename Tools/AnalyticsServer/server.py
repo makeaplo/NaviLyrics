@@ -1816,9 +1816,20 @@ def _parse_iso_dt(ts: str | None) -> dt.datetime | None:
         return None
 
 
+APPLE_REUNION_MIN_BUILD = 33
+
+
+def _is_apple_reunion_build(build_str: Any) -> bool:
+    try:
+        return int(str(build_str or "").strip()) >= APPLE_REUNION_MIN_BUILD
+    except ValueError:
+        return False
+
+
 def _build_reunion_telemetry() -> dict[str, Any]:
-    """Computes reunion funnel metrics (qualified play rate, favorite rate, and
-    strictly cohort-aligned 7-day organic replay rate) across all stored sessions."""
+    """Computes Apple Reunion (Build 33+) funnel metrics (qualified play rate, favorite rate,
+    and strictly cohort-aligned 7-day organic replay rate), excluding legacy pre-Build-33
+    home_rediscover rows so historical shelf data never pollutes the pilot."""
     impressions = 0
     clicks = 0
     wrong_matches = 0
@@ -1848,13 +1859,16 @@ def _build_reunion_telemetry() -> dict[str, Any]:
 
         feedback_rows = DB_CONN.execute(
             """
-            SELECT properties_json
-            FROM ui_events
-            WHERE name = 'recommendation_feedback'
-            ORDER BY timestamp ASC
+            SELECT u.properties_json, b.build_number
+            FROM ui_events u
+            LEFT JOIN batches b ON u.batch_id = b.batch_id
+            WHERE u.name = 'recommendation_feedback'
+            ORDER BY u.timestamp ASC
             """
         ).fetchall()
-        for (props_raw,) in feedback_rows:
+        for props_raw, build_no in feedback_rows:
+            if not _is_apple_reunion_build(build_no):
+                continue
             try:
                 props = json.loads(props_raw or "{}")
             except Exception:
@@ -1862,6 +1876,9 @@ def _build_reunion_telemetry() -> dict[str, Any]:
             if not isinstance(props, dict):
                 continue
             if str(props.get("source") or "") != "home_rediscover":
+                continue
+            engine = str(props.get("engine") or "")
+            if engine and not engine.startswith("apple-reunion"):
                 continue
             sid = str(props.get("songID") or "").strip()
             action = str(props.get("action") or "")
@@ -1874,16 +1891,17 @@ def _build_reunion_telemetry() -> dict[str, Any]:
 
         rows = DB_CONN.execute(
             """
-            SELECT song_id, title, artist, started_at, played_seconds, was_completed,
-                   source_context, is_heartbeat_mode, is_auto_advanced
-            FROM listening_sessions
-            WHERE played_seconds >= 30 OR was_completed = 1
-            ORDER BY started_at ASC
+            SELECT s.song_id, s.title, s.artist, s.started_at, s.played_seconds, s.was_completed,
+                   s.source_context, s.is_heartbeat_mode, s.is_auto_advanced, b.build_number
+            FROM listening_sessions s
+            LEFT JOIN batches b ON s.batch_id = b.batch_id
+            WHERE s.played_seconds >= 30 OR s.was_completed = 1
+            ORDER BY s.started_at ASC
             """
         ).fetchall()
 
     now_utc = dt.datetime.now(dt.timezone.utc)
-    for song_id, title, artist, started_at, played_sec, was_completed, src, is_hb, is_auto_adv in rows:
+    for song_id, title, artist, started_at, played_sec, was_completed, src, is_hb, is_auto_adv, build_no in rows:
         sid = str(song_id or "").strip()
         if not sid:
             continue
@@ -1892,6 +1910,9 @@ def _build_reunion_telemetry() -> dict[str, Any]:
             continue
         src_s = str(src or "")
         if src_s == "home_rediscover":
+            # Exclude pre-Build-33 legacy "home_rediscover" shelf sessions from Apple Reunion metrics.
+            if not _is_apple_reunion_build(build_no):
+                continue
             if sid not in first_rediscover:
                 first_rediscover[sid] = {
                     "songID": sid,
