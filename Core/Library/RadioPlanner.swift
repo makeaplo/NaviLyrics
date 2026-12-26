@@ -112,12 +112,14 @@ enum RadioPlanner {
             reasonsBySongID[rec.song.id] = RadioContext.acousticReasonBadge(
                 for: rec.song,
                 feature: feature,
+                calibratedVibes: feature.flatMap { museSnapshot?.calibratedVibes(for: $0) },
                 similarity: sim,
                 steerMode: steerMode,
                 summary: behaviorByID[rec.song.id],
                 isFavorite: favoriteIDs.contains(rec.song.id),
                 fallbackReason: rec.reason,
-                now: now
+                now: now,
+                seedFeature: seedFeature
             )
         }
         let avgBPM: Int? = bpmSamples.isEmpty
@@ -239,12 +241,14 @@ enum RadioPlanner {
             shadowReasons[rec.song.id] = RadioContext.acousticReasonBadge(
                 for: rec.song,
                 feature: feature,
+                calibratedVibes: feature.flatMap { museSnapshot.calibratedVibes(for: $0) },
                 similarity: sim,
                 steerMode: steerMode,
                 summary: behaviorByID[rec.song.id],
                 isFavorite: favoriteIDs.contains(rec.song.id),
                 fallbackReason: rec.reason,
-                now: now
+                now: now,
+                seedFeature: seedFeature
             )
         }
 

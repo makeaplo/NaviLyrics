@@ -373,4 +373,179 @@ final class MuseLocalV3Tests: XCTestCase {
 
         XCTAssertEqual(fallback, v2)
     }
+
+    // MARK: - 7. Rich Features: CLAP-512 Dual-Vector Fusion, 6D Vibes & Harmonic Key
+
+    func testClapDualVectorSyncAndBlendedSimilarity() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MuseClapTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func makeClap(_ x0: Float, _ x1: Float) -> [Float] {
+            var v = [Float](repeating: 0, count: 512)
+            v[0] = x0
+            v[1] = x1
+            let n = sqrt(x0 * x0 + x1 * x1)
+            if n > 0 { v[0] /= n; v[1] /= n }
+            return v
+        }
+
+        let tA = MuseTrackFeature(
+            id: "a", row: 0, title: "Night", author: "Singer A", album: "Alb",
+            bpm: 90, energy: 0.15, energyPct: 0.2, mood: ["pop"],
+            key: "C",
+            moodScores: ["pop": 0.8, "chill": 0.7],
+            vibes: MuseTrackVibes(danceable: 0.40, aggressive: 0.20, happy: 0.45, party: 0.25, relaxed: 0.82, sad: 0.62),
+            clapRow: 0,
+            mapXY: [-0.5, 0.2]
+        )
+        let tB = MuseTrackFeature(
+            id: "b", row: 1, title: "Moon", author: "Singer B", album: "Alb",
+            bpm: 92, energy: 0.18, energyPct: 0.24, mood: ["pop"],
+            key: "G",
+            vibes: MuseTrackVibes(danceable: 0.44, aggressive: 0.22, happy: 0.48, party: 0.28, relaxed: 0.80, sad: 0.58),
+            clapRow: 1
+        )
+        let tC = MuseTrackFeature(
+            id: "c", row: 2, title: "Club", author: "Singer C", album: "Alb",
+            bpm: 128, energy: 0.35, energyPct: 0.92, mood: ["pop"],
+            key: "F#",
+            vibes: MuseTrackVibes(danceable: 0.90, aggressive: 0.78, happy: 0.80, party: 0.92, relaxed: 0.18, sad: 0.15),
+            clapRow: 2
+        )
+        let tracksData = try JSONEncoder().encode([tA, tB, tC])
+
+        func encodeFloats(_ rows: [[Float]]) -> Data {
+            var out = Data()
+            for row in rows {
+                for f in row {
+                    var bits = f.bitPattern.littleEndian
+                    withUnsafeBytes(of: &bits) { out.append(contentsOf: $0) }
+                }
+            }
+            return out
+        }
+
+        // Musicnn thinks C is slightly closer to A, while CLAP strongly matches B to A.
+        let vectorsData = encodeFloats([
+            makeVector(x0: 1.0, x1: 0.0),
+            makeVector(x0: 0.6, x1: 0.8),
+            makeVector(x0: 0.85, x1: 0.52),
+        ])
+        let clapData = encodeFloats([
+            makeClap(1.0, 0.0),
+            makeClap(0.99, 0.14),
+            makeClap(0.0, 1.0),
+        ])
+
+        let manifest = MusePackManifest(
+            status: "ok",
+            schemaVersion: 1,
+            snapshotID: "snap-clap-1",
+            generatedAt: "2026-12-26T01:40:00Z",
+            modelID: "musicnn-200",
+            dimensions: 200,
+            trackCount: 3,
+            sourceFile: "rich.sql",
+            files: MusePackFiles(
+                tracks: MusePackFileDigest(path: "/api/v1/muse/tracks", bytes: tracksData.count, sha256: MuseFeatureSnapshot.sha256Hex(tracksData)),
+                vectors: MusePackFileDigest(path: "/api/v1/muse/vectors", bytes: vectorsData.count, sha256: MuseFeatureSnapshot.sha256Hex(vectorsData)),
+                clap: MusePackClapDigest(path: "/api/v1/muse/clap", bytes: clapData.count, sha256: MuseFeatureSnapshot.sha256Hex(clapData), dimensions: 512, count: 3, modelID: "clap-512")
+            )
+        )
+        let manifestData = try JSONEncoder().encode(manifest)
+
+        let transport = MockMuseTransport()
+        transport.payloads["/api/v1/muse/manifest"] = (200, manifestData)
+        transport.payloads["/api/v1/muse/tracks"] = (200, tracksData)
+        transport.payloads["/api/v1/muse/vectors"] = (200, vectorsData)
+        transport.payloads["/api/v1/muse/clap"] = (200, clapData)
+
+        let defaults = UserDefaults(suiteName: UUID().uuidString)!
+        let store = MuseFeatureStore(rootDirectory: dir, transport: transport, defaults: defaults)
+        let ok = await store.sync(baseURL: URL(string: "http://192.168.1.10:8787")!, token: "", account: "acct-clap")
+        XCTAssertTrue(ok)
+        let snap = try XCTUnwrap(store.currentSnapshot(for: "acct-clap"))
+        XCTAssertTrue(snap.hasClapVectors)
+
+        let simAB = try XCTUnwrap(snap.cosineSimilarity(from: tA, to: tB))
+        let simAC = try XCTUnwrap(snap.cosineSimilarity(from: tA, to: tC))
+        XCTAssertGreaterThan(simAB, simAC)
+
+        // Verify 6D vibes improve Chill & Energy steering separation and anti-whiplash cohesion
+        let chillB = try XCTUnwrap(RadioContext.chillFit(bpm: tB.bpm, energyPct: tB.energyPct, moods: tB.mood, vibes: tB.vibes))
+        let chillC = try XCTUnwrap(RadioContext.chillFit(bpm: tC.bpm, energyPct: tC.energyPct, moods: tC.mood, vibes: tC.vibes))
+        XCTAssertGreaterThan(chillB, chillC + 0.4)
+
+        let energyC = try XCTUnwrap(RadioContext.energyFit(bpm: tC.bpm, energyPct: tC.energyPct, moods: tC.mood, vibes: tC.vibes))
+        let energyB = try XCTUnwrap(RadioContext.energyFit(bpm: tB.bpm, energyPct: tB.energyPct, moods: tB.mood, vibes: tB.vibes))
+        XCTAssertGreaterThan(energyC, energyB + 0.4)
+
+        let vibeBonusSame = RadioContext.vibeCohesionBonus(last: tA.vibes, seed: tA.vibes, candidate: tB.vibes, steerMode: .flow)
+        let vibeBonusClash = RadioContext.vibeCohesionBonus(last: tA.vibes, seed: tA.vibes, candidate: tC.vibes, steerMode: .flow)
+        XCTAssertGreaterThan(vibeBonusSame, vibeBonusClash + 4.0)
+
+        // Verify circle-of-fifths harmonic distance & bonus
+        XCTAssertEqual(MuseFeatureSnapshot.harmonicDistance(from: "C", to: "C"), 0)
+        XCTAssertEqual(MuseFeatureSnapshot.harmonicDistance(from: "C", to: "G"), 1)
+        XCTAssertEqual(MuseFeatureSnapshot.harmonicDistance(from: "C", to: "F#"), 6)
+        XCTAssertGreaterThan(RadioContext.harmonicKeyBonus(lastKey: "C", candidateKey: "G"), 2.0)
+        XCTAssertEqual(RadioContext.harmonicKeyBonus(lastKey: "C", candidateKey: "F#"), 0.0)
+    }
+
+    func testCalibratedVibesSeparateCompressedAudioMuseDistribution() throws {
+        // Real AudioMuse CLAP vibes cluster tightly around [0.58, 0.70].
+        // Verify rank-percentile calibration restores true Chill/Energy & anti-whiplash separation.
+        var tracksByID: [String: MuseTrackFeature] = [:]
+        var vectors: [Float] = []
+        let unitVec = makeVector(x0: 1.0, x1: 0.0)
+
+        for i in 0..<24 {
+            let frac = Double(i) / 23.0
+            let id = "t\(i)"
+            let vibes = MuseTrackVibes(
+                danceable: 0.60 + 0.10 * frac,
+                aggressive: 0.58 + 0.09 * frac,
+                happy: 0.60 + 0.08 * frac,
+                party: 0.58 + 0.12 * frac,
+                relaxed: 0.70 - 0.12 * frac,
+                sad: 0.68 - 0.10 * frac
+            )
+            tracksByID[id] = MuseTrackFeature(
+                id: id, row: i, title: "Track \(i)", author: "Artist \(i)", album: "Alb",
+                bpm: 105, energy: 0.2, energyPct: 0.5, mood: ["pop"],
+                vibes: vibes
+            )
+            vectors.append(contentsOf: unitVec)
+        }
+
+        let snap = MuseFeatureSnapshot(
+            snapshotID: "cal-test",
+            generatedAt: "2026-12-26T00:40:00Z",
+            dimensions: 200,
+            tracksByID: tracksByID,
+            vectors: vectors
+        )
+
+        let calm0 = try XCTUnwrap(tracksByID["t0"])
+        let calm1 = try XCTUnwrap(tracksByID["t1"])
+        let club23 = try XCTUnwrap(tracksByID["t23"])
+
+        let calCalm0 = try XCTUnwrap(snap.calibratedVibes(for: calm0))
+        let calCalm1 = try XCTUnwrap(snap.calibratedVibes(for: calm1))
+        let calClub23 = try XCTUnwrap(snap.calibratedVibes(for: club23))
+
+        let bonusSame = RadioContext.vibeCohesionBonus(
+            last: calCalm0, seed: calCalm0, candidate: calCalm1, steerMode: .flow
+        )
+        let bonusClash = RadioContext.vibeCohesionBonus(
+            last: calCalm0, seed: calCalm0, candidate: calClub23, steerMode: .flow
+        )
+        XCTAssertGreaterThan(bonusSame, 4.0)
+        XCTAssertLessThan(bonusClash, -5.0)
+
+        let chillCalm = try XCTUnwrap(RadioContext.chillFit(bpm: 105, energyPct: 0.5, moods: nil, vibes: calCalm0))
+        let chillClub = try XCTUnwrap(RadioContext.chillFit(bpm: 105, energyPct: 0.5, moods: nil, vibes: calClub23))
+        XCTAssertGreaterThan(chillCalm - chillClub, 0.35)
+    }
 }

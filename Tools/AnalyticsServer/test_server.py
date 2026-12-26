@@ -821,6 +821,153 @@ class AnalyticsDashboardServerTests(unittest.TestCase):
         self.assertEqual(sh["summary"]["verdicts"]["noRegressionRate"], 1.0)
         self.assertEqual(sh["rounds"][0]["verdictNote"], "换得更舒服")
 
+    def test_muse_rich_clap_vibes_key_and_2d_map(self) -> None:
+        import hashlib
+        import struct
+
+        def _vec_hex(dims: int, v0: float, v1: float) -> str:
+            vals = [0.0] * dims
+            vals[0] = v0
+            vals[1] = v1
+            return r"\\x" + struct.pack(f"<{dims}f", *vals).hex()
+
+        proj_hex = r"\\x" + struct.pack("<6f", -2.0, 0.0, 2.0, 4.0, 0.0, 2.0).hex()
+        id_map_json = json.dumps(["id_a", "id_b", "id_c"])
+
+        sample_sql = "\n".join([
+            "COPY public.score (item_id, title, author, album, album_artist, tempo, key, scale, mood_vector, energy, other_features, year, rating, file_path, search_u) FROM stdin;",
+            "id_a\tNight Drive\tArtist A\tAlb A\tArtist A\t90.0\tC\tminor\tpop:0.8,chill:0.7,ambient:0.6,female vocalists:0.5,soft:0.4\t0.15\tdanceable:0.42,aggressive:0.20,happy:0.48,party:0.25,relaxed:0.82,sad:0.60\t2024\t\\N\t/music/a.flac\ta",
+            "id_b\tMoonlight\tArtist B\tAlb B\tArtist B\t92.0\tG\tminor\tpop:0.75,chill:0.72\t0.17\tdanceable:0.45,aggressive:0.22,happy:0.50,party:0.28,relaxed:0.80,sad:0.58\t2024\t\\N\t/music/b.flac\tb",
+            "id_c\tClub Drop\tArtist C\tAlb C\tArtist C\t128.0\tF#\tminor\tdance:0.9,party:0.88\t0.34\tdanceable:0.91,aggressive:0.78,happy:0.80,party:0.92,relaxed:0.20,sad:0.15\t2024\t\\N\t/music/c.flac\tc",
+            r"\.",
+            "COPY public.embedding (item_id, embedding) FROM stdin;",
+            f"id_a\t{_vec_hex(200, 1.0, 0.0)}",
+            f"id_b\t{_vec_hex(200, 0.5, 0.866)}",
+            f"id_c\t{_vec_hex(200, 0.9, 0.435)}",
+            r"\.",
+            "COPY public.clap_embedding (item_id, embedding) FROM stdin;",
+            f"id_a\t{_vec_hex(512, 1.0, 0.0)}",
+            f"id_b\t{_vec_hex(512, 0.99, 0.14)}",
+            f"id_c\t{_vec_hex(512, 0.0, 1.0)}",
+            r"\.",
+            "COPY public.map_projection_data (index_name, projection_data, id_map_json, embedding_dimension, created_at) FROM stdin;",
+            f"main_map\t{proj_hex}\t{id_map_json}\t2\t2026-12-25 17:00:00",
+            r"\.",
+            "",
+        ]).encode("utf-8")
+
+        code, body = _dispatch(self.srv.AnalyticsHandler, "POST", "/api/v1/muse/import?filename=rich.sql", sample_sql)
+        self.assertEqual(code, 200)
+        manifest = json.loads(body)
+        self.assertEqual(manifest["stats"]["clapCount"], 3)
+        self.assertEqual(manifest["stats"]["vibesCount"], 3)
+        self.assertEqual(manifest["stats"]["keyCount"], 3)
+        self.assertEqual(manifest["stats"]["mapCount"], 3)
+        self.assertIn("clap", manifest["files"])
+        self.assertEqual(manifest["files"]["clap"]["dimensions"], 512)
+
+        # Verify /api/v1/muse/clap binary & SHA-256
+        code, clap_raw = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/clap")
+        self.assertEqual(code, 200)
+        self.assertEqual(len(clap_raw), 3 * 512 * 4)
+        self.assertEqual(hashlib.sha256(clap_raw).hexdigest(), manifest["files"]["clap"]["sha256"])
+
+        # Verify tracks.json rich fields
+        code, tracks_raw = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/tracks")
+        self.assertEqual(code, 200)
+        tracks = {t["id"]: t for t in json.loads(tracks_raw)}
+        self.assertEqual(tracks["id_a"]["key"], "C")
+        self.assertAlmostEqual(tracks["id_a"]["vibes"]["relaxed"], 0.82)
+        self.assertEqual(len(tracks["id_a"]["moodScores"]), 5)
+        self.assertEqual(tracks["id_a"]["mapXY"], [-1.0, -1.0])
+        self.assertEqual(tracks["id_b"]["mapXY"], [1.0, 1.0])
+
+        # Verify hybrid similarity favors id_b (CLAP twin) while pure musicnn favors id_c
+        code, sim_hyb = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/similar?songID=id_a&mode=hybrid")
+        self.assertEqual(code, 200)
+        hyb = json.loads(sim_hyb)
+        self.assertEqual(hyb["mode"], "hybrid")
+        self.assertEqual(hyb["neighbors"][0]["id"], "id_b")
+        self.assertTrue(hyb["neighbors"][0]["harmonicMatch"])  # C <-> G (fifth)
+        self.assertGreater(hyb["neighbors"][0]["vibeSimilarity"], 0.9)
+
+        code, sim_m = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/similar?songID=id_a&mode=musicnn")
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(sim_m)["neighbors"][0]["id"], "id_c")
+
+        # Verify /api/v1/muse/map returns real SQLite play counts (no DB_PATH NameError)
+        play_batch = {
+            "schemaVersion": 1,
+            "batchID": "batch-map-play-1",
+            "sentAt": "2026-12-26T00:10:00Z",
+            "trigger": "test",
+            "device": {"deviceID": "dev-map", "appVersion": "0.9.1", "buildNumber": "32", "osVersion": "iOS 18", "deviceModel": "iPhone"},
+            "uiEvents": [],
+            "listeningSessions": [
+                {
+                    "id": "sess-map-a",
+                    "startedAt": "2026-12-26T00:05:00Z",
+                    "endedAt": "2026-12-26T00:08:30Z",
+                    "songID": "id_a",
+                    "title": "Night Drive",
+                    "artist": "Artist A",
+                    "album": "Alb A",
+                    "durationSeconds": 210,
+                    "playedSeconds": 208,
+                    "completionRatio": 0.99,
+                    "hourOfDay": 8,
+                    "dayOfWeek": 7,
+                    "isWeekend": True,
+                    "sourceContext": "heartbeat_mode",
+                    "wasSkipped": False,
+                    "wasCompleted": True,
+                    "networkType": "wifi",
+                    "crossfadeUsed": True,
+                    "isHeartbeatMode": True,
+                }
+            ],
+            "diagnosticLogs": [],
+        }
+        code, _ = _dispatch(self.srv.AnalyticsHandler, "POST", "/api/v1/ingest", json.dumps(play_batch).encode("utf-8"))
+        self.assertEqual(code, 200)
+
+        code, map_body = _dispatch(self.srv.AnalyticsHandler, "GET", "/api/v1/muse/map")
+        self.assertEqual(code, 200)
+        mp = json.loads(map_body)
+        self.assertEqual(mp["count"], 3)
+        self.assertTrue(mp["hasClap"])
+        pts_by_id = {p["id"]: p for p in mp["points"]}
+        self.assertEqual(pts_by_id["id_a"]["plays"], 1)
+        self.assertEqual(pts_by_id["id_b"]["plays"], 0)
+        self.assertIsNotNone(pts_by_id["id_a"].get("vibesPct"))
+
+    def test_muse_calibrated_vibes_separate_compressed_real_world_scores(self) -> None:
+        from muse_pack import _compute_calibrated_vibes, vibe_similarity
+
+        # Simulate 24 real-world AudioMuse tracks compressed into [0.58, 0.70]
+        tracks = []
+        for i in range(24):
+            frac = i / 23.0
+            tracks.append({
+                "id": f"t{i}",
+                "vibes": {
+                    "relaxed": round(0.58 + 0.12 * (1.0 - frac), 3),
+                    "sad": round(0.58 + 0.10 * (1.0 - frac), 3),
+                    "danceable": round(0.60 + 0.10 * frac, 3),
+                    "party": round(0.58 + 0.12 * frac, 3),
+                    "happy": round(0.60 + 0.08 * frac, 3),
+                    "aggressive": round(0.58 + 0.09 * frac, 3),
+                },
+            })
+        cal = _compute_calibrated_vibes(tracks)
+        # Calmest track vs next-calmest should be very similar; calmest vs club banger should be far apart
+        sim_twins = vibe_similarity(cal["t0"], cal["t1"])
+        sim_clash = vibe_similarity(cal["t0"], cal["t23"])
+        self.assertIsNotNone(sim_twins)
+        self.assertIsNotNone(sim_clash)
+        self.assertGreater(sim_twins, 0.90)
+        self.assertLess(sim_clash, 0.10)
+
 
 if __name__ == "__main__":
     unittest.main()

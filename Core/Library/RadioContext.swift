@@ -132,7 +132,12 @@ nonisolated struct RadioContext: Sendable {
     }
 
     /// Evaluates how well a track fits the `深夜舒缓` steering preset (0...1).
-    static func chillFit(bpm: Double?, energyPct: Double?, moods: [String]?) -> Double? {
+    static func chillFit(
+        bpm: Double?,
+        energyPct: Double?,
+        moods: [String]?,
+        vibes: MuseTrackVibes? = nil
+    ) -> Double? {
         var sum = 0.0
         var weight = 0.0
         if let bpm, (30...260).contains(bpm) {
@@ -153,6 +158,29 @@ nonisolated struct RadioContext: Sendable {
             sum += s * 1.3
             weight += 1.3
         }
+        if let vibes {
+            var vibeSum = 0.0
+            var vibeWeight = 0.0
+            if let r = vibes.relaxed {
+                let s = min(max((r - 0.25) / 0.55, 0), 1)
+                vibeSum += s * 1.0
+                vibeWeight += 1.0
+            }
+            if let a = vibes.aggressive {
+                let s = min(max((0.75 - a) / 0.55, 0), 1)
+                vibeSum += s * 0.7
+                vibeWeight += 0.7
+            }
+            if let p = vibes.party {
+                let s = min(max((0.75 - p) / 0.55, 0), 1)
+                vibeSum += s * 0.6
+                vibeWeight += 0.6
+            }
+            if vibeWeight > 0 {
+                sum += (vibeSum / vibeWeight) * 1.4
+                weight += 1.4
+            }
+        }
         if let moods, !moods.isEmpty {
             let lowered = moods.map { $0.lowercased() }
             let calmTerms = ["calm", "relax", "sad", "acoustic", "ambient", "chill", "mellow", "soft", "melancholic", "ballad", "quiet"]
@@ -169,7 +197,12 @@ nonisolated struct RadioContext: Sendable {
     }
 
     /// Evaluates how well a track fits the `能量律动` steering preset (0...1).
-    static func energyFit(bpm: Double?, energyPct: Double?, moods: [String]?) -> Double? {
+    static func energyFit(
+        bpm: Double?,
+        energyPct: Double?,
+        moods: [String]?,
+        vibes: MuseTrackVibes? = nil
+    ) -> Double? {
         var sum = 0.0
         var weight = 0.0
         if let bpm, (30...260).contains(bpm) {
@@ -190,6 +223,29 @@ nonisolated struct RadioContext: Sendable {
             sum += s * 1.3
             weight += 1.3
         }
+        if let vibes {
+            var vibeSum = 0.0
+            var vibeWeight = 0.0
+            if let d = vibes.danceable {
+                let s = min(max((d - 0.25) / 0.55, 0), 1)
+                vibeSum += s * 1.0
+                vibeWeight += 1.0
+            }
+            if let p = vibes.party {
+                let s = min(max((p - 0.25) / 0.55, 0), 1)
+                vibeSum += s * 0.85
+                vibeWeight += 0.85
+            }
+            if let h = vibes.happy {
+                let s = min(max((h - 0.25) / 0.55, 0), 1)
+                vibeSum += s * 0.55
+                vibeWeight += 0.55
+            }
+            if vibeWeight > 0 {
+                sum += (vibeSum / vibeWeight) * 1.4
+                weight += 1.4
+            }
+        }
         if let moods, !moods.isEmpty {
             let lowered = moods.map { $0.lowercased() }
             let hypeTerms = ["energetic", "happy", "party", "dance", "upbeat", "aggressive", "electronic", "rock", "groovy", "funk"]
@@ -205,25 +261,61 @@ nonisolated struct RadioContext: Sendable {
         return min(max(sum / weight, 0), 1)
     }
 
+    /// Prevents abrupt emotional whiplash (e.g. sad -> party) across consecutive Heartbeat tracks.
+    static func vibeCohesionBonus(
+        last: MuseTrackVibes?,
+        seed: MuseTrackVibes?,
+        candidate: MuseTrackVibes?,
+        steerMode: HeartbeatSteerMode
+    ) -> Double {
+        guard let candidate else { return 0 }
+        let lastSim = last.flatMap { MuseTrackVibes.similarity($0, candidate) }
+        let seedSim = seed.flatMap { MuseTrackVibes.similarity($0, candidate) }
+        let blended: Double
+        switch (lastSim, seedSim) {
+        case let (l?, s?): blended = 0.65 * l + 0.35 * s
+        case let (l?, nil): blended = l
+        case let (nil, s?): blended = s
+        case (nil, nil): return 0
+        }
+        let swing: Double = steerMode == .flow ? 14.0 : 9.0
+        return (blended - 0.55) * swing
+    }
+
+    /// Subtle circle-of-fifths key bonus so Crossfade transitions sound harmonically smooth.
+    static func harmonicKeyBonus(lastKey: String?, candidateKey: String?) -> Double {
+        guard let dist = MuseFeatureSnapshot.harmonicDistance(from: lastKey, to: candidateKey) else {
+            return 0
+        }
+        switch dist {
+        case 0: return 3.5
+        case 1: return 2.2
+        case 2: return 0.8
+        default: return 0
+        }
+    }
+
     static func steerBonus(
         mode: HeartbeatSteerMode,
         feature: MuseTrackFeature?,
+        calibratedVibes: MuseTrackVibes? = nil,
         songBPM: Int?,
         summary: PlaybackBehaviorSummary?,
         isFavorite: Bool,
         now: Date
     ) -> Double {
         let effectiveBPM = feature?.bpm ?? songBPM.map(Double.init)
+        let effectiveVibes = calibratedVibes ?? feature?.vibes
         switch mode {
         case .flow:
             return 0
         case .chill:
-            guard let fit = chillFit(bpm: effectiveBPM, energyPct: feature?.energyPct, moods: feature?.mood) else {
+            guard let fit = chillFit(bpm: effectiveBPM, energyPct: feature?.energyPct, moods: feature?.mood, vibes: effectiveVibes) else {
                 return 0
             }
             return (fit - 0.45) * 62.0
         case .energy:
-            guard let fit = energyFit(bpm: effectiveBPM, energyPct: feature?.energyPct, moods: feature?.mood) else {
+            guard let fit = energyFit(bpm: effectiveBPM, energyPct: feature?.energyPct, moods: feature?.mood, vibes: effectiveVibes) else {
                 return 0
             }
             return (fit - 0.45) * 62.0
@@ -250,20 +342,26 @@ nonisolated struct RadioContext: Sendable {
     static func acousticReasonBadge(
         for song: SubsonicSong,
         feature: MuseTrackFeature?,
+        calibratedVibes: MuseTrackVibes? = nil,
         similarity: Double?,
         steerMode: HeartbeatSteerMode,
         summary: PlaybackBehaviorSummary?,
         isFavorite: Bool,
         fallbackReason: RecommendationReason,
-        now: Date
+        now: Date,
+        seedFeature: MuseTrackFeature? = nil
     ) -> String {
         let bpmInt = (feature?.bpm ?? song.bpm.map(Double.init)).flatMap {
             (30...260).contains($0) ? Int($0.rounded()) : nil
         }
         let plays = summary?.playCount ?? 0
+        let effectiveVibes = calibratedVibes ?? feature?.vibes
 
         switch steerMode {
         case .chill:
+            if let r = effectiveVibes?.relaxed, r >= 0.78 {
+                return "安静放松"
+            }
             if let bpmInt, bpmInt <= 96 {
                 return "轻柔舒缓"
             }
@@ -272,6 +370,9 @@ nonisolated struct RadioContext: Sendable {
             }
             return "柔和过渡"
         case .energy:
+            if let d = effectiveVibes?.danceable, d >= 0.78 {
+                return "律动感强"
+            }
             if let bpmInt, bpmInt >= 112 {
                 return "轻快有律动"
             }
@@ -290,6 +391,9 @@ nonisolated struct RadioContext: Sendable {
             return "少听精选"
         case .flow:
             if let sim = similarity, sim >= 0.50 {
+                if let dist = MuseFeatureSnapshot.harmonicDistance(from: seedFeature?.key, to: feature?.key), dist <= 1 {
+                    return "和声顺滑"
+                }
                 return "听感很接近"
             }
             if bpmInt != nil {
@@ -677,6 +781,7 @@ nonisolated struct RadioContext: Sendable {
                 let boost = Self.steerBonus(
                     mode: steerMode,
                     feature: f,
+                    calibratedVibes: f.flatMap { muse.calibratedVibes(for: $0) },
                     songBPM: item.song.bpm,
                     summary: behavior[item.song.id],
                     isFavorite: favoriteIDs.contains(item.song.id),
@@ -881,6 +986,7 @@ nonisolated struct RadioContext: Sendable {
                 score += Self.steerBonus(
                     mode: steerMode,
                     feature: cf,
+                    calibratedVibes: cf.flatMap { muse.calibratedVibes(for: $0) },
                     songBPM: song.bpm,
                     summary: behavior[song.id],
                     isFavorite: favoriteIDs.contains(song.id),
@@ -892,6 +998,18 @@ nonisolated struct RadioContext: Sendable {
                     seed: seedLanguage,
                     candidate: languageByID[song.id] ?? Self.languageFamily(title: song.title, artist: song.artist),
                     steerMode: steerMode
+                )
+
+                score += Self.vibeCohesionBonus(
+                    last: lastFeature.flatMap { muse.calibratedVibes(for: $0) },
+                    seed: seedFeature.flatMap { muse.calibratedVibes(for: $0) },
+                    candidate: cf.flatMap { muse.calibratedVibes(for: $0) },
+                    steerMode: steerMode
+                )
+
+                score += Self.harmonicKeyBonus(
+                    lastKey: lastFeature?.key ?? seedFeature?.key,
+                    candidateKey: cf?.key
                 )
 
                 if !bridgeArtist.isEmpty, Self.artistsOverlap(bridgeArtist, song.artist) {

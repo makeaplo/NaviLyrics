@@ -9,9 +9,29 @@ nonisolated struct MusePackFileDigest: Codable, Sendable, Equatable {
     let sha256: String
 }
 
+nonisolated struct MusePackClapDigest: Codable, Sendable, Equatable {
+    let path: String
+    let bytes: Int
+    let sha256: String
+    let dimensions: Int
+    let count: Int
+    let modelID: String?
+}
+
 nonisolated struct MusePackFiles: Codable, Sendable, Equatable {
     let tracks: MusePackFileDigest
     let vectors: MusePackFileDigest
+    let clap: MusePackClapDigest?
+
+    init(
+        tracks: MusePackFileDigest,
+        vectors: MusePackFileDigest,
+        clap: MusePackClapDigest? = nil
+    ) {
+        self.tracks = tracks
+        self.vectors = vectors
+        self.clap = clap
+    }
 }
 
 nonisolated struct MusePackManifest: Codable, Sendable, Equatable {
@@ -26,6 +46,55 @@ nonisolated struct MusePackManifest: Codable, Sendable, Equatable {
     let files: MusePackFiles?
 }
 
+/// 6-dimensional continuous CLAP emotion/scene profile from AudioMuse `other_features` (0...1).
+nonisolated struct MuseTrackVibes: Codable, Sendable, Equatable {
+    let danceable: Double?
+    let aggressive: Double?
+    let happy: Double?
+    let party: Double?
+    let relaxed: Double?
+    let sad: Double?
+
+    init(
+        danceable: Double? = nil,
+        aggressive: Double? = nil,
+        happy: Double? = nil,
+        party: Double? = nil,
+        relaxed: Double? = nil,
+        sad: Double? = nil
+    ) {
+        self.danceable = danceable
+        self.aggressive = aggressive
+        self.happy = happy
+        self.party = party
+        self.relaxed = relaxed
+        self.sad = sad
+    }
+
+    /// Continuity similarity in [0, 1] between two tracks' 6D emotion profiles.
+    static func similarity(_ lhs: MuseTrackVibes, _ rhs: MuseTrackVibes) -> Double? {
+        let pairs: [(Double?, Double?)] = [
+            (lhs.danceable, rhs.danceable),
+            (lhs.aggressive, rhs.aggressive),
+            (lhs.happy, rhs.happy),
+            (lhs.party, rhs.party),
+            (lhs.relaxed, rhs.relaxed),
+            (lhs.sad, rhs.sad),
+        ]
+        var diffSum = 0.0
+        var count = 0
+        for (a, b) in pairs {
+            if let a, let b, a.isFinite, b.isFinite {
+                diffSum += abs(a - b)
+                count += 1
+            }
+        }
+        guard count > 0 else { return nil }
+        let mad = diffSum / Double(count)
+        return max(0.0, min(1.0, 1.0 - mad * 1.45))
+    }
+}
+
 nonisolated struct MuseTrackFeature: Codable, Sendable, Equatable {
     let id: String
     let row: Int
@@ -36,6 +105,43 @@ nonisolated struct MuseTrackFeature: Codable, Sendable, Equatable {
     let energy: Double?
     let energyPct: Double?
     let mood: [String]?
+    let key: String?
+    let moodScores: [String: Double]?
+    let vibes: MuseTrackVibes?
+    let clapRow: Int?
+    let mapXY: [Double]?
+
+    init(
+        id: String,
+        row: Int,
+        title: String,
+        author: String,
+        album: String,
+        bpm: Double?,
+        energy: Double?,
+        energyPct: Double?,
+        mood: [String]?,
+        key: String? = nil,
+        moodScores: [String: Double]? = nil,
+        vibes: MuseTrackVibes? = nil,
+        clapRow: Int? = nil,
+        mapXY: [Double]? = nil
+    ) {
+        self.id = id
+        self.row = row
+        self.title = title
+        self.author = author
+        self.album = album
+        self.bpm = bpm
+        self.energy = energy
+        self.energyPct = energyPct
+        self.mood = mood
+        self.key = key
+        self.moodScores = moodScores
+        self.vibes = vibes
+        self.clapRow = clapRow
+        self.mapXY = mapXY
+    }
 }
 
 nonisolated enum MuseFeatureValidationError: LocalizedError, Sendable, Equatable {
@@ -55,7 +161,7 @@ nonisolated enum MuseFeatureValidationError: LocalizedError, Sendable, Equatable
         case let .unsupportedSchema(v):
             "特征包协议版本不兼容（v\(v)）。"
         case let .unsupportedDimensions(d):
-            "特征包向量维度不兼容（\(d) 维，需要 200 维）。"
+            "特征包向量维度不兼容（\(d) 维）。"
         case let .digestMismatch(file):
             "特征包校验失败（\(file) SHA-256 不一致），已保留旧缓存。"
         case let .sizeMismatch(file):
@@ -75,14 +181,112 @@ nonisolated enum MuseFeatureValidationError: LocalizedError, Sendable, Equatable
 nonisolated struct MuseFeatureSnapshot: Sendable {
     static let expectedSchemaVersion = 1
     static let expectedDimensions = 200
+    static let expectedClapDimensions = 512
+
+    private static let keyFifthsIndex: [String: Int] = [
+        "C": 0, "G": 1, "D": 2, "A": 3, "E": 4, "B": 5,
+        "F#": 6, "C#": 7, "G#": 8, "D#": 9, "A#": 10, "F": 11,
+        "DB": 7, "EB": 9, "GB": 6, "AB": 8, "BB": 10,
+    ]
 
     let snapshotID: String
     let generatedAt: String
     let dimensions: Int
     let tracksByID: [String: MuseTrackFeature]
     let vectors: [Float]
+    let clapDimensions: Int
+    let clapVectors: [Float]
+    let calibratedVibesByID: [String: MuseTrackVibes]
+
+    init(
+        snapshotID: String,
+        generatedAt: String,
+        dimensions: Int,
+        tracksByID: [String: MuseTrackFeature],
+        vectors: [Float],
+        clapDimensions: Int = 0,
+        clapVectors: [Float] = []
+    ) {
+        self.snapshotID = snapshotID
+        self.generatedAt = generatedAt
+        self.dimensions = dimensions
+        self.tracksByID = tracksByID
+        self.vectors = vectors
+        self.clapDimensions = clapDimensions
+        self.clapVectors = clapVectors
+        self.calibratedVibesByID = Self.buildCalibratedVibes(from: tracksByID)
+    }
 
     var trackCount: Int { tracksByID.count }
+    var hasClapVectors: Bool { clapDimensions > 0 && !clapVectors.isEmpty }
+
+    /// Returns library-calibrated per-dimension rank percentiles (0...1) for real-world
+    /// compressed CLAP vibe scores (>= 20 tracks), or raw vibes for tiny test fixtures.
+    func calibratedVibes(for feature: MuseTrackFeature) -> MuseTrackVibes? {
+        calibratedVibesByID[feature.id] ?? feature.vibes
+    }
+
+    private static func buildCalibratedVibes(
+        from tracksByID: [String: MuseTrackFeature]
+    ) -> [String: MuseTrackVibes] {
+        let vibeTracks = tracksByID.values.filter { $0.vibes != nil }
+        guard vibeTracks.count >= 20 else {
+            return Dictionary(uniqueKeysWithValues: vibeTracks.compactMap { track in
+                track.vibes.map { (track.id, $0) }
+            })
+        }
+
+        func percentiles(for extractor: (MuseTrackVibes) -> Double?) -> [String: Double] {
+            var pairs: [(String, Double)] = []
+            pairs.reserveCapacity(vibeTracks.count)
+            for track in vibeTracks {
+                if let vibes = track.vibes, let v = extractor(vibes), v.isFinite {
+                    pairs.append((track.id, v))
+                }
+            }
+            guard !pairs.isEmpty else { return [:] }
+            if pairs.count == 1 { return [pairs[0].0: 0.5] }
+
+            let sortedVals = pairs.map(\.1).sorted()
+            var firstIdx: [Double: Int] = [:]
+            var lastIdx: [Double: Int] = [:]
+            for (idx, val) in sortedVals.enumerated() {
+                if firstIdx[val] == nil { firstIdx[val] = idx }
+                lastIdx[val] = idx
+            }
+            let denom = Double(sortedVals.count - 1)
+            var out: [String: Double] = [:]
+            out.reserveCapacity(pairs.count)
+            for (id, val) in pairs {
+                let lo = firstIdx[val] ?? 0
+                let hi = lastIdx[val] ?? lo
+                out[id] = (Double(lo + hi) * 0.5) / denom
+            }
+            return out
+        }
+
+        let dance = percentiles { $0.danceable }
+        let aggr = percentiles { $0.aggressive }
+        let happy = percentiles { $0.happy }
+        let party = percentiles { $0.party }
+        let relax = percentiles { $0.relaxed }
+        let sad = percentiles { $0.sad }
+
+        var result: [String: MuseTrackVibes] = [:]
+        result.reserveCapacity(vibeTracks.count)
+        for track in vibeTracks {
+            let id = track.id
+            result[id] = MuseTrackVibes(
+                danceable: dance[id],
+                aggressive: aggr[id],
+                happy: happy[id],
+                party: party[id],
+                relaxed: relax[id],
+                sad: sad[id]
+            )
+        }
+        return result
+    }
 
     func trustedFeature(for song: SubsonicSong) -> MuseTrackFeature? {
         trustedFeature(id: song.id, title: song.title, artist: song.artist)
@@ -101,7 +305,7 @@ nonisolated struct MuseFeatureSnapshot: Sendable {
         return feature
     }
 
-    func cosineSimilarity(from lhs: MuseTrackFeature, to rhs: MuseTrackFeature) -> Double? {
+    func musicnnSimilarity(from lhs: MuseTrackFeature, to rhs: MuseTrackFeature) -> Double? {
         let dim = dimensions
         let offsetA = lhs.row * dim
         let offsetB = rhs.row * dim
@@ -117,6 +321,47 @@ nonisolated struct MuseFeatureSnapshot: Sendable {
         }
         guard dot.isFinite else { return nil }
         return Double(min(max(dot, -1), 1))
+    }
+
+    func clapSimilarity(from lhs: MuseTrackFeature, to rhs: MuseTrackFeature) -> Double? {
+        let dim = clapDimensions
+        guard dim > 0, let rowA = lhs.clapRow, let rowB = rhs.clapRow else { return nil }
+        let offsetA = rowA * dim
+        let offsetB = rowB * dim
+        guard offsetA >= 0, offsetB >= 0,
+              offsetA + dim <= clapVectors.count,
+              offsetB + dim <= clapVectors.count else {
+            return nil
+        }
+        var dot: Float = 0
+        clapVectors.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_dotpr(base + offsetA, 1, base + offsetB, 1, &dot, vDSP_Length(dim))
+        }
+        guard dot.isFinite else { return nil }
+        return Double(min(max(dot, -1), 1))
+    }
+
+    /// Dual-vector similarity: blends 60% CLAP-512 (semantic vibe) + 40% Musicnn-200 (timbre)
+    /// when CLAP embeddings are present, seamlessly falling back to pure Musicnn-200 otherwise.
+    func cosineSimilarity(from lhs: MuseTrackFeature, to rhs: MuseTrackFeature) -> Double? {
+        guard let mSim = musicnnSimilarity(from: lhs, to: rhs) else { return nil }
+        if let cSim = clapSimilarity(from: lhs, to: rhs) {
+            return 0.60 * cSim + 0.40 * mSim
+        }
+        return mSim
+    }
+
+    /// Circle-of-fifths distance between two musical keys (0 = same key, 1 = adjacent fifth/fourth, max 6).
+    static func harmonicDistance(from lhsKey: String?, to rhsKey: String?) -> Int? {
+        guard let a = lhsKey?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              let b = rhsKey?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              let ia = keyFifthsIndex[a],
+              let ib = keyFifthsIndex[b] else {
+            return nil
+        }
+        let diff = abs(ia - ib)
+        return min(diff, 12 - diff)
     }
 
     /// Whole-library acoustic recall before preference truncation so unfamiliar gems
@@ -345,7 +590,8 @@ nonisolated struct MuseFeatureSnapshot: Sendable {
     static func validateAndBuild(
         manifestData: Data,
         tracksData: Data,
-        vectorsData: Data
+        vectorsData: Data,
+        clapData: Data? = nil
     ) throws -> MuseFeatureSnapshot {
         let manifest = try JSONDecoder().decode(MusePackManifest.self, from: manifestData)
         guard manifest.status == "ok",
@@ -395,16 +641,49 @@ nonisolated struct MuseFeatureSnapshot: Sendable {
             tracksByID[track.id] = track
         }
 
-        var floats = [Float](repeating: 0, count: tracks.count * dim)
-        vectorsData.withUnsafeBytes { raw in
+        let floats = try decodeAndNormalizeMatrix(data: vectorsData, rowCount: tracks.count, dim: dim)
+
+        var resolvedClapDim = 0
+        var resolvedClapFloats: [Float] = []
+        if let clapMeta = files.clap, let clapData {
+            guard clapMeta.dimensions == expectedClapDimensions else {
+                throw MuseFeatureValidationError.unsupportedDimensions(clapMeta.dimensions)
+            }
+            guard clapData.count == clapMeta.bytes,
+                  clapData.count == clapMeta.count * clapMeta.dimensions * MemoryLayout<Float>.size else {
+                throw MuseFeatureValidationError.sizeMismatch("clap.f32")
+            }
+            guard sha256Hex(clapData) == clapMeta.sha256.lowercased() else {
+                throw MuseFeatureValidationError.digestMismatch("clap.f32")
+            }
+            resolvedClapFloats = try decodeAndNormalizeMatrix(
+                data: clapData,
+                rowCount: clapMeta.count,
+                dim: clapMeta.dimensions
+            )
+            resolvedClapDim = clapMeta.dimensions
+        }
+
+        return MuseFeatureSnapshot(
+            snapshotID: snapshotID,
+            generatedAt: manifest.generatedAt ?? "",
+            dimensions: dim,
+            tracksByID: tracksByID,
+            vectors: floats,
+            clapDimensions: resolvedClapDim,
+            clapVectors: resolvedClapFloats
+        )
+    }
+
+    private static func decodeAndNormalizeMatrix(data: Data, rowCount: Int, dim: Int) throws -> [Float] {
+        var floats = [Float](repeating: 0, count: rowCount * dim)
+        data.withUnsafeBytes { raw in
             let ptr = raw.bindMemory(to: UInt32.self)
             for i in 0..<floats.count {
                 floats[i] = Float(bitPattern: UInt32(littleEndian: ptr[i]))
             }
         }
-
-        // Verify finiteness and non-zero norm per row; ensure unit length.
-        for row in 0..<tracks.count {
+        for row in 0..<rowCount {
             let start = row * dim
             var normSq: Double = 0
             for j in 0..<dim {
@@ -424,14 +703,7 @@ nonisolated struct MuseFeatureSnapshot: Sendable {
                 }
             }
         }
-
-        return MuseFeatureSnapshot(
-            snapshotID: snapshotID,
-            generatedAt: manifest.generatedAt ?? "",
-            dimensions: dim,
-            tracksByID: tracksByID,
-            vectors: floats
-        )
+        return floats
     }
 
     static func sha256Hex(_ data: Data) -> String {
@@ -622,7 +894,10 @@ final class MuseFeatureStore {
                     throw MuseFeatureValidationError.emptyPack
                 }
 
-                if let current = self.snapshot, current.snapshotID == snapshotID {
+                let manifestHasClap = manifest.files?.clap != nil
+                if let current = self.snapshot,
+                   current.snapshotID == snapshotID,
+                   current.hasClapVectors == manifestHasClap {
                     let now = Date()
                     self.lastSyncedAt = now
                     self.defaults.set(now, forKey: self.syncedAtKey(for: account))
@@ -639,7 +914,14 @@ final class MuseFeatureStore {
                     url: baseURL.appendingPathComponent("api/v1/muse/vectors"),
                     token: token
                 )
-                let (tracksData, vectorsData) = try await (tracksDataTask, vectorsDataTask)
+                async let clapDataTask: Data? = {
+                    guard manifestHasClap else { return nil }
+                    return try await fetchData(
+                        url: baseURL.appendingPathComponent("api/v1/muse/clap"),
+                        token: token
+                    )
+                }()
+                let (tracksData, vectorsData, clapData) = try await (tracksDataTask, vectorsDataTask, clapDataTask)
                 try Task.checkCancellation()
                 guard self.activeAccount == account else { return false }
 
@@ -647,7 +929,8 @@ final class MuseFeatureStore {
                     try MuseFeatureSnapshot.validateAndBuild(
                         manifestData: manifestData,
                         tracksData: tracksData,
-                        vectorsData: vectorsData
+                        vectorsData: vectorsData,
+                        clapData: clapData
                     )
                 }.value
                 try Task.checkCancellation()
@@ -657,13 +940,16 @@ final class MuseFeatureStore {
                     manifestData: manifestData,
                     tracksData: tracksData,
                     vectorsData: vectorsData,
+                    clapData: clapData,
                     for: account
                 )
                 self.snapshot = validated
                 let now = Date()
                 self.lastSyncedAt = now
                 self.defaults.set(now, forKey: self.syncedAtKey(for: account))
-                self.lastStatusMessage = "已同步 \(validated.trackCount) 首 AudioMuse 声学特征"
+                self.lastStatusMessage = validated.hasClapVectors
+                    ? "已同步 \(validated.trackCount) 首 AudioMuse 双向量声学特征"
+                    : "已同步 \(validated.trackCount) 首 AudioMuse 声学特征"
                 return true
             } catch is CancellationError {
                 return false
@@ -714,12 +1000,19 @@ final class MuseFeatureStore {
         manifestData: Data,
         tracksData: Data,
         vectorsData: Data,
+        clapData: Data?,
         for account: String
     ) throws {
         let dir = accountDirectory(for: account)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         try tracksData.write(to: dir.appendingPathComponent("tracks.json"), options: .atomic)
         try vectorsData.write(to: dir.appendingPathComponent("vectors.f32"), options: .atomic)
+        let clapURL = dir.appendingPathComponent("clap.f32")
+        if let clapData {
+            try clapData.write(to: clapURL, options: .atomic)
+        } else {
+            try? FileManager.default.removeItem(at: clapURL)
+        }
         try manifestData.write(to: dir.appendingPathComponent("manifest.json"), options: .atomic)
     }
 
@@ -730,10 +1023,12 @@ final class MuseFeatureStore {
               let vData = try? Data(contentsOf: dir.appendingPathComponent("vectors.f32")) else {
             return nil
         }
+        let cData = try? Data(contentsOf: dir.appendingPathComponent("clap.f32"))
         return try? MuseFeatureSnapshot.validateAndBuild(
             manifestData: mData,
             tracksData: tData,
-            vectorsData: vData
+            vectorsData: vData,
+            clapData: cData
         )
     }
 

@@ -741,7 +741,7 @@
           <div class="card-head">
             <div>
               <h2 class="card-title">AudioMuse 特征包状态（iPhone local-v3 数据源）</h2>
-              <div class="card-sub">从官方 Backup &amp; Restore .sql 提取 200 维单位向量 + BPM + 能量百分位（已禁用异常 scale）</div>
+              <div class="card-sub">提取 Musicnn-200 + CLAP-512 双向量、6 维情绪分、12 调性、BPM、能量分位与 2D 曲库星图</div>
             </div>
           </div>
           <div id="muse-status-body"></div>
@@ -768,11 +768,37 @@
       <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">声学相似试算器（在手机开启 local-v3 前，先直接看任意一首歌的 Top-10 近邻）</h2>
-            <div class="card-sub">纯 200 维余弦相似度 + BPM / 能量差实时检索</div>
+            <h2 class="card-title">2D 音乐宇宙星图（UMAP 全库声学分布）</h2>
+            <div class="card-sub" id="muse-map-sub">悬停查看歌曲情绪与播放次数，点击任意星点立即检索 Top-10 声学近邻并连线高亮</div>
           </div>
           <div class="controls">
-            <input id="muse-search-input" type="text" placeholder="搜歌名或歌手，如 Cruel Summer / 晴天…" style="min-width:220px;" />
+            <select id="muse-map-color" style="font-size:12px;">
+              <option value="vibe">着色：6 维主情绪星系</option>
+              <option value="plays">着色：听歌热力（发现未听宝藏）</option>
+              <option value="energy">着色：能量分位（低→高）</option>
+            </select>
+          </div>
+        </div>
+        <div id="muse-map-wrap" style="position:relative;width:100%;height:380px;border-radius:10px;background:var(--card-2);border:1px solid var(--border);overflow:hidden;">
+          <canvas id="muse-map-canvas" style="width:100%;height:100%;display:block;cursor:crosshair;"></canvas>
+          <div id="muse-map-tooltip" style="display:none;position:absolute;pointer-events:none;z-index:5;max-width:290px;padding:8px 10px;border-radius:8px;background:rgba(15,23,42,0.94);color:#f8fafc;border:1px solid rgba(148,163,184,0.3);font-size:12px;line-height:1.45;box-shadow:0 8px 24px rgba(0,0,0,0.35);"></div>
+        </div>
+        <div id="muse-map-legend" style="display:flex;flex-wrap:wrap;gap:12px;margin-top:8px;font-size:12px;color:var(--muted);"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">声学相似试算器（支持 CLAP-512 + Musicnn-200 融合 / 和声调性 / 6 维情绪对照）</h2>
+            <div class="card-sub">实时对比任意歌曲的 Top-10 近邻，验证融合双向量与情绪防跳戏效果</div>
+          </div>
+          <div class="controls">
+            <input id="muse-search-input" type="text" placeholder="搜歌名或歌手，如 Cruel Summer / 晴天…" style="min-width:210px;" />
+            <select id="muse-sim-mode" style="font-size:12px;">
+              <option value="hybrid">融合（60% CLAP + 40% Musicnn）</option>
+              <option value="clap">仅 CLAP-512 语义氛围</option>
+              <option value="musicnn">仅 Musicnn-200 频谱音色</option>
+            </select>
             <label style="font-size:12px;color:var(--muted);display:inline-flex;align-items:center;gap:5px;cursor:pointer;">
               <input id="muse-exclude-same" type="checkbox" checked /> 排除同主唱
             </label>
@@ -780,7 +806,7 @@
         </div>
         <div id="muse-search-results" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px;"></div>
         <div id="muse-similar-result" class="table-wrap">
-          <div class="empty">导入特征包后，在上方搜索并点选任意一首歌，即可查看 Top-10 声学相似曲目。</div>
+          <div class="empty">导入特征包后，在上方搜索或直接点击星图上的任意星点，即可查看 Top-10 声学相似曲目。</div>
         </div>
       </div>
     </section>
@@ -1726,6 +1752,39 @@
 
     // --- Tab 5: AudioMuse Feature Pack & Similarity Inspector ---
     let selectedMuseSeedID = null;
+    let museMapPoints = [];
+    let museMapNeighborIDs = new Set();
+    let museMapHovered = null;
+
+    const VIBE_LABELS = {
+      relaxed: ['放松', '#38bdf8'],
+      sad: ['忧郁', '#818cf8'],
+      happy: ['欢快', '#facc15'],
+      danceable: ['律动', '#a855f7'],
+      party: ['派对', '#f43f5e'],
+      aggressive: ['激昂', '#fb923c'],
+    };
+
+    function renderVibeChips(vibes) {
+      if (!vibes) return '';
+      const entries = Object.entries(vibes)
+        .filter(([k, v]) => VIBE_LABELS[k] && typeof v === 'number')
+        .sort((a, b) => b[1] - a[1]);
+      if (!entries.length) return '';
+      return entries.slice(0, 4).map(([k, v]) => {
+        const [label, col] = VIBE_LABELS[k];
+        return `<span class="badge b-muted mono" style="border-left:3px solid ${col};margin-right:4px;">${label} ${Math.round(v * 100)}</span>`;
+      }).join('');
+    }
+
+    function dominantVibeKey(vibes) {
+      if (!vibes) return null;
+      let bestK = null, bestV = -1;
+      for (const [k, v] of Object.entries(vibes)) {
+        if (VIBE_LABELS[k] && v > bestV) { bestK = k; bestV = v; }
+      }
+      return bestK;
+    }
 
     function renderMuseStatus(m) {
       const badge = document.getElementById('muse-badge');
@@ -1741,15 +1800,201 @@
       const st = m.stats || {};
       const vecKB = m.files && m.files.vectors ? Math.round(m.files.vectors.bytes / 1024) : 0;
       const trkKB = m.files && m.files.tracks ? Math.round(m.files.tracks.bytes / 1024) : 0;
+      const clapKB = m.files && m.files.clap ? Math.round(m.files.clap.bytes / 1024) : 0;
       const shaShort = m.files && m.files.vectors ? String(m.files.vectors.sha256 || '').slice(0, 12) : '—';
+      const totalMB = ((trkKB + vecKB + clapKB) / 1024).toFixed(2);
       body.innerHTML = `
-        <div class="bar-row" style="padding:4px 0;"><span>已导出有效曲目（200 维向量）</span><strong>${m.trackCount} 首</strong></div>
-        <div class="bar-row" style="padding:4px 0;"><span>特征包体积（tracks + vectors）</span><strong>${trkKB + vecKB} KB（${trkKB} + ${vecKB} KB）</strong></div>
+        <div class="bar-row" style="padding:4px 0;"><span>已导出有效曲目（Musicnn-200 / CLAP-512）</span><strong>${m.trackCount} 首 / ${st.clapCount ?? 0} 首</strong></div>
+        <div class="bar-row" style="padding:4px 0;"><span>扩展特征覆盖（6 维情绪 / 12 调性 / 2D 星图）</span><strong>${st.vibesCount ?? 0} / ${st.keyCount ?? 0} / ${st.mapCount ?? 0}</strong></div>
+        <div class="bar-row" style="padding:4px 0;"><span>特征包总体积</span><strong>${totalMB} MB（tracks ${trkKB}KB + musicnn ${vecKB}KB${clapKB ? ' + clap ' + clapKB + 'KB' : ''}）</strong></div>
         <div class="bar-row" style="padding:4px 0;"><span>BPM 分布（最小 / 中位 / 最大）</span><strong class="mono">${st.bpmMin ?? '—'} / ${st.bpmMedian ?? '—'} / ${st.bpmMax ?? '—'}</strong></div>
         <div class="bar-row" style="padding:4px 0;"><span>生成时间 / 来源</span><span class="card-sub">${esc(fmtTime(m.generatedAt))} · ${esc(m.sourceFile || '')}</span></div>
         <div class="bar-row" style="padding:4px 0;"><span>快照号 / 向量 SHA-256</span><span class="card-sub mono">${esc(m.snapshotID)} · ${esc(shaShort)}</span></div>
       `;
+      loadMuseMap();
     }
+
+    async function loadMuseMap() {
+      const sub = document.getElementById('muse-map-sub');
+      try {
+        const res = await fetch('/api/v1/muse/map', { headers: authHeaders() });
+        if (!res.ok) return;
+        const j = await res.json();
+        museMapPoints = j.points || [];
+        const played = museMapPoints.filter(p => (p.plays || 0) > 0).length;
+        if (museMapPoints.length) {
+          sub.textContent = `共 ${museMapPoints.length} 颗声学星点（已听 ${played} 首 · 未探索 ${museMapPoints.length - played} 首）— 悬停看详情，点击查 Top-10 近邻`;
+        } else {
+          sub.textContent = '当前特征包不含 2D 星图坐标，请重新上传新版 AudioMuse .sql 备份解锁星图。';
+        }
+        drawMuseMap();
+      } catch {}
+    }
+
+    function pointColor(p, mode) {
+      if (mode === 'plays') {
+        const n = p.plays || 0;
+        if (n <= 0) return 'rgba(148,163,184,0.34)';
+        if (n <= 2) return '#38bdf8';
+        if (n <= 6) return '#22c55e';
+        return '#f43f5e';
+      }
+      if (mode === 'energy') {
+        const e = p.energyPct != null ? p.energyPct : 0.5;
+        const hue = Math.round(220 - e * 200);
+        return `hsl(${hue}, 82%, 58%)`;
+      }
+      const dom = dominantVibeKey(p.vibesPct || p.vibes);
+      return dom ? VIBE_LABELS[dom][1] : '#94a3b8';
+    }
+
+    function updateMapLegend(mode) {
+      const el = document.getElementById('muse-map-legend');
+      if (mode === 'plays') {
+        el.innerHTML = [
+          ['rgba(148,163,184,0.55)', '未听探索区 (0次)'],
+          ['#38bdf8', '轻度收听 (1-2次)'],
+          ['#22c55e', '常听曲目 (3-6次)'],
+          ['#f43f5e', '高频挚爱 (7次+)'],
+        ].map(([c, t]) => `<span><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${c};margin-right:4px;"></i>${t}</span>`).join('');
+      } else if (mode === 'energy') {
+        el.innerHTML = '<span>低能量（蓝） → 中能量（青/绿） → 高能量（橙/红）</span>';
+      } else {
+        el.innerHTML = Object.values(VIBE_LABELS)
+          .map(([t, c]) => `<span><i style="display:inline-block;width:9px;height:9px;border-radius:50%;background:${c};margin-right:4px;"></i>${t}</span>`)
+          .join('');
+      }
+    }
+
+    function drawMuseMap() {
+      const canvas = document.getElementById('muse-map-canvas');
+      const wrap = document.getElementById('muse-map-wrap');
+      if (!canvas || !wrap) return;
+      const mode = document.getElementById('muse-map-color').value || 'vibe';
+      updateMapLegend(mode);
+
+      const rect = wrap.getBoundingClientRect();
+      const w = Math.max(300, Math.floor(rect.width || 680));
+      const h = Math.max(240, Math.floor(rect.height || 380));
+      const dpr = window.devicePixelRatio || 1;
+      if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
+        canvas.width = Math.floor(w * dpr);
+        canvas.height = Math.floor(h * dpr);
+      }
+      const ctx = canvas.getContext('2d');
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, w, h);
+
+      if (!museMapPoints.length) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '13px system-ui, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('重新上传 AudioMuse .sql 后将在此渲染全库 2D 声学星图', w / 2, h / 2);
+        return;
+      }
+
+      const pad = 26;
+      const toPx = (p) => [
+        pad + ((p.x + 1) * 0.5) * (w - pad * 2),
+        pad + ((1 - (p.y + 1) * 0.5)) * (h - pad * 2),
+      ];
+
+      let seedPt = null;
+      const neighborPts = [];
+      for (const p of museMapPoints) {
+        const [px, py] = toPx(p);
+        p._px = px; p._py = py;
+        if (p.id === selectedMuseSeedID) seedPt = p;
+        else if (museMapNeighborIDs.has(p.id)) neighborPts.push(p);
+      }
+
+      // Draw subtle constellation lines from selected seed to Top-10 neighbors
+      if (seedPt && neighborPts.length) {
+        ctx.strokeStyle = 'rgba(99,102,241,0.45)';
+        ctx.lineWidth = 1.2;
+        for (const np of neighborPts) {
+          ctx.beginPath();
+          ctx.moveTo(seedPt._px, seedPt._py);
+          ctx.lineTo(np._px, np._py);
+          ctx.stroke();
+        }
+      }
+
+      // Draw all points
+      for (const p of museMapPoints) {
+        const isSeed = p.id === selectedMuseSeedID;
+        const isNb = museMapNeighborIDs.has(p.id);
+        const isHover = museMapHovered && museMapHovered.id === p.id;
+        ctx.beginPath();
+        const r = isSeed ? 7 : (isHover ? 6 : (isNb ? 5 : ((p.plays || 0) > 0 && mode === 'plays' ? 3.5 : 2.6)));
+        ctx.arc(p._px, p._py, r, 0, Math.PI * 2);
+        ctx.fillStyle = isSeed ? '#ffffff' : pointColor(p, mode);
+        ctx.fill();
+        if (isSeed || isNb || isHover) {
+          ctx.strokeStyle = isSeed ? '#6366f1' : '#ffffff';
+          ctx.lineWidth = isSeed ? 2.5 : 1.5;
+          ctx.stroke();
+        }
+      }
+    }
+
+    (function bindMuseMapEvents() {
+      const canvas = document.getElementById('muse-map-canvas');
+      const tip = document.getElementById('muse-map-tooltip');
+      if (!canvas || !tip) return;
+
+      function findNearest(ev) {
+        const r = canvas.getBoundingClientRect();
+        const mx = ev.clientX - r.left;
+        const my = ev.clientY - r.top;
+        let best = null, bestD2 = 144;
+        for (const p of museMapPoints) {
+          const dx = (p._px || 0) - mx;
+          const dy = (p._py || 0) - my;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < bestD2) { bestD2 = d2; best = p; }
+        }
+        return { best, mx, my, w: r.width, h: r.height };
+      }
+
+      canvas.addEventListener('mousemove', (ev) => {
+        if (!museMapPoints.length) return;
+        const { best, mx, my, w, h } = findNearest(ev);
+        if (best !== museMapHovered) {
+          museMapHovered = best;
+          drawMuseMap();
+        }
+        if (!best) { tip.style.display = 'none'; return; }
+        const vibeSource = best.vibesPct || best.vibes;
+        const vibeLine = vibeSource
+          ? Object.entries(vibeSource).filter(([k]) => VIBE_LABELS[k]).sort((a, b) => b[1] - a[1]).slice(0, 3)
+              .map(([k, v]) => `${VIBE_LABELS[k][0]} ${Math.round(v * 100)}`).join(' · ')
+          : '';
+        tip.innerHTML = `
+          <div style="font-weight:600;">${esc(best.title)}</div>
+          <div style="opacity:0.8;">${esc(best.author)}${best.album ? ' · ' + esc(best.album) : ''}</div>
+          <div style="margin-top:4px;opacity:0.9;">BPM ${best.bpm ?? '—'} · 调性 ${esc(best.key || '—')} · 能量 ${best.energyPct != null ? Math.round(best.energyPct * 100) + '%' : '—'} · 听过 ${best.plays || 0} 次</div>
+          ${vibeLine ? `<div style="margin-top:2px;color:#93c5fd;">${esc(vibeLine)}</div>` : ''}
+        `;
+        tip.style.display = 'block';
+        tip.style.left = Math.min(w - 295, Math.max(8, mx + 14)) + 'px';
+        tip.style.top = Math.min(h - 95, Math.max(8, my - 12)) + 'px';
+      });
+
+      canvas.addEventListener('mouseleave', () => {
+        museMapHovered = null;
+        tip.style.display = 'none';
+        drawMuseMap();
+      });
+
+      canvas.addEventListener('click', (ev) => {
+        const { best } = findNearest(ev);
+        if (best) loadMuseSimilar(best.id);
+      });
+
+      document.getElementById('muse-map-color').addEventListener('change', drawMuseMap);
+      window.addEventListener('resize', drawMuseMap);
+    })();
 
     async function runMuseSearch() {
       const q = (document.getElementById('muse-search-input').value || '').trim();
@@ -1784,10 +2029,11 @@
       selectedMuseSeedID = songID;
       runMuseSearch();
       const same = document.getElementById('muse-exclude-same').checked ? '0' : '1';
+      const mode = document.getElementById('muse-sim-mode').value || 'hybrid';
       const el = document.getElementById('muse-similar-result');
-      el.innerHTML = '<div class="empty">正在计算 200 维余弦相似度…</div>';
+      el.innerHTML = '<div class="empty">正在计算双向量声学相似度…</div>';
       try {
-        const res = await fetch(`/api/v1/muse/similar?songID=${encodeURIComponent(songID)}&limit=10&sameArtist=${same}`, { headers: authHeaders() });
+        const res = await fetch(`/api/v1/muse/similar?songID=${encodeURIComponent(songID)}&limit=10&sameArtist=${same}&mode=${encodeURIComponent(mode)}`, { headers: authHeaders() });
         const j = await res.json();
         if (!res.ok || j.status !== 'ok') {
           el.innerHTML = `<div class="empty">${esc(j.message || '计算失败')}</div>`;
@@ -1795,46 +2041,66 @@
         }
         const s = j.seed;
         const rows = j.neighbors || [];
+        museMapNeighborIDs = new Set(rows.map(r => r.id));
+        drawMuseMap();
+        const modeLabel = j.mode === 'hybrid' ? 'CLAP+Musicnn 融合' : (j.mode === 'clap' ? 'CLAP-512' : 'Musicnn-200');
         el.innerHTML = `
-          <div style="padding:10px 12px;border-radius:10px;background:var(--card-2);border:1px solid var(--border);margin-bottom:12px;display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:center;">
-            <div>
-              <span class="badge b-accent">种子曲</span>
-              <strong style="margin-left:6px;">${esc(s.title)}</strong>
-              <span class="card-sub"> — ${esc(s.author)}${s.album ? ' · ' + esc(s.album) : ''}</span>
+          <div style="padding:10px 12px;border-radius:10px;background:var(--card-2);border:1px solid var(--border);margin-bottom:12px;display:flex;flex-direction:column;gap:8px;">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;align-items:center;">
+              <div>
+                <span class="badge b-accent">种子曲</span>
+                <strong style="margin-left:6px;">${esc(s.title)}</strong>
+                <span class="card-sub"> — ${esc(s.author)}${s.album ? ' · ' + esc(s.album) : ''}</span>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <span class="badge b-accent">${esc(modeLabel)}</span>
+                <span class="badge b-blue mono">BPM ${s.bpm ?? '—'}</span>
+                <span class="badge b-green mono">能量 ${s.energyPct != null ? Math.round(s.energyPct * 100) + '%' : '—'}</span>
+                ${s.key ? `<span class="badge b-amber mono">调性 ${esc(s.key)}</span>` : ''}
+              </div>
             </div>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <span class="badge b-blue mono">BPM ${s.bpm ?? '—'}</span>
-              <span class="badge b-green mono">能量分位 ${s.energyPct != null ? Math.round(s.energyPct * 100) + '%' : '—'}</span>
+            <div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center;">
+              ${renderVibeChips(s.vibesPct || s.vibes)}
               ${(s.mood || []).map(m => `<span class="badge b-muted">${esc(m)}</span>`).join('')}
             </div>
           </div>
           <table>
             <thead>
               <tr>
-                <th>#</th><th>候选曲目 / 歌手</th><th class="num">声学相似度</th>
-                <th class="num">BPM（差值）</th><th class="num">能量分位</th><th>氛围标签</th>
+                <th>#</th><th>候选曲目 / 歌手</th><th class="num">相似度（CLAP / M）</th>
+                <th class="num">BPM（差）</th><th class="num">调性</th><th class="num">情绪契合</th><th>6 维氛围</th>
               </tr>
             </thead>
             <tbody>
               ${rows.map((n, i) => {
                 const bpmBadge = n.bpmDiff == null ? 'b-muted' : (n.bpmDiff <= 12 ? 'b-green' : (n.bpmDiff <= 25 ? 'b-blue' : 'b-amber'));
+                const keyHtml = n.key
+                  ? `<span class="badge ${n.harmonicMatch ? 'b-green' : 'b-muted'} mono">${esc(n.key)}${n.harmonicMatch ? ' 🎵' : ''}</span>`
+                  : '<span class="card-sub">—</span>';
+                const subSim = n.clapSim != null
+                  ? `<div class="card-sub mono">${Math.round(n.clapSim * 100)} / ${Math.round(n.musicnnSim * 100)}</div>`
+                  : '';
                 return `
-                  <tr>
+                  <tr class="muse-sim-row" data-song-id="${esc(n.id)}" style="cursor:pointer;">
                     <td class="mono">${i + 1}</td>
                     <td>
                       <div style="font-weight:600;">${esc(n.title)}</div>
                       <div class="card-sub">${esc(n.author)}${n.album ? ' · ' + esc(n.album) : ''}</div>
                     </td>
-                    <td class="num"><span class="badge b-accent mono">${(n.similarity * 100).toFixed(1)}%</span></td>
+                    <td class="num"><span class="badge b-accent mono">${(n.similarity * 100).toFixed(1)}%</span>${subSim}</td>
                     <td class="num"><span class="badge ${bpmBadge} mono">${n.bpm ?? '—'}${n.bpmDiff != null ? ' (Δ' + n.bpmDiff + ')' : ''}</span></td>
-                    <td class="num mono">${n.energyPct != null ? Math.round(n.energyPct * 100) + '%' : '—'}</td>
-                    <td>${(n.mood || []).map(m => `<span class="badge b-muted" style="margin-right:4px;">${esc(m)}</span>`).join('')}</td>
+                    <td class="num">${keyHtml}</td>
+                    <td class="num mono">${n.vibeSimilarity != null ? Math.round(n.vibeSimilarity * 100) + '%' : '—'}</td>
+                    <td>${renderVibeChips(n.vibesPct || n.vibes) || (n.mood || []).map(m => `<span class="badge b-muted" style="margin-right:4px;">${esc(m)}</span>`).join('')}</td>
                   </tr>
                 `;
               }).join('')}
             </tbody>
           </table>
         `;
+        el.querySelectorAll('.muse-sim-row').forEach(row => {
+          row.addEventListener('click', () => loadMuseSimilar(row.dataset.songId));
+        });
       } catch (err) {
         el.innerHTML = `<div class="empty">请求失败：${esc(err.message || err)}</div>`;
       }
@@ -1854,7 +2120,7 @@
         });
         const j = await res.json();
         if (!res.ok) throw new Error(j.message || ('HTTP ' + res.status));
-        msg.textContent = `导入成功！已生成 ${j.trackCount} 首特征包（快照 ${j.snapshotID}）。`;
+        msg.textContent = `导入成功！已生成 ${j.trackCount} 首特征包（CLAP ${j.stats?.clapCount ?? 0} 首 · 快照 ${j.snapshotID}）。`;
         toast(`已导入 ${j.trackCount} 首 AudioMuse 声学特征 ✓`);
         await loadDashboard();
         runMuseSearch();
@@ -1892,6 +2158,12 @@
     });
     document.getElementById('muse-exclude-same').addEventListener('change', () => {
       if (selectedMuseSeedID) loadMuseSimilar(selectedMuseSeedID);
+    });
+    document.getElementById('muse-sim-mode').addEventListener('change', () => {
+      if (selectedMuseSeedID) loadMuseSimilar(selectedMuseSeedID);
+    });
+    document.querySelectorAll('.tab-btn[data-tab="muse"]').forEach(btn => {
+      btn.addEventListener('click', () => setTimeout(drawMuseMap, 60));
     });
 
     loadDashboard();

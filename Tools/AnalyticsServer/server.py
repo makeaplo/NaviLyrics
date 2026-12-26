@@ -49,6 +49,7 @@ CAPABILITIES = [
     "session_v07",
     "dashboard_v1",
     "muse_pack_v1",
+    "muse_pack_v2_rich",
     "vault_backup_v1",
     "vault_user_slots_v2",
     "shadow_eval_v1",
@@ -1870,6 +1871,34 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             self._send_bytes(200, raw, "application/octet-stream")
             return
 
+        if path == "/api/v1/muse/clap":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            raw = get_muse_store().read_clap_bytes()
+            if raw is None:
+                self._send_json(404, {"status": "empty", "message": "No AudioMuse CLAP vectors in current pack"})
+                return
+            self._send_bytes(200, raw, "application/octet-stream")
+            return
+
+        if path == "/api/v1/muse/map":
+            if not self._is_authorized():
+                self._send_json(401, {"status": "error", "message": "Unauthorized"})
+                return
+            play_counts: dict[str, int] = {}
+            try:
+                with DB_LOCK:
+                    for sid, cnt in DB_CONN.execute(
+                        "SELECT song_id, COUNT(*) FROM listening_sessions WHERE song_id != '' GROUP BY song_id"
+                    ):
+                        if sid:
+                            play_counts[str(sid)] = int(cnt)
+            except Exception:
+                pass
+            self._send_json(200, get_muse_store().get_map_points(play_counts=play_counts))
+            return
+
         if path == "/api/v1/muse/search":
             if not self._is_authorized():
                 self._send_json(401, {"status": "error", "message": "Unauthorized"})
@@ -1896,10 +1925,12 @@ class AnalyticsHandler(BaseHTTPRequestHandler):
             except ValueError:
                 limit = 10
             same_artist = (qs.get("sameArtist") or ["0"])[0] in ("1", "true", "yes")
+            mode = (qs.get("mode") or ["hybrid"])[0].strip().lower()
             result = get_muse_store().find_similar(
                 song_id=song_id,
                 limit=limit,
                 exclude_same_artist=not same_artist,
+                mode=mode,
             )
             code = 200 if result.get("status") == "ok" else 404
             self._send_json(code, result)
